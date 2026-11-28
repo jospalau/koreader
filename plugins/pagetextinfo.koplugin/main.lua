@@ -757,6 +757,10 @@ function PageTextInfo:cycleFrontlight()
         -- the sun is the frontlight symbol of the KOReader footer; a line is painted over it
         self:showSessionOverlay({ "☼ " .. _("Off") }, "☼")
     else
+        -- The "Off" big text may still be fading out (swipe again right after turning the light off). It is the
+        -- topmost widget then, and TopBar:onFrontlightStateChanged only refreshes when the reader is on top, so the
+        -- sun and the level were not drawn. The "Off" is wrong by now anyway: it goes before the event.
+        if self.session_overlay then self:closeSessionOverlay() end
         powerd:setIntensity(levels[next_idx])
     end
     UIManager:broadcastEvent(Event:new("FrontlightStateChanged"))
