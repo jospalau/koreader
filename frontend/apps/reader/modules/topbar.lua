@@ -1954,8 +1954,59 @@ TopBar.INDICATOR_TOP = 6 -- was 3, too close to the top edge
 -- With the bar enabled the indicator sits on the title line; this lowers it a little from there (dp)
 TopBar.INDICATOR_ENABLED_DOWN = 3
 
--- Pixels (scaled) between the margin symbol ● / ○ and the number of the preset next to it. Tune it by eye: more = further
-TopBar.PRESET_GAP = 2
+-- Pixels (scaled) added on top of the automatic gap between ● / ○ and the preset number (see getPresetGap). 0: exactly
+-- the gap between ☼ and the light level. Before it was a fixed 2 (8 px against 4 after ☼), then 0 (2 px against 4):
+-- the side bearings of ● and ☼ differ, so the gap is now measured on their ink
+TopBar.PRESET_GAP = 0
+
+-- Leftmost and rightmost columns with ink of a text widget, or nil
+function TopBar:getInkCols(widget)
+    local size = widget:getSize()
+    if size.w <= 0 or size.h <= 0 then return nil end
+    local bb = Blitbuffer.new(size.w, size.h, Blitbuffer.TYPE_BB8)
+    bb:fill(Blitbuffer.COLOR_WHITE)
+    widget:paintTo(bb, 0, 0)
+    local left, right
+    for xx = 0, size.w - 1 do
+        for yy = 0, size.h - 1 do
+            if bb:getPixel(xx, yy):getColor8().a < 0x80 then
+                left = left or xx
+                right = xx
+                break
+            end
+        end
+    end
+    bb:free()
+    return left, right
+end
+
+-- Pixels to add after ● / ○ so the ink gap to the preset number is the same as the one between ☼ and the light level
+-- (each symbol has its own blank space on the sides, so the same text spacing gives different gaps). Measured on
+-- what is drawn, cached per face and mark
+function TopBar:getPresetGap()
+    local face, mark = self.margin_mark_text.face, self.margin_mark_text.text
+    local c = self._preset_gap
+    if c and c.face == face and c.mark == mark then return c.dx end
+    local function piece(text)
+        local w = TextWidget:new{ text = text, face = face, fgcolor = Blitbuffer.COLOR_BLACK }
+        local l, r = self:getInkCols(w)
+        local width = w:getSize().w
+        w:free()
+        return l, r, width
+    end
+    local dx = 0
+    local _, dot_r, dot_w = piece(mark)
+    local _, sun_r, sun_w = piece("☼")
+    local dig_l = piece("2")
+    if dot_r and sun_r and dig_l then
+        -- gap after the symbol = its blank right side + the blank left side of the digit
+        local gap_sun = (sun_w - 1 - sun_r) + dig_l
+        local gap_dot = (dot_w - 1 - dot_r) + dig_l
+        dx = gap_sun - gap_dot
+    end
+    self._preset_gap = { face = face, mark = mark, dx = dx }
+    return dx
+end
 
 function TopBar:paintLightAndMarginIndicator(bb, x, y)
     if not (self.light_widget_container and self.test_light_text and self.margin_mark_text and self.light_rest_text) then return end
@@ -1995,7 +2046,8 @@ function TopBar:paintLightAndMarginIndicator(bb, x, y)
     local rest_w = self.light_rest_text:getSize().w
     self.margin_mark_text:paintTo(bb, text_x, center_y - math.floor((centers.mark_c or ((dot.top + dot.bottom) / 2)) + 0.5))
     -- extra gap between ● and the preset number, so it looks like the one between ☼ and the light level
-    local dx = self.light_rest_text.text:match("^%d") and Screen:scaleBySize(TopBar.PRESET_GAP) or 0
+    local dx = self.light_rest_text.text:match("^%d")
+        and (self:getPresetGap() + Screen:scaleBySize(TopBar.PRESET_GAP)) or 0
     if self.light_rest_text.text ~= "" then
         local rest_c = centers.rest_c or centers.mark_c or ((dot.top + dot.bottom) / 2)
         self.light_rest_text:paintTo(bb, text_x + mark_w + dx, center_y - math.floor(rest_c + 0.5))
