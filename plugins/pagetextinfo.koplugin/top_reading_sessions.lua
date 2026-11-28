@@ -2152,6 +2152,9 @@ end
 
 -- The table of book_complexity.lua (kept until the file changes), or nil and the paths tried
 function ShowLongestSessionsWindow.loadComplexity()
+    -- loaded once when KOReader starts (reader.lua), as calibre.lua: no file read here
+    local global = rawget(_G, "book_complexity")
+    if type(global) == "table" and next(global) ~= nil then return global end
     local lfs = require("libs/libkoreader-lfs")
     local paths = { DataStorage:getSettingsDir() .. "/book_complexity.lua" }
     for _i, path in ipairs(paths) do
@@ -2181,9 +2184,9 @@ end
 
 -- The row of a book in calibre.lua (words, pubdate, complexity_score...), or nil. The key is the file name, as Bookshelf does.
 function ShowLongestSessionsWindow.calibreRow(file)
-    local util = require("util")
-    local ok, data = pcall(function() return util.loadCalibreData and util.loadCalibreData() end)
-    if not ok or type(data) ~= "table" or next(data) == nil then
+    -- loaded once when KOReader starts (reader.lua): _G.calibre_data
+    local data = rawget(_G, "calibre_data")
+    if type(data) ~= "table" or next(data) == nil then
         -- loadCalibreData gave nothing here (the file manager): read settings/calibre.lua itself, kept until it changes
         local path = DataStorage:getSettingsDir() .. "/calibre.lua"
         local mtime = require("libs/libkoreader-lfs").attributes(path, "modification")
@@ -2352,8 +2355,10 @@ local function buildBookCard(w_width, session, book)
     summary_book_reading = session ~= nil
     if session then
         -- reading: this book, the session in progress, its wpm and its pages
+        local t_r = Perf.start()
         local wpm = readWpmSession()
         local pages = getSessionPages(os.time() - session)
+        Perf.log("    session wpm + pages", t_r)
         right_rows = {
             { book and secondsToShortHM(book) or "-",       _("This book") },
             { secondsToShortHM(session),                    _("Session") },
@@ -2370,7 +2375,9 @@ local function buildBookCard(w_width, session, book)
         end
     else
         -- not reading: totals of all the reading
+        local t_r = Perf.start()
         local total_sessions, total_secs, avg_wpm, pages_per_day = loadReadingStats()
+        Perf.log("    loadReadingStats", t_r)
         right_rows = {
             { string.format("%.1fd", total_secs / SECONDS_PER_DAY), _("Total read") },
             { tostring(total_sessions),                     _("Total sessions") },
@@ -2397,13 +2404,17 @@ local function buildBookCard(w_width, session, book)
         end
         cover_cache.card_file = file
         -- what calibre.lua knows about the book fills what the reader does not give (the file manager gives nothing)
+        local t_cal = Perf.start()
         local row = file and ShowLongestSessionsWindow.calibreRow(file) or nil
+        Perf.log("    calibreRow", t_cal)
         if row then
             if words <= 0 then words = tonumber(row.words) or 0 end
             if pub == "" and row.pubdate then pub = tostring(row.pubdate):sub(1, 4) end
         end
         -- no calibre row (or no complexity in it): the entry of book_complexity.lua
+        local t_cx = Perf.start()
         local entry = file and ShowLongestSessionsWindow.complexityOf(file) or nil
+        Perf.log("    complexityOf", t_cx)
         if type(entry) ~= "table" then entry = nil end
         if entry and words <= 0 then words = tonumber(entry.words_calc) or 0 end
         local parts = {}
@@ -2438,6 +2449,7 @@ local function buildBookCard(w_width, session, book)
         return vg
     end
 
+    local t_row = Perf.start()
     local row = buildCardRow(w_width, 0.5,
         function(w, h)
             local inner_w = cardInnerWidth(w)
@@ -2447,6 +2459,7 @@ local function buildBookCard(w_width, session, book)
             }, h)
         end,
         function(w, h) return makeCard(w, buildStatRows(cardInnerWidth(w), right_rows), h) end)
+    Perf.log("    book card widgets (2 passes)", t_row)
     summary_book_card = row
     return row
 end

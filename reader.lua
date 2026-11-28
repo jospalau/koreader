@@ -304,10 +304,31 @@ end
 _G.calibre_data = {}
 local DataStorage = require("datastorage")
 local ffiutil = require("ffi/util")
+local t_calibre = os.clock()
 if ffiutil.realpath(DataStorage:getSettingsDir() .. "/calibre.lua") then
     local ok, calibre_data = pcall(dofile, DataStorage:getSettingsDir() .. "/calibre.lua")
-    _G.calibre_data = calibre_data
+    -- a broken calibre.lua leaves the empty table (not the error message, which pcall gives in its place)
+    if ok and type(calibre_data) == "table" then
+        _G.calibre_data = calibre_data
+    else
+        require("logger").warn("calibre.lua could not be loaded:", calibre_data)
+    end
 end
+require("logger").info(string.format("[LS-PERF] startup: calibre.lua %.1f ms", (os.clock() - t_calibre) * 1000))
+
+-- book_complexity.lua (made by bookComplexity.py), loaded once here like calibre.lua, so the Reading Summary
+-- (top_reading_sessions.lua) does not read it from disk when it opens. A broken or missing file leaves an empty table
+_G.book_complexity = {}
+local t_complexity = os.clock()
+if ffiutil.realpath(DataStorage:getSettingsDir() .. "/book_complexity.lua") then
+    local ok, complexity = pcall(dofile, DataStorage:getSettingsDir() .. "/book_complexity.lua")
+    if ok and type(complexity) == "table" then
+        _G.book_complexity = complexity
+    else
+        require("logger").warn("book_complexity.lua could not be loaded:", complexity)
+    end
+end
+require("logger").info(string.format("[LS-PERF] startup: book_complexity.lua %.1f ms", (os.clock() - t_complexity) * 1000))
 
 local date_and_version_file_path = "./dateandversion"
 local date_and_version = io.open(date_and_version_file_path, "r")
