@@ -694,6 +694,51 @@ function ReadingLocationTracker.getPageCount(ui)
     return nil
 end
 
+-- Reflowable books (EPUB, FB2...): a page number only means something with the current layout. A change of font, size,
+-- margins... (and the reload of the book KOReader does for some of them) moves the text to other pages, so the anchor
+-- page pointed somewhere else and the button showed up, or the place was lost. The anchor is also kept as an xpointer
+-- (a place in the text, which does not move) and its page is looked up again from it.
+local function isRolling(ui)
+    return ui and ui.rolling and ui.document and ui.document.getPageXPointer and true or false
+end
+
+-- Layout the anchor page belongs to: the rendering hash (font, size, margins...) and the page count
+local function layoutKey(ui)
+    local doc = ui.document
+    local okh, hash = pcall(doc.getDocumentRenderingHash, doc, true)
+    local okc, count = pcall(doc.getPageCount, doc)
+    return tostring(okh and hash) .. "|" .. tostring(okc and count)
+end
+
+-- Sets the anchor page and, in reflowable books, the xpointer of that page and the layout it belongs to
+function ReadingLocationTracker.setAnchor(ui, page)
+    ui._rlt_anchor = page
+    ui._rlt_anchor_xp = nil
+    ui._rlt_anchor_layout = nil
+    if page and isRolling(ui) then
+        local ok, xp = pcall(ui.document.getPageXPointer, ui.document, page)
+        if ok and xp then
+            ui._rlt_anchor_xp = xp
+            ui._rlt_anchor_layout = layoutKey(ui)
+        end
+    end
+end
+
+-- Page of the anchor with the current layout. With the same layout the page itself is kept (page -> xpointer ->
+-- page can come back one page off); only after a layout change is it looked up again from the xpointer
+function ReadingLocationTracker.syncAnchor(ui)
+    local xp = ui._rlt_anchor_xp
+    if xp and isRolling(ui) then
+        local key = layoutKey(ui)
+        if key ~= ui._rlt_anchor_layout then
+            local ok, page = pcall(ui.document.getPageFromXPointer, ui.document, xp)
+            if ok and type(page) == "number" and page > 0 then ui._rlt_anchor = page end
+            ui._rlt_anchor_layout = key
+        end
+    end
+    return ui._rlt_anchor
+end
+
 -- Forces a clean repaint of a screen region (used whenever we hide the
 -- overlay outside of a normal page-turn, e.g. on cancel). setDirty(nil, ...)
 -- only re-flashes whatever's already in the screen buffer without calling
@@ -801,7 +846,7 @@ function ReadingLocationTracker.onCancel(ui)
     local overlay = ui._rlt_overlay
     local region = growRegionForShadow(overlay and overlay.box_dimen)
     -- Stop tracking the old position: accept wherever we currently are.
-    ui._rlt_anchor = ui._rlt_current_page or ui._rlt_anchor
+    ReadingLocationTracker.setAnchor(ui, ui._rlt_current_page or ui._rlt_anchor)
     if overlay then
         overlay.visible = false
     end
@@ -811,7 +856,7 @@ end
 function ReadingLocationTracker.onGoBack(ui)
     local overlay = ui._rlt_overlay
     local region = growRegionForShadow(overlay and overlay.box_dimen)
-    local target_page = ui._rlt_anchor
+    local target_page = ReadingLocationTracker.syncAnchor(ui)
     if overlay then
         overlay.visible = false
     end
@@ -832,7 +877,7 @@ function ReadingLocationTracker.setCurrentPageAsReadingLocation(ui)
     end
     local overlay = ui._rlt_overlay
     local region = overlay and overlay.visible and growRegionForShadow(overlay.box_dimen)
-    ui._rlt_anchor = ui._rlt_current_page
+    ReadingLocationTracker.setAnchor(ui, ui._rlt_current_page)
     if overlay then
         overlay.visible = false
     end
@@ -848,7 +893,7 @@ end
 -- entries' enabled_func, so they gray out instead of just no-op'ing/notifying
 -- when tapped.
 function ReadingLocationTracker.isAtReadingLocation(ui)
-    local anchor = ui and ui._rlt_anchor
+    local anchor = ui and ReadingLocationTracker.syncAnchor(ui)
     local current = ui and ui._rlt_current_page
     return not anchor or anchor == current
 end
@@ -875,12 +920,14 @@ function ReadingLocationTracker.refreshOverlayVisibility(ui)
     if not overlay then
         return
     end
-    local anchor = ui._rlt_anchor
+    local anchor = ReadingLocationTracker.syncAnchor(ui)
     local current = ui._rlt_current_page
     local new_side = nil
     if anchor and current then
-        if anchor - current > 1 then
-            new_side = "bottom_right" -- drifted backward: offer to go forward again
+        if anchor - current > 0 then
+            -- went back, even one page: offer to go forward again (it used to allow one page back without the button,
+            -- so going 4 forward and 1 back looked like the furthest page was lost)
+            new_side = "bottom_right"
         elseif current - anchor > 2 then
             new_side = "bottom_left" -- jumped forward: offer to go back
         end
@@ -910,8 +957,18 @@ function ReadingLocationTracker.onPageUpdate(reader_module, new_page_no)
         -- any), falling back to the current page. This comparison is NOT
         -- skipped below - if a pending jump was saved from a previous
         -- session, the overlay can legitimately reappear right away.
+        -- reflowable books: the saved xpointer first (the saved page may be of another layout)
+        local saved_xp = isRolling(ui) and ui.doc_settings and ui.doc_settings:readSetting("readingloc_anchor_xp")
+        if type(saved_xp) == "string" then
+            ui._rlt_anchor_xp = saved_xp
+            ui._rlt_anchor = new_page_no
+            ui._rlt_anchor_layout = nil -- saved with another layout maybe: looked up from the xpointer
+            ReadingLocationTracker.syncAnchor(ui)
+        end
         local saved = ui.doc_settings and ui.doc_settings:readSetting("readingloc_anchor")
-        if type(saved) ~= "number" then
+        if ui._rlt_anchor_xp then
+            saved = ui._rlt_anchor
+        elseif type(saved) ~= "number" then
             saved = nil
         else
             local page_count = ReadingLocationTracker.getPageCount(ui)
@@ -919,16 +976,18 @@ function ReadingLocationTracker.onPageUpdate(reader_module, new_page_no)
                 saved = nil
             end
         end
-        ui._rlt_anchor = saved or new_page_no
+        if not ui._rlt_anchor_xp then
+            ReadingLocationTracker.setAnchor(ui, saved or new_page_no)
+        end
     end
 
-    local anchor = ui._rlt_anchor
+    local anchor = ReadingLocationTracker.syncAnchor(ui)
     if anchor - new_page_no <= 1 and new_page_no - anchor <= 2 then
         -- Only ever advance forward. This is what makes "back one page at a
         -- time" accumulate correctly: a single page back stays inside the
         -- tolerated range, so the anchor must stay put rather than trailing
         -- one page behind on every tap.
-        ui._rlt_anchor = math.max(anchor, new_page_no)
+        if new_page_no > anchor then ReadingLocationTracker.setAnchor(ui, new_page_no) end
     end
 
     ReadingLocationTracker.refreshOverlayVisibility(ui)
@@ -974,7 +1033,8 @@ local orig_saveSettings = ReaderUI.saveSettings
 ReaderUI.saveSettings = function(self, ...)
     if self._rlt_anchor then
         local ok, err = pcall(function()
-            self.doc_settings:saveSetting("readingloc_anchor", self._rlt_anchor)
+            self.doc_settings:saveSetting("readingloc_anchor", ReadingLocationTracker.syncAnchor(self))
+            self.doc_settings:saveSetting("readingloc_anchor_xp", self._rlt_anchor_xp)
         end)
         if not ok then
             logger.warn("ReadingLocationTracker: saveSettings error:", err)
