@@ -25,6 +25,15 @@ local Screen = Device.screen
 -- the Paperwhite) or a queued tap starts a second change.
 local SETTLE_DELAY = 0.2
 
+-- Timing logs (info level): grep "[FM-PERF]". Set to false to silence them.
+local PERF_LOG = false
+local perf_time = require("ui/time")
+local function perfStart() return perf_time.now() end
+local function perfLog(t0, ...)
+    if not PERF_LOG then return end
+    require("logger").info("[FM-PERF]", string.format("%.1f ms", perf_time.to_us(perf_time.since(t0)) / 1000), ...)
+end
+
 return function(PageTextInfo)
 
 -- One pass over the font list. Returns two maps:
@@ -103,6 +112,7 @@ local function purgeFontFaces(self)
         end
         if match then drop[#drop + 1] = key end
     end
+    local t_purge = perfStart()
     local rss_before = residentMb()
     for __, key in ipairs(drop) do faces[key] = nil end
     collectgarbage()
@@ -123,6 +133,7 @@ local function purgeFontFaces(self)
             tostring(rss_before), "-> after GC", tostring(rss_gc),
             "-> after malloc_trim", tostring(residentMb()))
     end)
+    perfLog(t_purge, "purgeFontFaces (GC + malloc_trim),", #drop, "faces")
 end
 
 -- Freeing the faces forces a full garbage collection and a malloc_trim, which can
@@ -233,7 +244,9 @@ function PageTextInfo:applyFont(face)
     end
 
     pcall(sessionFlush, self)   -- the time so far belongs to the previous font
+    local t_set = perfStart()
     self.ui:handleEvent(Event:new("SetFont", face))
+    perfLog(t_set, "SetFont (re-layout):", face)
     lap("SetFont")
     pcall(sessionFlush, self)   -- from here on it is counted for the new one
     return lap
@@ -583,7 +596,12 @@ function PageTextInfo:onShowFonts(page)
         and old_dialog.frame_rect:copy()
     self.fonts_dialog = nil
 
+    local t_show = perfStart()
+    local t_step = perfStart()
     local fonts, names = FontList.getFontArgFunc()
+    perfLog(t_step, "  getFontArgFunc,", #fonts, "fonts")
+    t_step = perfStart()
+    local stats_read = not self.fonts_stats
     if not self.fonts_stats then
         -- Read once per opening of the menu (closeFontsMenu clears it), so the order
         -- does not move while paging
@@ -593,11 +611,16 @@ function PageTextInfo:onShowFonts(page)
         if cut and st and st > 0 and st < cut then cut = st end
         self.fonts_stats = getFontStats(cut, okF and fsess or nil)
     end
+    if stats_read then perfLog(t_step, "  getFontStats (SQL)") end
+    t_step = perfStart()
     local okS, sess = pcall(sessionFlush, self)
     fonts, names = pinFonts(fonts, names, self.fonts_stats, okS and sess and sess.secs or nil)
+    perfLog(t_step, "  sessionFlush + pinFonts")
     local current = ui.font.font_face
     if not self.font_paths then
+        t_step = perfStart()
         self.font_paths, self.font_styles = buildFaceMaps()
+        perfLog(t_step, "  buildFaceMaps")
     end
 
     -- Page to show: if none requested, jump to the page of the current font
@@ -737,7 +760,10 @@ function PageTextInfo:onShowFonts(page)
             and self:getFontReadability(cur, self.font_paths and self.font_paths[cur])
         return text .. "  |  " .. (rating or "n/a")
     end
+    t_step = perfStart()
     local caption = buildCaption(current)
+    perfLog(t_step, "  buildCaption (x-height + readability)")
+    local getface_ms, getface_n = 0, 0
 
     local grid = VerticalGroup:new{ align = "center" }
 
@@ -773,7 +799,10 @@ function PageTextInfo:onShowFonts(page)
         local text_widget
         local path = face and self.font_paths[face]
         if path then
+            local t_face = perfStart()
             local ok, font_face = pcall(Font.getFace, Font, path, FONT_SIZE)
+            getface_ms = getface_ms + perf_time.to_us(perf_time.since(t_face)) / 1000
+            getface_n = getface_n + 1
             if ok and font_face then
                 text_widget = TextWidget:new{
                     text = label,
@@ -956,6 +985,7 @@ function PageTextInfo:onShowFonts(page)
         -- font once the font has been applied and the book laid out again
         -- (see markCurrent, called from the timer below)
         self.busy = true
+        local t_tap = perfStart()
         -- Like KOReader's own config panel (ConfigDialog:onConfigChoose): the
         -- change is applied two ticks after the tap, not inside the tap
         -- handler, so the gesture is completely handled before the re-layout
@@ -988,7 +1018,10 @@ function PageTextInfo:onShowFonts(page)
                 -- The caption (x-height, rating) can be measured now: SetFont has
                 -- already laid the book out (see above), so the engine reports the
                 -- new font. It is refreshed together with the cell and the page.
+                local t_cap = perfStart()
                 pcall(self.updateCaptions, self, face)
+                perfLog(t_cap, "  updateCaptions")
+                perfLog(t_tap, "font change applied (tap -> layout + caption)")
                 UIManager:setDirty(self, "ui", self.frame_rect)
                 -- The book is laid out again a couple of ticks from now and the
                 -- whole page is refreshed with the "partial" mode, which can
@@ -1001,6 +1034,7 @@ function PageTextInfo:onShowFonts(page)
                     -- The caption is already up to date: this is only the clean
                     -- "ui" refresh after the page refresh
                     UIManager:setDirty(dlg, "ui", dlg.frame_rect)
+                    perfLog(t_tap, "font change settled (menu selectable again)")
                     -- Everything is done in this step (layout, correction, caches).
                     -- Taps made while the loop was blocked have already reached the
                     -- dialog and were dealt with while it was locked: it is selectable
@@ -1144,10 +1178,15 @@ function PageTextInfo:onShowFonts(page)
     local region = frame_rect
     if old_region then region = region:combine(old_region) end
 
+    perfLog(t_show, string.format("onShowFonts page %d built (getFace x%d: %.1f ms)",
+        page, getface_n, getface_ms))
     UIManager:show(dialog, "ui", region)
     if old_dialog then
         UIManager:close(old_dialog, "ui", region)
     end
+    -- Two ticks on, i.e. after the repaint of the menu (nextTick can still run
+    -- before it, in the same pass of the loop)
+    UIManager:tickAfterNext(function() perfLog(t_show, "onShowFonts page", page, "painted") end)
     return true
 end
 
