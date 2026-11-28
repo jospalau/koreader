@@ -72,7 +72,10 @@ if not ReaderDogear._custom_dogear_patched then
         local base_size = new_dogear_size or self.dogear_max_size
         -- Already built for this stock size: nothing to do.
         -- (Without this, every margin / layout event rebuilt the icon from scratch.)
-        if self._custom_base_size == base_size and self._custom_icon_active then
+        -- Only while the widgets are really there: the Dogear manager plugin clears dogear_size and frees the icon
+        -- before calling setupDogear (applyDogearToLive, at every book opening). Returning then left dogear_size and
+        -- icon nil, and the next updateDogearOffset (switching to scroll mode) crashed on the nil size.
+        if self._custom_base_size == base_size and self._custom_icon_active and self.dogear_size and self.icon then
             return
         end
         self._custom_base_size, self._custom_icon_active = nil, nil
