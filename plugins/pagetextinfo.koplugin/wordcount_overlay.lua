@@ -315,11 +315,19 @@ local function sessionWpm(stats)
     return minutes >= MIN_WPM_MINUTES and math.floor(words / minutes) or 0
 end
 
+-- The top bar owns legibility (topbar.lua): it measures the page and keeps the tracker
+local function topbarOf(self)
+    local tb = self.ui and self.ui.view and self.ui.view.topbar
+    local legi = tb and tb.legi
+    if legi and legi.measureLegibility then return legi end
+end
+
 local function legibilityText(self)
-    if not self.measureLegibility then return "\226\128\147" end
-    local ok, err = pcall(self.measureLegibility, self)
+    local tb = topbarOf(self)
+    if not tb then return "\226\128\147" end
+    local ok, err = pcall(tb.measureLegibility, tb)
     if not ok then logger.warn("wordcount legibility:", err) end
-    local tracker, doc = self.legibility, self.ui.document
+    local tracker, doc = tb.legibility, self.ui.document
     local r = tracker and tracker.result
     if not r then return "\226\128\147" end
     local okh, hash = pcall(doc.getDocumentRenderingHash, doc, true)
@@ -362,8 +370,9 @@ local function updateInfoPanels(self)
         setLine(panel, 3, "Legibility " .. leg)
         -- below: every parameter with its value, the points it costs alone and its weight (legibility.lua)
         local details = {}
-        if SHOW_LEGIBILITY_DETAILS and self.legibility and leg ~= "\226\128\147" then
-            local ok, d = pcall(self.legibility.detailLines, self.legibility)
+        local tracker = topbarOf(self) and topbarOf(self).legibility
+        if SHOW_LEGIBILITY_DETAILS and tracker and leg ~= "\226\128\147" then
+            local ok, d = pcall(tracker.detailLines, tracker)
             if ok and d then details = d end
         end
         setExtraLines(panel, details)

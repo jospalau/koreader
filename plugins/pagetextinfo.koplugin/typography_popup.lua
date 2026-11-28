@@ -431,7 +431,15 @@ local function distanceButton(fonts, layout)
     return padded(layout.padding_h, frame), frame
 end
 
-local function classifyLeading(lf, x_height, ascender, descender)
+-- The top bar defines the line spacing bands (topbar.legi:classifyLeading, typography.lua): asked there when it is available, so the popup
+-- always says the same word as the top bar. This copy is only the fallback without a top bar
+local function classifyLeading(lf, x_height, ascender, descender, topbar)
+    if topbar and topbar.classifyLeading then
+        local ok, label = pcall(topbar.classifyLeading, topbar, lf, x_height, ascender, descender)
+        if ok and type(label) == "string" then
+            return (label:gsub(" ", "_")), (label:gsub("^%l", string.upper))
+        end
+    end
     if not x_height or x_height == 0 then
         return "invalid", "Invalid"
     end
@@ -633,7 +641,9 @@ local function gatherData(ui)
     -- "Name-Regular" is not a file and KOReader logs an error for it every time
     local face_path = (pti and pti.resolveFace and pti:resolveFace(
         (ui.font and ui.font.font_face) or data.font_face)) or data.font_face_clean
-    local face_base = Font:getFace(face_path, px, 0, true)
+    -- at the size chosen (not the one drawn), as the top bar does: ascender / descender only give the ratio safe_min,
+    -- and the same size keeps the word of the line spacing the same as in the top bar
+    local face_base = Font:getFace(face_path, ptToPx(pt, display_dpi), 0, true)
     local xh_px, xh_estimated
     -- rem factor of the book's text (pagetextinfo): the x-height of `info` is already
     -- multiplied by it, because the text is really drawn that much smaller
@@ -658,11 +668,25 @@ local function gatherData(ui)
 
             if ok and xh2 and ascender and descender then
                 -- Leading is a ratio between two lengths of the same text: with a book in
-                -- rem both shrink by the same factor, so the x-height WITHOUT it is used
-                local xh_lead = data.xh_rem and (xh_px / data.xh_rem) or xh_px
-                data.leading_factor = (1.2 * px * line_spacing_factor) / xh_lead
+                -- rem both shrink by the same factor. px (info.px) and xh_px (info.rows) are both
+                -- the ones really drawn, rem included, so they are used as they are (before, the
+                -- x-height was divided by the rem factor while px kept it: lF came out x rem)
+                local topbar = ui.view and ui.view.topbar and ui.view.topbar.legi
+                -- estimate of the top bar, with the same arguments: size chosen x rem factor of the book (info.rem;
+                -- nil when the page shows the text is not scaled) and the x-height drawn
+                local size_px = ptToPx(pt, display_dpi)
+                local rem = (info and info.rem) or 1
+                data.leading_factor = (topbar and topbar.estimateLeading
+                    and topbar:estimateLeading(size_px, rem, configurable.line_spacing, xh_px))
+                    or (1.2 * size_px * rem * line_spacing_factor) / xh_px
+                -- the line spacing measured on the page, when there is one (same figure as the top bar)
+                local okm, m = pcall(function() return topbar and topbar.getMeasuredLeading and topbar:getMeasuredLeading() end)
+                data.leading_estimated = true
+                if okm and m and m.lf then
+                    data.leading_factor, data.leading_estimated = m.lf, false
+                end
                 data.leading_key, data.leading_text =
-                    classifyLeading(data.leading_factor, xh2, ascender, descender)
+                    classifyLeading(data.leading_factor, xh2, ascender, descender, topbar)
             else
                 logger.warn("TextInfoPopup getAscDesc error:", xh2)
             end
@@ -867,7 +891,8 @@ local function buildSections(data, fonts, layout)
             mmFromArcmin(CPS_ARCMIN, READING_DISTANCE_MM)) },
         { "vs CPS",  data.x_height_cps or "?" },
         { "Leading", data.leading_text and
-            string.format("%.2f× [%s]", data.leading_factor, data.leading_text) or "N/A" },
+            string.format("%s%.2f× [%s]", data.leading_estimated and "~" or "", data.leading_factor,
+                data.leading_text) or "N/A" },
         { "vs Pref", data.x_height_vs_pref or "?" },
         { "Preferred", string.format("%s′ = %.2fmm", fmtArc(PREFERRED_ARCMIN),
             mmFromArcmin(PREFERRED_ARCMIN, READING_DISTANCE_MM)) },

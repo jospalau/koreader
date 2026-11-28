@@ -1342,16 +1342,39 @@ function ReaderStatistics:insertDBSessionStats()
     local pct_end = self:getCurrentProgress()
     -- conn:exec('BEGIN;')
     local cols = "id_book, start_time, duration, total_pages, wpm, id_device, font_name, words, read_secs, book_words, ref_total, ref_pages"
+    local typo = {}
+    pcall(function()
+        -- the top bar owns the figures of legibility (topbar.lua)
+        local tb = self.ui.view and self.ui.view.topbar
+        local topbar = tb and tb.legi
+        if topbar and topbar.getSessionTypography then
+            typo = topbar:getSessionTypography(self.start_current_period) or {}
+        end
+    end)
     local marks = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
     local args = {
         id_book, self.start_current_period, duration_raw, self._total_pages, wpm_session, self.devices[device],
-        self.ui.document._document:getFontFace(), math.floor(self._total_words), math.floor(self._total_read_time),
+        -- font of the configuration read the longest (the same one as xh_mm, cpl, lf); the one now set otherwise
+        typo.font or self.ui.document._document:getFontFace(), math.floor(self._total_words), math.floor(self._total_read_time),
         book_words, ref_total, ref_pages,
     }
     local n_args = 12
+    -- typography of the session (page text info: x-height in mm with the rem of the book, characters per line,
+    -- line spacing lF measured on the page) of the configuration read the longest in the session. Only physical figures of the page are kept:
+    -- they mean the same forever. The legibility grade is not stored (its formula may still change).
+    -- Columns added by hand too, like the ones above:
+    --   ALTER TABLE wpm_stat_data ADD COLUMN xh_mm REAL;
+    --   ALTER TABLE wpm_stat_data ADD COLUMN cpl REAL;
+    --   ALTER TABLE wpm_stat_data ADD COLUMN lf REAL;
+    local function round(x, d)
+        if type(x) ~= "number" then return nil end
+        local f = 10 ^ d
+        return math.floor(x * f + 0.5) / f
+    end
     local optional = {
         { "ref_start", session_start_ref }, { "ref_end", ref_end },
         { "pct_start", pct_start }, { "pct_end", pct_end },
+        { "xh_mm", round(typo.xh_mm, 3) }, { "cpl", round(typo.cpl, 1) }, { "lf", round(typo.lf, 3) },
     }
     for _i, col in ipairs(optional) do
         if extra_cols[col[1]] then

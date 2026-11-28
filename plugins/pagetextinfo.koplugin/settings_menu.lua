@@ -655,433 +655,52 @@ local function buildRows(ui)
 end
 
 -- x-height of a font ------------------------------------------------------
--- The simplest measurement: the x-height stored in the font file (what
--- face.ftsize:getXHeight() returns), read ONCE per face and cached. It is a
--- fraction of the em, so for any size:  x-height (mm) = ratio * pt * 25.4 / 72.
-
-local FontList = require("fontlist")
-local _face_cache = {}   -- [family name] = path or guessed name
-
--- Real file of the Regular style of a family, found through KOReader's
--- font list. Falls back to the old "Name-Regular" guess.
-local function resolveFace(raw_name)
-    if _face_cache[raw_name] then return _face_cache[raw_name] end
-    local function norm(s) return (s:gsub("%s+", ""):lower()) end
-    local want = norm(raw_name)
-
-    FontList:getFontList()   -- makes sure fontinfo is filled
-    local best, any
-    for path, info in pairs(FontList.fontinfo or {}) do
-        for __, f in ipairs(info) do
-            if f.name and norm(f.name) == want then
-                -- tie-break on path so the result doesn't depend on pairs() order
-                if not f.bold and not f.italic then
-                    if not best or path < best then best = path end
-                elseif not any or path < any then
-                    any = path
-                end
-            end
-        end
-    end
-
-    -- No family called like that: look at the file names ("NV_Scarlet-Regular.ttf" for
-    -- "NVScarlet"), ignoring case and everything that is not a letter or a digit
-    if not best and not any then
-        local function alnum(x) return (x:lower():gsub("[^%w]", "")) end
-        local w = alnum(raw_name)
-        for path in pairs(FontList.fontinfo or {}) do
-            local stem = alnum((path:match("([^/]+)$") or path):gsub("%.%w+$", ""))
-            if stem == w .. "regular" or stem == w then
-                if not best or path < best then best = path end
-            end
-        end
-    end
-
-    -- Only cache real matches. The "Name-Regular" guess is not cached
-    -- (the font list may not be ready yet).
-    if best or any then
-        _face_cache[raw_name] = best or any
-        return best or any
-    end
-    return (raw_name:gsub("%s+", "") .. "-Regular")
-end
-
--- Font:getFace keeps every face it loads in Font.faces for good, and a face is a
--- whole font file mapped in memory. The face made only to read the x-height is
--- taken out of that cache right away.
-local function releaseFace(face)
-    if not face then return end
-    local faces = Font.faces
-    if type(faces) == "table" then
-        for k, v in pairs(faces) do
-            if v == face then faces[k] = nil; break end
-        end
+-- Everything about the x-height (font files, the engine, the rem factor of the book from calibre.lua or the CSS) lives
+-- in typography.lua (frontend/apps/reader/modules/), owned by the top bar as topbar.legi. These are only doors to it, with the names
+-- the rest of the plugin uses.
+-- loaded with pcall: if typography.lua fails, the plugin still loads (the error goes to the log)
+local Typography
+do
+    local ok, mod = pcall(require, "apps/reader/modules/typography")
+    if ok then Typography = mod
+    else
+        require("logger").warn("PageTextInfo: typography.lua not loaded:", mod)
+        Typography = {
+            resolveFaceName = function(name) return name end,
+            bookRemScaleOf = function() return 1 end,
+            rawFontXHeightInfo = function() return nil end,
+        }
     end
 end
+local function resolveFace(raw_name) return Typography.resolveFaceName(raw_name) end
 
-local XH_READ_PX = 100
-local _ratio_cache = {}   -- [font file] = x-height / em  (false when it can't be read)
-
-local function xHeightRatioOfPath(path)
-    local cached = _ratio_cache[path]
-    if cached ~= nil then return cached or nil end
-    local ratio = false
-    local face = Font:getFace(path, XH_READ_PX, 0, true)
-    if face and face.ftsize then
-        local size = face.size or XH_READ_PX
-        local ok, xh = pcall(function() return face.ftsize:getXHeight() end)
-        if ok and xh and xh > 0 and size > 0 then
-            ratio = ((xh < 1) and xh or (xh / size))
-        end
-    end
-    releaseFace(face)
-    _ratio_cache[path] = ratio
-    dlog("xHeightRatio:", path, "->", ratio)
-    return ratio or nil
+-- the object of the top bar (topbar.legi, typography.lua)
+local function topbarOf(self)
+    local tb = self and self.ui and self.ui.view and self.ui.view.topbar
+    local legi = tb and tb.legi
+    if legi and legi.getFontXHeightInfo then return legi end
 end
 
--- Rows of the x-height as crengine draws them --------------------------------
--- What the eye sees is a whole number of pixel rows, not the design value of the
--- font file: crengine draws whole pixel sizes, and the hinting snaps the letters to
--- the pixel grid. So the number shown is the height in rows of the typical letters
--- (round ones included, the way the eye judges them), measured at the pixel size
--- really drawn and with the hinting in use:
---   1) asked to the engine itself (patched koreader-base: doc:getGlyphTops, only for
---      the face now in the book);
---   2) else FreeType, opened directly with the load flags crengine uses for the
---      hinting mode (shown with a "~"; it does not apply the base weight);
---   3) else the design value ratio * px (also "~").
-
--- Letters whose top is at the x-height, with their frequency in English text (%)
-local TYPICAL_LETTERS = {
-    e = 12.7, a = 8.2, o = 7.5, n = 6.7, s = 6.3, r = 6.0, c = 2.8, u = 2.8,
-    m = 2.4, w = 2.4, g = 2.0, y = 2.0, p = 1.9, v = 1.0, x = 0.15, q = 0.1, z = 0.07,
-}
-
-local function weightedMedian(tops)   -- tops: { { top, weight }, ... }
-    if #tops == 0 then return nil end
-    table.sort(tops, function(a, b) return a[1] < b[1] end)
-    local total = 0
-    for __, t in ipairs(tops) do total = total + t[2] end
-    local acc = 0
-    for __, t in ipairs(tops) do
-        acc = acc + t[2]
-        if acc >= total / 2 then return t[1] end
-    end
-    return tops[#tops][1]
+PageTextInfo.getBookRemScale = function(self)
+    local tb = topbarOf(self)
+    if tb then return tb:getBookRemScale() end
+    return Typography.bookRemScaleOf(self.ui)
 end
-
--- The load flags crengine uses (lvfntman.cpp): [hinting mode] = flags
-local FT_LOAD_NO_HINTING, FT_LOAD_RENDER = 0x2, 0x4
-local FT_LOAD_FORCE_AUTOHINT, FT_LOAD_NO_AUTOHINT = 0x20, 0x8000
-local FT_LOAD_TARGET_LIGHT = 0x10000
-local HINT_LOAD_FLAGS = {
-    [0] = FT_LOAD_RENDER + FT_LOAD_TARGET_LIGHT + FT_LOAD_NO_AUTOHINT + FT_LOAD_NO_HINTING,   -- off
-    [1] = FT_LOAD_RENDER + FT_LOAD_TARGET_LIGHT + FT_LOAD_NO_AUTOHINT,                        -- native
-    [2] = FT_LOAD_RENDER + FT_LOAD_TARGET_LIGHT + FT_LOAD_FORCE_AUTOHINT,                     -- auto
-}
-
--- Same library KOReader's own ffi/freetype.lua uses; the load name changes with the
--- version / platform, so several are tried. Loaded and initialised once.
-local _ft   -- { ffi, lib, library }, or false when FreeType can't be reached
-local function getFreeType()
-    if _ft ~= nil then return _ft or nil end
-    _ft = false
-    local ok = pcall(function()
-        local ffi = require("ffi")
-        require("ffi/freetype_h")   -- C declarations (FT_Library, FT_Face, ...)
-        pcall(require, "ffi/loadlib")
-        local lib
-        for __, try in ipairs({
-            function() return ffi.loadlib("freetype", "6") end,
-            function() return ffi.load("freetype") end,
-            function() return ffi.load("libs/libfreetype.so.6") end,
-            function() return ffi.load("libfreetype.so.6") end,
-        }) do
-            local ok2, l = pcall(try)
-            if ok2 and l then lib = l; break end
-        end
-        if not lib then return end
-        local library = ffi.new("FT_Library[1]")   -- one for the whole session
-        if lib.FT_Init_FreeType(library) == 0 then
-            _ft = { ffi = ffi, lib = lib, library = library }
-        end
-    end)
-    if not ok then _ft = false end
-    return _ft or nil
-end
-
-local _rows_cache = {}   -- [key] = rows, or false when it can't be measured
-
--- Rows of the typical letters at `px`, loaded straight through FreeType
-local function freeTypeRows(path, px, hint)
-    local flags = HINT_LOAD_FLAGS[hint]
-    if not flags or type(path) ~= "string" or not path:find("/", 1, true) then return nil end
-    local key = path .. "|" .. hint .. "|" .. px .. "|ft"
-    if _rows_cache[key] ~= nil then return _rows_cache[key] or nil end
-    local rows = false
-    pcall(function()
-        local ft = getFreeType()
-        if not ft then return end
-        local face = ft.ffi.new("FT_Face[1]")
-        pcall(function()
-            if ft.lib.FT_New_Face(ft.library[0], path, 0, face) ~= 0 then return end
-            if ft.lib.FT_Set_Pixel_Sizes(face[0], 0, px) ~= 0 then return end
-            local tops = {}
-            for ch, w in pairs(TYPICAL_LETTERS) do
-                local gi = ft.lib.FT_Get_Char_Index(face[0], string.byte(ch))
-                if gi ~= 0 and ft.lib.FT_Load_Glyph(face[0], gi, flags) == 0 then
-                    local t = tonumber(face[0].glyph.bitmap_top)
-                    if t and t > 0 then tops[#tops + 1] = { t, w } end
-                end
-            end
-            rows = weightedMedian(tops) or false
-        end)
-        -- Always release the face, even if the measurement failed
-        if face[0] ~= nil then pcall(function() ft.lib.FT_Done_Face(face[0]) end) end
-    end)
-    _rows_cache[key] = rows
-    return rows or nil
-end
-
--- Rows of the typical letters asked to the engine for the face now in the book
--- (needs the getGlyphTops patch; nil without it, or when the engine scaled the size)
-local _letters
-local function engineRows(ui, px, hint)
-    local d = ui.document and ui.document._document
-    if not (d and d.getGlyphTops) then
-        dlog("engineRows: doc:getGlyphTops is NOT available")
-        return nil
-    end
-    local weight = ui.document.configurable.font_base_weight or 0
-    local key = tostring(ui.font and ui.font.font_face) .. "|" .. hint .. "|" .. px .. "|" .. weight .. "|eng"
-    if _rows_cache[key] ~= nil then return _rows_cache[key] or nil end
-    if not _letters then
-        local l = {}
-        for ch in pairs(TYPICAL_LETTERS) do l[#l + 1] = ch end
-        _letters = table.concat(l)
-    end
-    local rows = false
-    local ok, t, used = pcall(d.getGlyphTops, d, _letters, px)
-    dlog("engineRows: asked px=", px, "used=", used, "ok=", ok)
-    if ok and type(t) == "table" and used == px then
-        local tops = {}
-        for ch, w in pairs(TYPICAL_LETTERS) do
-            local v = t[ch]
-            if v and v > 0 then tops[#tops + 1] = { v, w } end
-        end
-        rows = weightedMedian(tops) or false
-    end
-    _rows_cache[key] = rows
-    return rows or nil
-end
-
--- Public method (used by the fonts menu in font_selection_menu.lua): x-height of a
--- face (by name) at the size now set in the book. Returns { ratio, mm, pt, px, rows,
--- estimated } or nil when it can't be read. `ratio` is the design x-height as a
--- fraction of the em (from the font file); `mm` is the one drawn (rows of pixels).
--- `estimated` is true when it did not come from the engine.
-local function xHeightInfo(ui, face, scale)
-    if not (ui and ui.document and face) then return nil end
-    local ok, info = pcall(function()
-        local path = resolveFace(face)
-        local ratio = xHeightRatioOfPath(path)
-        if not ratio then return nil end
-        local pt = ui.font.configurable.font_size
-        local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
-        -- Pixel size really drawn (whole pixels, as crengine does it)
-        local px
-        local okp, n = pcall(function() return ui.document._document:getFontSize() end)
-        if okp and n and n > 0 then px = n else px = math.floor(dpi * pt / 72 + 1e-6) end
-        -- Book text in rem: the pixel size really drawn is the chosen one times the factor
-        if scale then px = math.max(1, math.floor(px * scale + 0.5)) end
-        local hint = getHinting(ui)
-        local rows, estimated
-        if face == currentFace(ui) then rows = engineRows(ui, px, hint) end
-        if not rows then
-            rows = freeTypeRows(path, px, hint)
-            estimated = true
-        end
-        if not rows then rows = ratio * px end
-        dlog("xHeightInfo:", face, "px=", px, "hint=", hint,
-            "weight=", ui.document.configurable.font_base_weight, "rows=", rows,
-            estimated and "(FreeType/design)" or "(engine)")
-        return { ratio = ratio, mm = rows * 25.4 / dpi, pt = pt, px = px, rows = rows,
-                 estimated = estimated and true or false }
-    end)
-    if not ok then
-        require("logger").warn("[PTI] getFontXHeightInfo failed:", info)
-        return nil
-    end
-    return info
-end
-
--- rem scale of the book's main text ---------------------------------------------
--- Many epubs set the main text in rem (0.88rem, 0.75rem...), so what is really on
--- screen is smaller than the size chosen. The book's own style is read here (once
--- per book, cached): the stylesheets and a sample of the larger chapters of the epub.
--- The class most used by the main text (p, div, li, blockquote) with a font-size in rem
--- gives the factor. The x-height shown is multiplied by it, unless a style tweak that
--- puts the main text at the chosen size is on ("Reset main text font size" or
--- "Ignore publisher font sizes").
-local REM_MIN_SHARE = 0.30   -- the class must be on at least 30% of the main text blocks
-
--- Pure calculation: htmls / csss are lists of texts. Returns the factor or nil.
-local function bodyRemFromContent(htmls, csss)
-    local MAIN = { p = true, div = true, li = true, blockquote = true }
-    local counts, total = {}, 0
-    for __, h in ipairs(htmls) do
-        for raw_tag, attrs in h:gmatch("<(%a[%w]*)([^>]*)>") do
-            local tag = raw_tag:lower()
-            if MAIN[tag] then
-                total = total + 1
-                counts[tag] = (counts[tag] or 0) + 1
-                local cls = attrs:match('%sclass%s*=%s*"([^"]*)"') or attrs:match("%sclass%s*=%s*'([^']*)'")
-                if cls then
-                    for c in cls:gmatch("%S+") do
-                        counts["." .. c] = (counts["." .. c] or 0) + 1
-                    end
-                end
-            end
-        end
-    end
-    if total == 0 then return nil end
-
-    local rules = {}    -- ".class" or "p" -> font-size in rem (the last rule wins)
-    for __, css in ipairs(csss) do
-        css = (css:gsub("/%*.-%*/", ""))
-        for head, body in css:gmatch("([^{}]+){([^{}]*)}") do
-            local v = body:match("font%-size%s*:%s*([%d%.]+)%s*rem")
-            v = v and tonumber(v)
-            if v then
-                for sel in head:gmatch("[^,]+") do
-                    local last = sel:match("([^%s>+~]+)%s*$")
-                    if last and not last:find(":", 1, true) and not last:find("[", 1, true) then
-                        local cls = last:match("^%a*%.([%w_-]+)$")      -- .x  or  p.x
-                        local key = cls and ("." .. cls)
-                            or (MAIN[last:lower()] and last:lower()) or nil
-                        if key then rules[key] = v end
-                    end
-                end
-            end
-        end
-    end
-
-    local best_key, best_n
-    for key in pairs(rules) do
-        local n = counts[key] or 0
-        if not best_n or n > best_n then best_key, best_n = key, n end
-    end
-    dlog("bodyRem: main blocks=", total, "best class=", best_key, "blocks=", best_n,
-        "rem=", best_key and rules[best_key])
-    if not best_key or best_n / total < REM_MIN_SHARE then return nil end
-    local v = rules[best_key]
-    if math.abs(v - 1) < 0.01 then return nil end
-    return v
-end
-
--- Reads the stylesheets and the largest chapters of the epub (KOReader's archiver).
-local function loadEpubContent(path)
-    local ok, Archiver = pcall(require, "ffi/archiver")
-    if not ok then return nil end
-    local arc = Archiver.Reader:new()
-    if not arc:open(path) then return nil end
-    local css_names, html_files = {}, {}
-    for entry in arc:iterate() do
-        if entry.mode == "file" then
-            local low = entry.path:lower()
-            if low:match("%.css$") and (entry.size or 0) < 2000000 then
-                css_names[#css_names + 1] = entry.path
-            elseif (low:match("%.xhtml$") or low:match("%.html?$")) and (entry.size or 0) > 3000 then
-                html_files[#html_files + 1] = { path = entry.path, size = entry.size or 0 }
-            end
-        end
-    end
-    table.sort(html_files, function(a, b) return a.size > b.size end)
-    local csss, htmls = {}, {}
-    for __, name in ipairs(css_names) do
-        csss[#csss + 1] = arc:extractToMemory(name) or ""
-    end
-    for i = 1, math.min(10, #html_files) do
-        htmls[#htmls + 1] = arc:extractToMemory(html_files[i].path) or ""
-    end
-    arc:close()
-    return htmls, csss
-end
-
--- The factor comes first from the global calibre_data (loaded from calibre.lua, key =
--- file name; "rem" is the field written by executeGenerateCollections). The estimate
--- from the epub is only the fallback.
-local function calibreRem(path)
-    local data = _G.calibre_data
-    local entry = type(data) == "table" and data[path:match("([^/]+)$")]
-    local v = type(entry) == "table" and tonumber(entry.rem)
-    if v and v > 0 and v <= 1.5 then return v end
-    return nil
-end
-
-local _rem_cache = {}   -- [book path] = factor, or false when there is none
-local function bookRemFactor(path)
-    if type(path) ~= "string" or not path:lower():match("%.epub$") then return nil end
-    local c = _rem_cache[path]
-    if c == nil then
-        c = false
-        local from_calibre = calibreRem(path)
-        if from_calibre then
-            c = (from_calibre ~= 1) and from_calibre or false   -- 1.0 = no rem factor
-        else
-            local ok, scale = pcall(function()
-                local htmls, csss = loadEpubContent(path)
-                return htmls and bodyRemFromContent(htmls, csss)
-            end)
-            if ok and scale then c = scale
-            elseif not ok then require("logger").warn("[PTI] book rem scale failed:", scale) end
-        end
-        dlog("bookRemFactor:", path, c, from_calibre and "(calibre)" or "(estimate)")
-        _rem_cache[path] = c
-    end
-    return c or nil
-end
-
-local function bookRemScale(ui)
-    local scale = bookRemFactor(ui and ui.document and ui.document.file)
-    dlog("bookRemScale: factor=", scale, "styletweak=", ui and ui.styletweak ~= nil)
-    if not scale then return nil end
-    -- Tweaks that put the main text at the chosen size: the factor no longer applies.
-    -- Read the same way as the tweak buttons (tweakIdOn), not through another API.
-    local st = ui.styletweak
-    if st then
-        for __, id in ipairs({ "font_size_most_reset", "font_size_all_inherit" }) do
-            if tweakIdOn(st, id) then dlog("bookRemScale: off,", id, "is on"); return nil end
-        end
-    end
-    return scale
-end
-PageTextInfo.getBookRemScale = function(self) return bookRemScale(self.ui) end
 PageTextInfo.resolveFace = function(self, name) return resolveFace(name) end
--- Loadable name (real file when it is found) of the face now in the book. Used by the
--- top bar, which otherwise builds the made-up "Name-Regular" that is not a file.
+-- Loadable name (real file when it is found) of the face now in the book
 PageTextInfo.getFaceName = function(self)
-    local face = self.ui and self.ui.font and self.ui.font.font_face
-    if not face and self.ui and self.ui.document and self.ui.document._document then
-        face = self.ui.document._document:getFontFace()
-    end
+    local tb = topbarOf(self)
+    if tb then return tb:getFaceName() end
+    local face = currentFace(self.ui)
     return face and resolveFace(face) or nil
 end
 
-function PageTextInfo:getFontXHeightInfo(face)
-    local xi = xHeightInfo(self.ui, face)
-    local scale = xi and bookRemScale(self.ui)
-    if scale then
-        -- Asked again to the engine at the size really drawn (chosen size x factor)
-        local xs = xHeightInfo(self.ui, face, scale)
-        if xs then
-            xs.rem = scale                   -- shown as "(rem)"
-            xs.mm_nominal = xi.mm            -- at the size chosen, without the book's scale
-            return xs
-        end
-    end
-    return xi
+-- x-height of a face at the size now set (topbar.lua / legibility.lua: rem of the book included and, for the face now
+-- in the book, checked against the page). raw = true: the font's own figures only
+function PageTextInfo:getFontXHeightInfo(face, raw)
+    local tb = topbarOf(self)
+    if tb then return tb:getFontXHeightInfo(face, raw) end
+    return Typography.rawFontXHeightInfo(self.ui, face)
 end
 
 -- Readability rating of a font (HIGH / MEDIUM / LOW) -------------------------
@@ -1212,9 +831,21 @@ local function leadingText(ui, face, info)
     local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
     local size_px = math.floor(dpi * conf.font_size / 72 + 0.5)
     local x_height = info.mm * dpi / 25.4
-    local lf = (1.2 * size_px * ((conf.line_spacing or 100) / 100)) / x_height
-    local text = string.format("%.2f", lf)
-    local topbar = ui.view and ui.view.topbar
+    -- info.mm already has the rem factor of the book (the text is drawn that much smaller), and so has the 1.2 em
+    -- line: both are multiplied by it, as the top bar does (without it the lF of rem books came out 1/rem too big)
+    local topbar = ui.view and ui.view.topbar and ui.view.topbar.legi
+    local lf
+    if topbar and topbar.estimateLeading then
+        lf = topbar:estimateLeading(size_px, info.rem, conf.line_spacing, x_height)
+    end
+    lf = lf or (1.2 * size_px * (info.rem or 1) * ((conf.line_spacing or 100) / 100)) / x_height
+    local measured
+    -- the font now in the book: the line spacing measured on the page, the same figure as the top bar
+    if face == currentFace(ui) and topbar and topbar.getMeasuredLeading then
+        local okm, m = pcall(topbar.getMeasuredLeading, topbar)
+        if okm and m and m.lf then lf, measured = m.lf, true end
+    end
+    local text = string.format("%s%.2f", measured and "" or "~", lf)
     if topbar and topbar.classifyLeading then
         local ok, label = pcall(function()
             local face_base = Font:getFace(resolveFace(face), size_px, 0, true)
@@ -1244,7 +875,9 @@ local function buildTitleSegments(ui)
     table.insert(line1, { text = string.format("%gpt", pt), bold = true })
     table.insert(line1, { text = "  |  x-height " })
     -- Through getFontXHeightInfo, so the rem scale of the book's text is applied
-    local info = PageTextInfo.getFontXHeightInfo({ ui = ui }, font_name)
+    -- (through the plugin instance when there is one, so the current font gets the x-height checked against the page)
+    local pti = ui.pagetextinfo
+    local info = PageTextInfo.getFontXHeightInfo(pti or { ui = ui }, font_name)
     table.insert(line1, { text = info and string.format("%s%.2fmm%s", info.estimated and "~" or "", info.mm,
         info.rem and " (rem)" or "") or "n/a", bold = true })
     -- Leading, next to the x-height (same value as the top bar's "lF")

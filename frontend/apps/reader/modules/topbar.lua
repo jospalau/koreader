@@ -636,21 +636,6 @@ end
 -- Typography helpers
 -- ==========================================================================
 
-function TopBar:classifyLeading(lf, x_height, ascender, descender)
-    if not x_height or x_height == 0 then return "invalid" end
-    local safe_min = (ascender + descender) / x_height
-    -- print("Ascender: " .. ascender)
-    -- print("Descender: " .. descender)
-    -- print("X-height: " .. x_height)
-    -- print("Safe min: " .. safe_min)
-    if lf < safe_min then return "collision"
-    elseif lf < safe_min + 0.15 then return "compact"
-    elseif lf < safe_min + 0.4 then return "balanced"
-    elseif lf < safe_min + 0.6 then return "airy"
-    else return "very airy"
-    end                     -- Excessive spacing, feels like children's books or UI
-end
-
 function TopBar:getXHeightRangeLabel(size_pt, xh_mm)
     local perfect_min = 1.7     -- A partir de aquí empieza a ser cómodo
     local perfect_max = 1.85    -- Más allá empieza a parecer visualmente grande
@@ -673,6 +658,7 @@ end
 
 function TopBar:init()
     if self.fm then return end
+    self:initTypography()
     if not self.settings then self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/topbar.lua") end
     -- This is done in readerui.lua because the topbar is started in ReaderView when the menu has not yet been started by ReaderUI
     -- if not self.fm then
@@ -785,12 +771,16 @@ function TopBar:init()
         self:toggleBar()
         UIManager:nextTick(function()
             self.onPageUpdate = function(this, pageno)
+                -- legibility: time of the session and measuring the page (also with bookends on)
+                if self.legi then pcall(self.legi.onPageUpdate, self.legi) end
                 if self.ui.bookends and self.ui.bookends.enabled then
                     return
                 end
                 self:toggleBar()
                 return
             end
+            -- the first page counts too: the session time starts now, not at the first page turn
+            if self.legi then pcall(self.legi.onPageUpdate, self.legi) end
             -- self:toggleBar()
         end)
     end)
@@ -2161,7 +2151,8 @@ function TopBar:toggleBar(light_on)
         local font_face = self.ui.document._document:getFontFace()
         local plugin = self.ui.pagetextinfo
         -- Real loadable name (works for "NV ..." fonts); old guess as fallback
-        local current_face = (plugin and plugin.getFaceName and plugin:getFaceName())
+        local legi = self.legi
+        local current_face = (legi and legi:getFaceName())
             or (font_face:gsub("%s+", "") .. "-Regular")
         local display_dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
         -- Rounded to an integer px, same as ptToPx() in the popup
@@ -2186,8 +2177,7 @@ function TopBar:toggleBar(light_on)
             -- Same x-height calculation as the fonts menu (font_selection_menu.lua:
             -- getFontXHeightInfo for the font in use), so the top bar and that menu agree.
             -- If it can't be obtained, the plain value above is kept.
-            local xi = plugin and plugin.getFontXHeightInfo and self.ui.font
-                and plugin:getFontXHeightInfo(self.ui.font.font_face)
+            local xi = legi and self.ui.font and legi:getFontXHeightInfo(self.ui.font.font_face)
             if xi and xi.mm then
                 x_height_mm = xi.mm
                 x_height = xi.mm * display_dpi / 25.4  -- keep the leading factor consistent
@@ -2212,15 +2202,16 @@ function TopBar:toggleBar(light_on)
             -- rem books: the text is drawn at size x factor of the book (xi.rem, set by getFontXHeightInfo, which
             -- already scaled x_height), so the 1.2 em line is that much smaller too
             local rem_factor = (xi and xi.rem) or 1
-            local leading_factor = (1.2 * size_px * rem_factor * line_spacing_factor) / x_height -- 1.2em hardcoded as it is in all books in Calibre
-            -- Real distance between lines, measured on the page by page text info (legibility.lua), so the line-height
+            local leading_factor = (legi and legi:estimateLeading(size_px, rem_factor,
+                self.ui.document.configurable.line_spacing, x_height)) or 0 -- 1.2em: line-height of all Calibre books
+            -- Real distance between lines, measured on the page (typography.lua / legibility.lua), so the line-height
             -- of the book counts. Until it is measured (a moment after opening or changing settings) the 1.2 em
             -- estimate is shown with "~"
-            local measured = plugin and plugin.getMeasuredLeading and plugin:getMeasuredLeading()
+            local measured = legi and legi:getMeasuredLeading()
             if measured then leading_factor = measured.lf end
             -- %.2f rounds (1.679 -> 1.68), same as the popup
             leading_factor_text = string.format("%s%.2f (%s)", measured and "" or "~", leading_factor,
-                self:classifyLeading(leading_factor, x_height2, ascender, descender))
+                legi and legi:classifyLeading(leading_factor, x_height2, ascender, descender) or "?")
         end
 
         local hours_to_read = tonumber(self.total_words)/(self.avg_wpm * 60)
@@ -3641,6 +3632,29 @@ end
 
 function TopBar:getCollectionCollate()
     return self.collection_collate
+end
+
+-- ==========================================================================
+-- Typography and legibility: the top bar owns one Typography object (typography.lua, same folder), self.legi. It
+-- holds the x-height of the font with the rem factor of the book, the line spacing (formula, bands, word, estimate),
+-- the measurement of the page with legibility.lua (pixel analysis and grade) and the averages of the reading session.
+-- Everyone asks it through the top bar:  ui.view.topbar.legi:getMeasuredLeading(), :getFontXHeightInfo(face)...
+-- ==========================================================================
+local Typography
+do
+    local ok, mod = pcall(require, "apps/reader/modules/typography")
+    if ok then Typography = mod else require("logger").warn("TopBar: typography.lua not loaded:", mod) end
+end
+
+-- Made when the top bar is made (see init); nil if typography.lua could not be loaded
+function TopBar:initTypography()
+    if Typography and not self.legi then
+        self.legi = Typography.new{ ui = self.ui, topbar = self }
+    end
+end
+
+function TopBar:onCloseDocument()
+    if self.legi then pcall(self.legi.onCloseDocument, self.legi) end
 end
 
 return TopBar

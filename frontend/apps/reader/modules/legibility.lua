@@ -29,10 +29,16 @@ local Legibility = {
     VIEW_DISTANCE = 400,  -- mm, the same for every device
     BAND_DISTANCE = 400,  -- mm, distance at which XH_MIN / XH_MAX are given
     REASON_MIN = 1.0,
-    XH_FONT_TRUST = 1.3,  -- the x-height of the fonts menu is used if within x1.3 of the measured one
+    -- The x-height of the font (engine, exact) is used when it agrees with the one measured on the page within this
+    -- fraction. Two candidates are tried: with the rem factor of the book and without it (the factor is read from the
+    -- CSS of the epub, an estimate). If neither agrees, the measured one is used (rem missed or a wrong font file)
+    XH_MATCH = 0.08,
     -- "balanced" line spacing of the top bar: safe_min + 0.15 ... safe_min + 0.40 (no penalty inside)
     LEADING_BALANCED = { 0.15, 0.40 },     -- a problem is named in brackets when its penalty is at least this
     SCALE = 12,           -- P -> score: 100 * exp(-P / SCALE)
+    -- Version of the score: goes up every time weights, bands or SCALE change, so scores saved with another version
+    -- are known not to be comparable (statistics database, column legi_ver)
+    VERSION = 1,
     GRADES = { { 85, "A" }, { 70, "B" }, { 55, "C" }, { 40, "D" }, { 0, "E" } },
     -- Words for the score (the first one whose minimum is reached)
     CATEGORIES = { { 90, "Excellent" }, { 75, "Good" }, { 55, "Fair" }, { 40, "Poor" }, { 0, "Bad" } },
@@ -228,6 +234,7 @@ function Legibility.metrics(pages, px)
 
     local natural, full_lines, xhs, pitches, measure_px, inks = {}, {}, {}, {}, {}, {}
     local chars, linewidth, nlines, npages = 0, 0, 0, 0
+    local line_chars = {}
     local fill_bad, fill_n = 0, 0
     local hyph, ladders, river_cost = 0, 0, 0
     for _, pg in ipairs(pages) do
@@ -277,8 +284,10 @@ function Legibility.metrics(pages, px)
                 linewidth = linewidth + (ln.right - ln.left)
                 nlines = nlines + 1
                 if li > 1 then
-                    local d = ln.top - ls[li - 1].top
-                    if d < 2.5 * px then pitches[#pitches + 1] = d end
+                    -- distance between BASELINES (bottom of the x-height zone): the top of the ink moves with
+                    -- capitals, accents and ascenders, the baseline does not
+                    local d = ln.zb - ls[li - 1].zb
+                    if d > 0 and d < 2.5 * px then pitches[#pitches + 1] = d end
                 end
                 if ln.full and prev_full and ls[li - 1] == prev_full then
                     for _, g in ipairs(gaps) do
@@ -296,6 +305,9 @@ function Legibility.metrics(pages, px)
                 prev_full = ln.full and ln or nil
             end
             chars = chars + (pg.chars or 0)
+            if pg.line_chars then
+                for _, c in ipairs(pg.line_chars) do line_chars[#line_chars + 1] = c end
+            end
             local pitch = median(pitches) or 1.3 * px
             local gap_lines = (pg.y1 - ls[#ls].bot) / pitch
             fill_n = fill_n + 1
@@ -330,14 +342,31 @@ function Legibility.metrics(pages, px)
     end
     local nf = #full_lines
     local measure = median(measure_px)
-    local cpl
-    if chars > 0 and linewidth > 0 then
+    -- Characters per line: counted by the engine on the full lines of the page (text of each line, spaces
+    -- included; see PageTextInfo:measureLegibility), median of the pooled lines. Without them, estimated on the
+    -- pixels: width of the text box x characters of the page / width drawn (less exact: the spaces at line breaks,
+    -- soft hyphens and headings move it a little)
+    local cpl, cpl_counted
+    if #line_chars >= 5 then
+        cpl, cpl_counted = median(line_chars), true
+    elseif chars > 0 and linewidth > 0 then
         cpl = measure * chars / linewidth
     else
         cpl = measure / (0.48 * px)
     end
+    -- Line pitch with sub-pixel precision: mean of the distances close to the median (headings, blank lines and
+    -- split paragraphs left out). A whole pixel is ~0.05 of lF with a 20 px x-height
+    local pitch = median(pitches)
+    if pitch then
+        local sum, n = 0, 0
+        for _, d in ipairs(pitches) do
+            if abs(d - pitch) <= max(1, 0.08 * pitch) then sum, n = sum + d, n + 1 end
+        end
+        if n > 0 then pitch = sum / n end
+    end
     return {
-        xh_px = median(xhs), pitch_px = median(pitches), ink_px = median(inks), cpl = cpl, space_px = s,
+        xh_px = median(xhs), pitch_px = pitch, ink_px = median(inks), cpl = cpl, cpl_counted = cpl_counted,
+        space_px = s,
         stretch = bad_sum / nf / 100, loose = loose / nf, hyph = hyph / nf,
         ladders = ladders * 100 / nf, rivers = river_cost * 100 / nf,
         pagefill = fill_n > 0 and fill_bad / fill_n or 0,
@@ -377,10 +406,17 @@ function Legibility.grade(m, p)
     local W = Legibility.W
     local mm = 25.4 / p.dpi
     local xh_measured = m.xh_px * mm
-    local xh_mm = xh_measured
-    if p.xh_mm and p.xh_mm > 0 and xh_measured > 0 then
-        local ratio = p.xh_mm / xh_measured
-        if ratio >= 1 / Legibility.XH_FONT_TRUST and ratio <= Legibility.XH_FONT_TRUST then xh_mm = p.xh_mm end
+    local xh_mm, xh_source = xh_measured, "page"
+    if xh_measured > 0 then
+        -- p.xh_mm: font x-height with the rem factor of the book; p.xh_mm_nominal: without it (only for rem books)
+        local best, best_d, best_src
+        for _, c in ipairs({ { p.xh_mm, "font" }, { p.xh_mm_nominal, "font-norem" } }) do
+            if c[1] and c[1] > 0 then
+                local d = abs(c[1] / xh_measured - 1)
+                if not best_d or d < best_d then best, best_d, best_src = c[1], d, c[2] end
+            end
+        end
+        if best and best_d <= Legibility.XH_MATCH then xh_mm, xh_source = best, best_src end
     end
     local parts = {}
     -- the same mm seen from VIEW_DISTANCE instead of BAND_DISTANCE
@@ -405,22 +441,33 @@ function Legibility.grade(m, p)
     -- the distance between lines is the real one, measured on the page (the top bar shows this same lF). Without them, measured on the page: real distance between baselines and ink of the letters (+0.35:
     -- the ascender of the font metrics leaves room for accents, the ink does not)
     local lf, safe_min
-    if p.leading and p.leading.xh_px and p.leading.safe_min and m.pitch_px then
-        -- real distance between lines (measured) in x-heights of the font, safe_min of the font
-        lf, safe_min = m.pitch_px / p.leading.xh_px, p.leading.safe_min
+    if p.leading and p.leading.safe_min and m.pitch_px and xh_mm > 0 then
+        -- real distance between lines (measured) in x-heights: the x-height chosen above (font, checked against the
+        -- page), the same everyone shows; safe_min of the font
+        lf, safe_min = m.pitch_px / (xh_mm / mm), p.leading.safe_min
     else
         lf = m.pitch_px and m.xh_px and m.xh_px > 0 and m.pitch_px / m.xh_px or nil
         safe_min = m.ink_px and m.xh_px and m.xh_px > 0 and (m.ink_px / m.xh_px + 0.35) or nil
     end
     local target, leading_class = nil, "?"
+    local lo, hi
     if lf and safe_min then
-        local lo, hi = safe_min + Legibility.LEADING_BALANCED[1], safe_min + Legibility.LEADING_BALANCED[2]
+        -- bands of the top bar (TopBar.LEADING_*) when given, so the grade and the top bar always agree
+        local bands = p.leading and p.leading.bands
+        local b_lo = bands and bands[1] or Legibility.LEADING_BALANCED[1]
+        local b_hi = bands and bands[2] or Legibility.LEADING_BALANCED[2]
+        local b_airy = bands and bands[3] or 0.60
+        lo, hi = safe_min + b_lo, safe_min + b_hi
         target = (lo + hi) / 2
         local d = lf < lo and (lo - lf) or (lf > hi and (lf - hi) or 0)
         parts.leading = W.leading * (d / 0.15) ^ 2
-        local o = lf - safe_min
-        leading_class = o < 0 and "collision" or o < 0.15 and "compact" or o < 0.40 and "balanced"
-            or o < 0.60 and "airy" or "very airy"
+        if p.leading and p.leading.classify then
+            leading_class = p.leading.classify(lf)
+        else
+            local o = lf - safe_min
+            leading_class = o < 0 and "collision" or o < b_lo and "compact" or o < b_hi and "balanced"
+                or o < b_airy and "airy" or "very airy"
+        end
     else
         parts.leading = 0
         lf, target = 0, 0
@@ -443,8 +490,9 @@ function Legibility.grade(m, p)
     return { score = score, letter = letter, category = category, penalty = total, parts = parts,
              margin_mm = side, expansion = p.word_expansion or 0, cpl = cpl,
              rem = p.rem,
-             xh_mm = xh_mm, xh_mm_font = p.xh_mm, xh_mm_measured = xh_measured, leading = lf, leading_target = target,
-             leading_class = leading_class, safe_min = safe_min,
+             xh_mm = xh_mm, xh_source = xh_source, xh_mm_font = p.xh_mm, xh_mm_measured = xh_measured,
+             leading = lf, leading_target = target,
+             leading_class = leading_class, safe_min = safe_min, balanced_lo = lo, balanced_hi = hi,
              reason = Legibility.reason(parts, xh_mm, lf, target, cpl) }
 end
 
@@ -488,6 +536,7 @@ function Tracker:addPage(bb, info)
         { px = info.px, x0 = b[1], y0 = b[2], x1 = b[3], y1 = b[4] })
     if gray ~= bb then gray:free() end
     pg.chars = info.chars
+    pg.line_chars = info.line_chars
     self.pages[info.pageno] = pg
     table.insert(self.order, info.pageno)
     while #self.order > Legibility.MAX_PAGES do
@@ -581,13 +630,13 @@ function Tracker:details()
         string.format("Legibility %d %s, penalty %.1f", r.score, r.category, r.penalty),
         string.format("%d pages, %d justified lines", m.n_pages, m.n_full),
         "",
-        string.format("x-height %.2f mm on the page%s (%.2f–%.2f at %d cm)", r.xh_mm,
-            r.xh_mm_font and string.format(", %.2f by the font menu", r.xh_mm_font) or "",
+        string.format("x-height %.2f mm (%s; font %s, page %.2f) (%.2f–%.2f at %d cm)", r.xh_mm, r.xh_source or "?",
+            r.xh_mm_font and string.format("%.2f", r.xh_mm_font) or "n/a", r.xh_mm_measured or 0,
             Legibility.XH_MIN * Legibility.VIEW_DISTANCE / Legibility.BAND_DISTANCE,
             Legibility.XH_MAX * Legibility.VIEW_DISTANCE / Legibility.BAND_DISTANCE, Legibility.VIEW_DISTANCE / 10),
         string.format("%.0f characters per line (50–75)", m.cpl),
         string.format("lF %.2f (%s), balanced %.2f–%.2f", r.leading, r.leading_class,
-            (r.safe_min or 0) + Legibility.LEADING_BALANCED[1], (r.safe_min or 0) + Legibility.LEADING_BALANCED[2]),
+            r.balanced_lo or 0, r.balanced_hi or 0),
         string.format("hyphens on %.0f%% of lines, %d rivers per 100 lines", 100 * m.hyph, floor(m.rivers + 0.5)),
         string.format("space stretch %.2f, loose lines %.0f%%", m.stretch, 100 * m.loose),
         "",
@@ -602,6 +651,7 @@ function Tracker:details()
     end
     return table.concat(out, "\n")
 end
+
 
 Legibility.utf8len = utf8len
 
