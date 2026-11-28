@@ -881,7 +881,7 @@ end
 
 -- Typography of the session that started at start_time (statistics' start_current_period): the configuration read
 -- the longest among the measured ones, with its real values (not an average of different configurations, which would
--- describe a page never seen). Returns { xh_mm, cpl, lf, font, share } or nil when nothing was measured. share: part
+-- describe a page never seen). Returns { xh_mm, cpl, lf, score, font, share } or nil when nothing was measured. share: part
 -- of the measured time read with it (0-1). The page on screen is credited up to now first
 function Typography:getSessionTypography(start_time)
     pcall(self.storeTypography, self)
@@ -900,7 +900,7 @@ function Typography:getSessionTypography(start_time)
     end
     if not best then return nil end
     local v = by_hash[best]
-    return { xh_mm = v.xh_mm, cpl = v.cpl, lf = v.lf, font = acc.font[best],
+    return { xh_mm = v.xh_mm, cpl = v.cpl, lf = v.lf, score = v.score, font = acc.font[best],
              share = total > 0 and best_t / total or nil }
 end
 

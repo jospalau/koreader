@@ -1360,12 +1360,14 @@ function ReaderStatistics:insertDBSessionStats()
     }
     local n_args = 12
     -- typography of the session (page text info: x-height in mm with the rem of the book, characters per line,
-    -- line spacing lF measured on the page) of the configuration read the longest in the session. Only physical figures of the page are kept:
-    -- they mean the same forever. The legibility grade is not stored (its formula may still change).
+    -- line spacing lF measured on the page) of the configuration read the longest in the session, and its legibility
+    -- grade (0-100). The physical figures mean the same forever; the grade is the one of the formula in use that day
+    -- (legibility.lua), so grades saved before a change of the formula are not comparable with later ones.
     -- Columns added by hand too, like the ones above:
     --   ALTER TABLE wpm_stat_data ADD COLUMN xh_mm REAL;
     --   ALTER TABLE wpm_stat_data ADD COLUMN cpl REAL;
     --   ALTER TABLE wpm_stat_data ADD COLUMN lf REAL;
+    --   ALTER TABLE wpm_stat_data ADD COLUMN legibility INTEGER;
     local function round(x, d)
         if type(x) ~= "number" then return nil end
         local f = 10 ^ d
@@ -1375,6 +1377,7 @@ function ReaderStatistics:insertDBSessionStats()
         { "ref_start", session_start_ref }, { "ref_end", ref_end },
         { "pct_start", pct_start }, { "pct_end", pct_end },
         { "xh_mm", round(typo.xh_mm, 3) }, { "cpl", round(typo.cpl, 1) }, { "lf", round(typo.lf, 3) },
+        { "legibility", round(typo.score, 0) },
     }
     for _i, col in ipairs(optional) do
         if extra_cols[col[1]] then
