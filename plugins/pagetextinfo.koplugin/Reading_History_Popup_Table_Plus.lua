@@ -820,6 +820,48 @@ function ReadingStatsTable:buildContent()
     local book_id = self.stats_plugin and self.stats_plugin.id_curr_book
     local session_stats = loadSessions(book_id, 365)
     local daily_stats = buildDailyStats(session_stats)
+
+    -- the session in progress is not stored in wpm_stat_data yet: add it to today and the book totals
+    -- (unless a row for it is already there, so it is never counted twice)
+    local session_duration = getCurrentSessionDuration(
+        book_id,
+        self.stats_plugin and self.stats_plugin.start_current_period
+    )
+    if self.stats_plugin and self.stats_plugin.page_start_time then
+        local live_seconds = os.time() - self.stats_plugin.page_start_time
+        if live_seconds > 0 then
+            session_duration = session_duration + live_seconds
+        end
+    end
+    local period_start = self.stats_plugin and self.stats_plugin.start_current_period
+    local session_stored = false
+    if period_start then
+        for _i, s in ipairs(session_stats) do
+            if s.start_time >= period_start then session_stored = true break end
+        end
+    end
+    local add_session = not session_stored and session_duration > 0
+    if add_session then
+        -- into today's row (a new one if nothing is stored for today yet)
+        local today = os.date("%Y-%m-%d")
+        local first = daily_stats[1]
+        if first and first.date == today then
+            first.duration = first.duration + session_duration
+            first.read_secs = first.read_secs + session_duration
+        else
+            table.insert(daily_stats, 1, {
+                date = today,
+                duration = session_duration,
+                read_secs = session_duration,
+                progress = first and first.progress, -- last stored progress
+                delta_duration = 0,
+                speed_pages = 0,
+                speed_secs = 0,
+                sessions = 1,
+            })
+        end
+    end
+
     local all_stats = daily_stats
 
     local book_title = getBookTitle(self.ui)
@@ -871,6 +913,9 @@ function ReadingStatsTable:buildContent()
 
     local total_book_time = sumDuration(daily_stats)
     local actual_book_time = getActualReadingTotal(book_id)
+    if add_session then
+        actual_book_time = actual_book_time + session_duration
+    end
 
     -- title and author
     local title = VerticalGroup:new{
@@ -926,17 +971,6 @@ function ReadingStatsTable:buildContent()
         VerticalSpan:new{ height = Size.padding.default },
         speed_row,
     }
-
-    local session_duration = getCurrentSessionDuration(
-        book_id,
-        self.stats_plugin and self.stats_plugin.start_current_period
-    )
-    if self.stats_plugin and self.stats_plugin.page_start_time then
-        local live_seconds = os.time() - self.stats_plugin.page_start_time
-        if live_seconds > 0 then
-            session_duration = session_duration + live_seconds
-        end
-    end
 
     local session_widget = HorizontalGroup:new{
         TextWidget:new{ text = _("This session") .. "  ", face = fonts.session, fgcolor = COLOR_MUTED },
