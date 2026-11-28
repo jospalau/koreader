@@ -941,6 +941,27 @@ function ReadingLocationTracker.refreshOverlayVisibility(ui)
     end
 end
 
+-- A page only counts as read (and can become the furthest reading location) after it has been on screen this long.
+-- Pages skimmed through (to see where the chapter ends, say) never move it: skimming ahead shows the left button to
+-- go back, and coming back from them shows nothing.
+function ReadingLocationTracker.readSecs(ui)
+    return 3 -- seconds on a page before it counts as read (skimming is faster)
+end
+
+-- The page on screen becomes the furthest location if it has been read (long enough on screen, same layout) and it
+-- is near the current furthest one (a far jump forward is not reading on: that's what the left button is for)
+function ReadingLocationTracker.creditCurrentPage(ui)
+    local page, since = ui._rlt_current_page, ui._rlt_page_since
+    if not (page and since and ui._rlt_anchor) then return end
+    local layout = isRolling(ui) and layoutKey(ui) or "fixed"
+    if ui._rlt_page_layout ~= layout then return end
+    if os.time() - since < ReadingLocationTracker.readSecs(ui) then return end
+    local anchor = ReadingLocationTracker.syncAnchor(ui)
+    if page > anchor and page - anchor <= 2 then
+        ReadingLocationTracker.setAnchor(ui, page)
+    end
+end
+
 -- Shared handler called from both ReaderPaging:onPageUpdate and
 -- ReaderRolling:onPageUpdate.
 function ReadingLocationTracker.onPageUpdate(reader_module, new_page_no)
@@ -950,7 +971,13 @@ function ReadingLocationTracker.onPageUpdate(reader_module, new_page_no)
     end
 
     ReadingLocationTracker.initOverlay(ui)
+    -- the page being left counts as read if it stayed long enough
+    if ui._rlt_current_page ~= new_page_no then
+        ReadingLocationTracker.creditCurrentPage(ui)
+        ui._rlt_page_since = os.time()
+    end
     ui._rlt_current_page = new_page_no
+    ui._rlt_page_layout = isRolling(ui) and layoutKey(ui) or "fixed"
 
     if ui._rlt_anchor == nil then
         -- First page update seen for this book: load the saved anchor (if
@@ -981,14 +1008,8 @@ function ReadingLocationTracker.onPageUpdate(reader_module, new_page_no)
         end
     end
 
-    local anchor = ReadingLocationTracker.syncAnchor(ui)
-    if anchor - new_page_no <= 1 and new_page_no - anchor <= 2 then
-        -- Only ever advance forward. This is what makes "back one page at a
-        -- time" accumulate correctly: a single page back stays inside the
-        -- tolerated range, so the anchor must stay put rather than trailing
-        -- one page behind on every tap.
-        if new_page_no > anchor then ReadingLocationTracker.setAnchor(ui, new_page_no) end
-    end
+    -- The furthest location only moves forward, and only with pages really read (creditCurrentPage above): turning
+    -- pages does not move it by itself any more
 
     ReadingLocationTracker.refreshOverlayVisibility(ui)
 end
@@ -1032,6 +1053,7 @@ hookPageUpdate("apps/reader/modules/readerrolling")
 local orig_saveSettings = ReaderUI.saveSettings
 ReaderUI.saveSettings = function(self, ...)
     if self._rlt_anchor then
+        pcall(ReadingLocationTracker.creditCurrentPage, self)   -- the page being read when the book is closed
         local ok, err = pcall(function()
             self.doc_settings:saveSetting("readingloc_anchor", ReadingLocationTracker.syncAnchor(self))
             self.doc_settings:saveSetting("readingloc_anchor_xp", self._rlt_anchor_xp)
