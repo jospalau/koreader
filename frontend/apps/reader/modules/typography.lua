@@ -287,6 +287,7 @@ end
 -- `estimated` is true when it did not come from the engine.
 local function xHeightInfo(ui, face, scale)
     if not (ui and ui.document and face) then return nil end
+    local t0 = os.clock()
     local ok, info = pcall(function()
         local path = resolveFace(face)
         local ratio = xHeightRatioOfPath(path)
@@ -309,7 +310,7 @@ local function xHeightInfo(ui, face, scale)
         if not rows then rows = ratio * px end
         dlog("xHeightInfo:", face, "px=", px, "hint=", hint,
             "weight=", ui.document.configurable.font_base_weight, "rows=", rows,
-            estimated and "(FreeType/design)" or "(engine)")
+            estimated and "(FreeType/design)" or "(engine)", string.format("%.1f ms", (os.clock() - t0) * 1000))
         return { ratio = ratio, mm = rows * 25.4 / dpi, pt = pt, px = px, rows = rows,
                  estimated = estimated and true or false }
     end)
@@ -623,7 +624,40 @@ end
 -- Measures the current page (the bitmap crengine keeps in document.buffer, nothing is rendered again). Once per page
 -- and settings. Returns the tracker (its result is nil when the page cannot be measured: images, 2 pages, scroll
 -- mode, too little text), or nil
+-- Every measurement goes through here (top bar, word counter banner, big message): it logs the pages really analyzed,
+-- with their time and what came out, and nothing for pages already measured. Errors go up to the callers' pcall
 function Typography:measureLegibility()
+    local doc = self.ui and self.ui.document
+    local okp, pageno = pcall(function() return doc:getCurrentPage() end)
+    local okh, hash = pcall(function() return doc:getDocumentRenderingHash(true) end)
+    local before = self.legibility
+    local cached = okp and okh and before and before:has(hash, pageno)
+    local t0 = os.clock()
+    local tracker = self:measureLegibilityPage()
+    if cached or not (okp and okh) then return tracker end
+    local ms = (os.clock() - t0) * 1000
+    local logger = require("logger")
+    local t = self.legibility
+    if not (t and t:has(hash, pageno)) then
+        logger.info(string.format("[Legibility] p.%d not measured (images, 2 pages, scroll or no text), %.0f ms", pageno, ms))
+        return tracker
+    end
+    local r, m = t.result, t.metrics
+    local okl, lead = pcall(self.getMeasuredLeading, self)
+    local lf = okl and lead and lead.lf
+    logger.info(string.format("[Legibility] p.%d measured in %.0f ms: xh %s mm · cpl %s · lF %s · %s (%d/%d pages%s)",
+        pageno, ms,
+        r and r.xh_mm and string.format("%.2f", r.xh_mm) or "-",
+        m and m.cpl and string.format("%.0f", m.cpl) or "-",
+        lf and string.format("%.2f", lf) or "-",
+        r and r.score and (r.score .. "/100") or "no grade",
+        #t.order, Legibility.MAX_PAGES,
+        (m and m.rough) and ", rough" or ""))
+    return tracker
+end
+
+-- The measurement itself (measureLegibility above wraps it with the log)
+function Typography:measureLegibilityPage()
     local doc = self.ui and self.ui.document
     if not (doc and doc.provider == "crengine" and doc.buffer and doc._document) then return nil end
     if doc._view_mode ~= doc.PAGE_VIEW_MODE or doc:getVisiblePageCount() ~= 1 then return nil end
@@ -770,10 +804,7 @@ function Typography:scheduleLegibilityMeasure()
     self._leading_measure = function()
         self._leading_measure = nil
         local had = self:getMeasuredLeading() ~= nil
-        local t0 = os.clock()
         local ok = pcall(self.measureLegibility, self)
-        -- how long the measurement takes (CPU time), in the log: grep "Legibility measured"
-        require("logger").info(string.format("[Legibility] measured page in %.0f ms", (os.clock() - t0) * 1000))
         if ok and not had and self:getMeasuredLeading() then self:refreshLegibilityFigures() end
     end
     UIManager:scheduleIn(Typography.MEASURE_DELAY, self._leading_measure)
