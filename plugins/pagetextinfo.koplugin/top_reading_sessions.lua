@@ -1664,7 +1664,7 @@ local function getSessionPages(session_start)
     end
 
     local pages = math.max(db_pages, mem_pages)
-    logger.info(string.format("longest sessions: session pages db=%d mem=%d from=%d",
+    logger.dbg(string.format("longest sessions: session pages db=%d mem=%d from=%d",
         db_pages, mem_pages, from))
     return pages
 end
@@ -2828,7 +2828,7 @@ local function getFinishedBooksFilter(year)
     end
     finished_info = string.format("%d finished of %d books checked%s",
         finished, #files, from_all_files and " (all_files)" or "")
-    logger.info("longest sessions: " .. finished_info)
+    logger.dbg("longest sessions: " .. finished_info)
 
     local conditions = {}
     local list = {}
@@ -4542,7 +4542,7 @@ function ShowLongestSessionsWindow:onHoldExplain(arg, ges)
     local rc = summary_book_card and summary_book_card[3]
     local rd = rc and rc.dimen
     local pos = ges.pos
-    logger.info(string.format("longest sessions: hold at %s,%s card %s", tostring(pos.x), tostring(pos.y),
+    logger.dbg(string.format("longest sessions: hold at %s,%s card %s", tostring(pos.x), tostring(pos.y),
         rd and string.format("%s,%s %sx%s", tostring(rd.x), tostring(rd.y), tostring(rd.w), tostring(rd.h)) or "nil"))
     if not (rd and rd.w and rd.w > 0) then return true end
     if pos.x < rd.x or pos.x >= rd.x + rd.w or pos.y < rd.y or pos.y >= rd.y + rd.h then
@@ -4911,5 +4911,5 @@ return function(PageTextInfo)
         return true
     end
 
-    logger.info("Longest sessions module loaded")
+    logger.dbg("Longest sessions module loaded")
 end

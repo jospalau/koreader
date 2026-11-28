@@ -634,7 +634,7 @@ function Typography:measureLegibility()
     local cached = okp and okh and before and before:has(hash, pageno)
     local t0 = os.clock()
     local tracker = self:measureLegibilityPage()
-    if cached or not (okp and okh) then return tracker end
+    if not DEBUG_LOG or cached or not (okp and okh) then return tracker end
     local ms = (os.clock() - t0) * 1000
     local logger = require("logger")
     local t = self.legibility
