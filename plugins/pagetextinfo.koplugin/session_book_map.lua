@@ -1,0 +1,2878 @@
+--[[
+Session book map
+================
+A book map like the KOReader one, but built from wpm_stat_data and its stable reference pages
+(ref_total, ref_start, ref_end), so it does not get out of place when the font, the margins or
+the CSS change the number of pages of the book.
+
+Eight views. Two fingers left / right: next / previous view. The menu icon at the top left also goes to the next one:
+table -> grid -> list -> speed -> progress -> hours -> fonts -> map.
+Taps never change the view; a tap outside the table window closes. It always opens on the table.
+
+Table
+- The Reading History Popup Table Plus (its code is inside this file), full screen, as it is.
+  Its page bar works with taps; swipe up: next page of the table (after the last, the first).
+
+Grid (calendar-like)
+- One square per reference page. Its tone is the wpm of the session that read it:
+  light grey = slowest session of the book, black = fastest one. Empty squares: not read.
+- Hatched: pages of the session in progress (not saved yet in wpm_stat_data).
+- Thick frame: current position. Thin bar in the gap before a square: start of a part (black, full height) or a chapter (grey, half height).
+- Rows of 10 pages when possible. Swipe up: next screen if the book does not fit in one (after the last, the first).
+
+Map (like the KOReader book map)
+- Every saved session is a block of bars, alternating black / dark grey, so each session can be told
+  apart from the next one. The height of the bars is the wpm of the session (the fastest one = full height).
+- Hatched: session in progress. Triangle: current position. Chapters on top.
+- Swipe up or left: scroll down (at the bottom, back to the top); swipe right: scroll up.
+- Two fingers up / down: smaller / bigger page slots. Long press: one more chapter level (after the
+  deepest, none).
+
+List
+- One row per session, the most recent on top (the session in progress first, hatched):
+  date, where in the book (black on the whole book), pages, duration, wpm bar and wpm.
+- A thin line between days. Swipe up: next screen (after the last, the first).
+
+Speed
+- The book from left to right; each session is a bar from its first to its last page, as high
+  as its wpm. Dashed line: average wpm. Ticks under the axis: parts. Triangle: current position.
+
+Progress
+- One bar per day since the first session: the furthest page reached that day (dark: you read
+  that day, light: you did not). Dashed line: when you would finish at the pace of the last 14 days.
+
+Hours
+- One bar per hour of the day: time read at that hour (sessions split by the hours they cover),
+  tone = wpm at that hour. The most read hour, the fastest and the slowest one.
+
+Fonts
+- One row per font, the fastest first: wpm bar, time, pages, sessions and average legibility.
+
+Grid and map: tap on a page to see the sessions that read it (date, time, pages, wpm, font...).
+One finger, in every view: swipe left or up = next screen (next table page...), swipe right =
+previous screen, swipe down, any multiswipe or the close button = close.
+
+Usage: copy this file to the pagetextinfo plugin folder and add to main.lua, next to the other modules:
+    require("session_book_map")(PageTextInfo)
+Then onTwoFingerSwipe in main.lua calls self:onShowSessionBookMap() for the two fingers swipe down.
+]]
+
+local Blitbuffer = require("ffi/blitbuffer")
+local BookMapWidget = require("ui/widget/bookmapwidget")
+local DataStorage = require("datastorage")
+local Device = require("device")
+local Font = require("ui/font")
+local FrameContainer = require("ui/widget/container/framecontainer")
+local Geom = require("ui/geometry")
+local GestureRange = require("ui/gesturerange")
+local InfoMessage = require("ui/widget/infomessage")
+local InputContainer = require("ui/widget/container/inputcontainer")
+local ScrollableContainer = require("ui/widget/container/scrollablecontainer")
+local Size = require("ui/size")
+local SQ3 = require("lua-ljsqlite3/init")
+local TextBoxWidget = require("ui/widget/textboxwidget")
+local TextWidget = require("ui/widget/textwidget")
+local TitleBar = require("ui/widget/titlebar")
+local UIManager = require("ui/uimanager")
+local VerticalGroup = require("ui/widget/verticalgroup")
+local Widget = require("ui/widget/widget")
+local logger = require("logger")
+local util = require("util")
+local Screen = Device.screen
+
+local BookMapRow = BookMapWidget.BookMapRow
+
+-- ===== Helpers =====
+
+local function formatDuration(secs)
+    secs = tonumber(secs) or 0
+    local h = math.floor(secs / 3600)
+    local m = math.floor((secs % 3600) / 60)
+    if h > 0 then
+        return string.format("%d h %02d min", h, m)
+    end
+    return string.format("%d min", m)
+end
+
+-- Layout page (1..nb_pages) -> range of reference pages (1..ref_total)
+local function layoutToRef(page, nb_pages, ref_total)
+    local first = math.floor((page - 1) * ref_total / nb_pages) + 1
+    local last = math.max(first, math.floor(page * ref_total / nb_pages))
+    first = math.max(1, math.min(first, ref_total))
+    last = math.max(1, math.min(last, ref_total))
+    return first, last
+end
+
+-- Reference pages read in a session: ref_start is the page where the session started (it is read
+-- in the session, at least its end), ref_end the page where it finished: ref_start .. ref_end.
+-- A page shared by 2 sessions in a row gets the color of the latest one.
+local function sessionRange(s, ref_total)
+    local first, last = s.ref_start, s.ref_end
+    -- A session saved with another reference total: put it on the scale in use
+    if s.ref_total and s.ref_total > 0 and s.ref_total ~= ref_total then
+        first = math.floor(first * ref_total / s.ref_total + 0.5)
+        last = math.floor(last * ref_total / s.ref_total + 0.5)
+    end
+    if last < first then
+        first, last = s.ref_end, s.ref_end
+    end
+    first = math.max(1, math.min(first, ref_total))
+    last = math.max(1, math.min(last, ref_total))
+    return first, last
+end
+
+-- ===== Data =====
+
+local function loadData(ui)
+    local stats = ui.statistics
+    local id_book = stats and stats.id_curr_book
+    if not id_book then
+        return nil, "Statistics are not enabled for this book."
+    end
+    local db_location = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
+    local data = { sessions = {}, current_pages = {} }
+    local ok, err = pcall(function()
+        local conn = SQ3.open(db_location)
+        -- The columns of wpm_stat_data may not be the same in every device (they were added over
+        -- time): use the optional ones only if they exist, NULL otherwise
+        local columns = {}
+        local info = conn:exec("PRAGMA table_info(wpm_stat_data);")
+        if info and info.name then
+            for _, name in ipairs(info.name) do columns[tostring(name)] = true end
+        end
+        for _, needed in ipairs({ "ref_start", "ref_end", "ref_total" }) do
+            if not columns[needed] then
+                data.missing_column = needed
+            end
+        end
+        if data.missing_column then
+            conn:close()
+            return
+        end
+        local function col(name)
+            return columns[name] and name or "NULL"
+        end
+        local stmt = conn:prepare(string.format([[
+            SELECT start_time, duration, wpm, ref_start, ref_end, ref_total, %s,
+                   %s, %s, %s, %s
+            FROM   wpm_stat_data
+            WHERE  id_book = ? AND ref_total > 0 AND ref_start IS NOT NULL AND ref_end IS NOT NULL
+            ORDER  BY start_time;
+        ]], col("ref_pages"), col("words"), col("read_secs"), col("font_name"), col("legibility")))
+        local res, nb = stmt:reset():bind(id_book):resultset("i")
+        stmt:close()
+        if not res then nb = 0 end -- no rows: resultset() may return nothing
+        for i = 1, nb or 0 do
+            table.insert(data.sessions, {
+                start_time = tonumber(res[1][i]) or 0,
+                duration   = tonumber(res[2][i]) or 0,
+                wpm        = tonumber(res[3][i]) or 0,
+                ref_start  = tonumber(res[4][i]) or 0,
+                ref_end    = tonumber(res[5][i]) or 0,
+                ref_total  = tonumber(res[6][i]) or 0,
+                ref_pages  = tonumber(res[7][i]),
+                words      = tonumber(res[8][i]),
+                read_secs  = tonumber(res[9][i]),
+                font_name  = res[10][i],
+                legibility = tonumber(res[11][i]),
+            })
+        end
+        -- Pages of the session in progress already flushed to page_stat_data
+        -- (layout pages, with the number of pages they had when they were read)
+        data.current_db_pages = {}
+        if stats.start_current_period then
+            stmt = conn:prepare([[
+                SELECT DISTINCT page, total_pages
+                FROM   page_stat_data
+                WHERE  id_book = ? AND start_time >= ?;
+            ]])
+            res, nb = stmt:reset():bind(id_book, stats.start_current_period):resultset("i")
+            stmt:close()
+            if not res then nb = 0 end -- no rows yet in this session
+            for i = 1, nb or 0 do
+                table.insert(data.current_db_pages, { tonumber(res[1][i]), tonumber(res[2][i]) })
+            end
+        end
+        conn:close()
+    end)
+    if not ok then
+        logger.warn("SessionBookMap: error reading statistics.sqlite3:", err)
+        return nil, "Could not read the statistics database:\n" .. tostring(err)
+    end
+    if data.missing_column then
+        return nil, "The wpm_stat_data table on this device has no " .. data.missing_column .. " column."
+    end
+    if #data.sessions == 0 then
+        return nil, "This book has no sessions with reference pages in wpm_stat_data yet."
+    end
+    -- The reference total of the most recent session is the one in use
+    data.ref_total = data.sessions[#data.sessions].ref_total
+    return data
+end
+
+-- ===== Row: a BookMapRow with session colors and the session in progress hatched =====
+
+local SessionRow = BookMapRow:extend{}
+
+function SessionRow:init()
+    BookMapRow.init(self)
+    -- BookMapRow:init() adds, in page order, at most one marker per page (no page_texts and
+    -- no extended_sep_pages are given): one for each read page, and one for an unread page
+    -- following a read one when there are page separators. Walk them the same way to give
+    -- each read page the color of its session.
+    local idx = 0
+    local prev_page_was_read = true
+    for page = self.start_page, self.end_page do
+        local info = self.session_by_page[page]
+        if info then
+            idx = idx + 1
+            local marker = self.pages_markers[idx]
+            if marker then
+                marker.color = (info.idx % 2 == 1) and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY
+                -- A 1px gap at the first page of a session, so 2 sessions in a row can be told apart
+                if page == info.first_page and not self.with_page_sep and marker.w >= 3 then
+                    marker.x = marker.x + 1
+                    marker.w = marker.w - 1
+                end
+            end
+            prev_page_was_read = true
+        else
+            if self.with_page_sep and not prev_page_was_read then
+                idx = idx + 1
+            end
+            prev_page_was_read = false
+        end
+    end
+    -- Session in progress: hatched slots, painted over everything
+    self.hatches = {}
+    local h = math.ceil(self.span_height * 0.8)
+    for page = self.start_page, self.end_page do
+        if self.current_pages[page] then
+            local x = self:getPageX(page)
+            local w = self:getPageX(page, true) - x
+            table.insert(self.hatches, {
+                x = x, y = self.pages_frame_height - self.pages_frame_border - h + 1,
+                w = w, h = h,
+            })
+        end
+    end
+end
+
+function SessionRow:paintTo(bb, x, y)
+    BookMapRow.paintTo(self, bb, x, y)
+    local stripe = math.max(1, math.ceil(self.span_height / 10))
+    for _, hatch in ipairs(self.hatches) do
+        bb:hatchRect(x + self.pages_frame_offset_x + hatch.x, y + hatch.y, hatch.w, hatch.h,
+                     stripe, Blitbuffer.COLOR_BLACK)
+    end
+end
+
+-- ===== Grid: one square per reference page, the tone is the wpm of the session that read it =====
+
+local SessionGrid = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the SessionBookMap
+}
+
+function SessionGrid:init()
+    local p = self.parent
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.total = p.ref_total
+    self.pad = Size.padding.large
+    self.gap = Screen:scaleBySize(3)
+    self.face = Font:getFace("smallinfofont", 14)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.legend_h = self.text_h + 2 * Size.padding.default
+    local area_w = self.width - 2 * self.pad
+    local area_h = self.height - self.legend_h - Size.padding.small
+    -- Biggest square size that fits the whole book, with rows of 10 pages when possible
+    local min_cell = Screen:scaleBySize(6)
+    local cell, cols
+    for c = math.floor(Screen:scaleBySize(40)), min_cell, -1 do
+        local n = math.floor((area_w + self.gap) / c)
+        if n >= 10 then n = n - n % 10 end
+        if n >= 1 and math.ceil(self.total / n) * c <= area_h then
+            cell, cols = c, n
+            break
+        end
+    end
+    if not cell then -- too many pages for one screen: smallest squares, browsed by screens
+        cell = min_cell
+        cols = math.floor((area_w + self.gap) / cell)
+        if cols >= 10 then cols = cols - cols % 10 end
+    end
+    self.cell, self.cols = cell, cols
+    self.nb_rows = math.ceil(self.total / cols)
+    self.rows_per_screen = math.max(1, math.floor(area_h / cell))
+    self.grid_w = cols * cell - self.gap
+    self.x0 = self.pad + math.floor((area_w - self.grid_w) / 2)
+    self.y0 = Size.padding.small
+    -- Start on the screen that has the current position
+    local cur_row = math.floor((p.cur_ref_page - 1) / cols)
+    self.first_row = math.floor(cur_row / self.rows_per_screen) * self.rows_per_screen
+    -- Chapter starts (first level shown in the TOC)
+    self.chapter_start = {}
+    local top_depth
+    for _, item in ipairs(p.toc) do
+        if not top_depth or item.depth < top_depth then top_depth = item.depth end
+    end
+    -- 1: first level of the TOC (parts, or chapters if there are no parts), 2: the level below it
+    for _, item in ipairs(p.toc) do
+        local level = item.depth - top_depth + 1
+        if level <= 2 and (not self.chapter_start[item.page] or level < self.chapter_start[item.page]) then
+            self.chapter_start[item.page] = level
+        end
+    end
+end
+
+function SessionGrid:scrollScreen(dir)
+    local new = self.first_row + dir * self.rows_per_screen
+    if new >= self.nb_rows then new = 0 end -- past the last screen: back to the first one
+    if new < 0 then return end
+    self.first_row = new
+end
+
+-- wpm -> grey level (0 black .. 0xC8 light grey): the slowest session light grey, the fastest one black
+function SessionGrid:wpmValue(wpm)
+    local p = self.parent
+    local t = 1
+    if p.max_wpm > p.min_wpm then
+        t = (wpm - p.min_wpm) / (p.max_wpm - p.min_wpm)
+    end
+    t = math.max(0, math.min(1, t))
+    return math.floor(0xC8 * (1 - t))
+end
+
+function SessionGrid:wpmColor(wpm)
+    return Blitbuffer.Color8(self:wpmValue(wpm))
+end
+
+function SessionGrid:getCellRect(page)
+    local idx = page - 1
+    local row = math.floor(idx / self.cols) - self.first_row
+    if row < 0 or row >= self.rows_per_screen then return end
+    local col = idx % self.cols
+    return self.x0 + col * self.cell, self.y0 + row * self.cell, self.cell - self.gap
+end
+
+function SessionGrid:getPageAt(x, y)
+    if not self.dimen.x then return end
+    x, y = x - self.dimen.x - self.x0, y - self.dimen.y - self.y0
+    if x < 0 or y < 0 then return end
+    local col, row = math.floor(x / self.cell), math.floor(y / self.cell)
+    if col >= self.cols or row >= self.rows_per_screen then return end
+    local page = (self.first_row + row) * self.cols + col + 1
+    if page > self.total then return end
+    return page
+end
+
+function SessionGrid:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local p = self.parent
+    local border = Size.border.thin
+    local stripe = math.max(1, math.floor(self.cell / 5))
+    local first_page = self.first_row * self.cols + 1
+    local last_page = math.min(self.total, (self.first_row + self.rows_per_screen) * self.cols)
+    for page = first_page, last_page do
+        local cx, cy, s = self:getCellRect(page)
+        if cx then
+            cx, cy = x + cx, y + cy
+            local info = p.session_by_page[page]
+            if info then
+                bb:paintRect(cx, cy, s, s, self:wpmColor(info.wpm))
+            else
+                bb:paintBorder(cx, cy, s, s, border, Blitbuffer.COLOR_GRAY)
+            end
+            if p.current_pages[page] then
+                bb:hatchRect(cx, cy, s, s, stripe, Blitbuffer.COLOR_BLACK)
+            end
+            if self.chapter_start[page] then
+                -- Chapter start: a thin bar in the white gap before the square, so it can be seen
+                -- whatever the tone of the squares around it, without standing out too much.
+                -- First TOC level (parts): black, as tall as the square. Second level (chapters):
+                -- dark grey, half the height of the square, at its top.
+                local level = self.chapter_start[page]
+                local bw = math.max(2, self.gap - 1)
+                local bx = cx - math.floor((self.gap + bw) / 2)
+                if level == 1 then
+                    bb:paintRect(bx, cy, bw, s, Blitbuffer.COLOR_BLACK)
+                else
+                    bb:paintRect(bx, cy, bw, math.ceil(s / 2), Blitbuffer.COLOR_DARK_GRAY)
+                end
+            end
+            if page == p.cur_ref_page then
+                -- Current position: a thick frame around the square
+                local fw = math.max(2, math.floor(self.gap * 1.5))
+                bb:paintBorder(cx - fw, cy - fw, s + 2 * fw, s + 2 * fw, fw, Blitbuffer.COLOR_BLACK)
+            end
+        end
+    end
+    self:paintLegend(bb, x, y)
+end
+
+function SessionGrid:paintLegend(bb, x, y)
+    local p = self.parent
+    local ly = y + self.height - self.legend_h + Size.padding.default
+    local lx = x + self.pad
+    local sw = self.text_h
+    local function text(str)
+        local w = TextWidget:new{ text = str, face = self.face, padding = 0 }
+        w:paintTo(bb, lx, ly)
+        lx = lx + w:getWidth() + Size.padding.default
+        w:free()
+    end
+    -- Slow ... fast scale
+    text(string.format("%d wpm", p.min_wpm))
+    for i = 0, 5 do
+        bb:paintRect(lx, ly, sw, sw, self:wpmColor(p.min_wpm + (p.max_wpm - p.min_wpm) * i / 5))
+        lx = lx + sw + 1
+    end
+    lx = lx + Size.padding.default
+    text(string.format("%d wpm", p.max_wpm))
+    lx = lx + Size.padding.large
+    -- Session in progress
+    bb:hatchRect(lx, ly, sw, sw, math.max(1, math.floor(sw / 5)), Blitbuffer.COLOR_BLACK)
+    lx = lx + sw + Size.padding.small
+    text("current")
+    lx = lx + Size.padding.default
+    -- Unread
+    bb:paintBorder(lx, ly, sw, sw, Size.border.thin, Blitbuffer.COLOR_GRAY)
+    lx = lx + sw + Size.padding.small
+    text("unread")
+    -- Screens, when the book does not fit in one
+    local nb_screens = math.ceil(self.nb_rows / self.rows_per_screen)
+    if nb_screens > 1 then
+        lx = lx + Size.padding.default
+        text(string.format("%d/%d", math.floor(self.first_row / self.rows_per_screen) + 1, nb_screens))
+    end
+end
+
+-- ===== Shared drawing helpers for the list and speed views =====
+
+local function paintText(bb, str, face, x, y, max_width)
+    local w = TextWidget:new{ text = str, face = face, padding = 0, max_width = max_width }
+    w:paintTo(bb, x, y)
+    local width = w:getWidth()
+    w:free()
+    return width
+end
+
+local function textWidth(str, face)
+    local w = TextWidget:new{ text = str, face = face, padding = 0 }
+    local width = w:getWidth()
+    w:free()
+    return width
+end
+
+local function shortDuration(secs)
+    secs = tonumber(secs) or 0
+    local h = math.floor(secs / 3600)
+    local m = math.floor((secs % 3600) / 60)
+    if h > 0 then
+        return string.format("%dh%02d", h, m)
+    end
+    return string.format("%d min", m)
+end
+
+-- ===== List: one row per session, the most recent on top =====
+
+local SessionList = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the SessionBookMap
+}
+
+function SessionList:init()
+    local p = self.parent
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 15)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.row_h = math.floor(self.text_h * 1.7)
+    self.pad = Size.padding.large
+    self.sp = Size.padding.default
+    -- Rows: the session in progress (if any) first, then the saved ones, most recent first
+    self.items = {}
+    if p.nb_current > 0 then
+        local first, last
+        for page in pairs(p.current_pages) do
+            if not first or page < first then first = page end
+            if not last or page > last then last = page end
+        end
+        table.insert(self.items, {
+            current = true, first_page = first, last_page = last,
+            wpm = p.session_wpm or 0,
+            duration = p.ui.statistics and p.ui.statistics.start_current_period
+                       and (os.time() - p.ui.statistics.start_current_period) or 0,
+        })
+    end
+    for i = #p.data.sessions, 1, -1 do
+        table.insert(self.items, p.data.sessions[i])
+    end
+    -- Columns: date | position in the book | pages | duration | wpm bar | wpm
+    local W = self.width - 2 * self.pad
+    self.date_w = textWidth("00/00 00:00", self.face)
+    self.range_w = textWidth("0000–0000", self.face)
+    self.dur_w = textWidth("0h00 min", self.face)
+    self.num_w = textWidth("000", self.face)
+    local rest = W - self.date_w - self.range_w - self.dur_w - self.num_w - 5 * self.sp
+    self.pos_w = math.floor(rest * 0.45)
+    self.bar_w = rest - self.pos_w
+    self.rows_per_screen = math.max(1, math.floor((self.height - Size.padding.small) / self.row_h))
+    self.first = 1
+end
+
+function SessionList:scrollScreen(dir)
+    local new = self.first + dir * self.rows_per_screen
+    if new > #self.items then new = 1 end -- past the last screen: back to the first one
+    if new < 1 then return end
+    self.first = new
+end
+
+function SessionList:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local p = self.parent
+    local max_wpm = math.max(p.max_wpm, p.session_wpm or 0, 1)
+    local bar_h = math.floor(self.text_h * 0.7)
+    local last = math.min(#self.items, self.first + self.rows_per_screen - 1)
+    for i = self.first, last do
+        local s = self.items[i]
+        local ry = y + Size.padding.small + (i - self.first) * self.row_h
+        local ty = ry + math.floor((self.row_h - self.text_h) / 2)
+        local by = ry + math.floor((self.row_h - bar_h) / 2)
+        local cx = x + self.pad
+        -- Date
+        paintText(bb, s.current and "Now" or os.date("%d/%m %H:%M", s.start_time), self.face, cx, ty)
+        cx = cx + self.date_w + self.sp
+        -- Position in the book: the whole book in light grey, the session in black
+        bb:paintBorder(cx, by, self.pos_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
+        local sx = cx + math.floor((s.first_page - 1) * self.pos_w / p.ref_total)
+        local sw = math.max(2, math.ceil((s.last_page - s.first_page + 1) * self.pos_w / p.ref_total))
+        if s.current then
+            bb:hatchRect(sx, by, sw, bar_h, math.max(1, math.floor(bar_h / 4)), Blitbuffer.COLOR_BLACK)
+        else
+            bb:paintRect(sx, by, sw, bar_h, Blitbuffer.COLOR_BLACK)
+        end
+        cx = cx + self.pos_w + self.sp
+        -- Pages
+        local range = s.first_page == s.last_page and tostring(s.first_page)
+                      or string.format("%d–%d", s.first_page, s.last_page)
+        paintText(bb, range, self.face, cx, ty)
+        cx = cx + self.range_w + self.sp
+        -- Duration
+        paintText(bb, shortDuration(s.duration), self.face, cx, ty)
+        cx = cx + self.dur_w + self.sp
+        -- wpm bar (the fastest session of the book = full width) and number
+        local ww = math.floor((s.wpm or 0) * self.bar_w / max_wpm)
+        if ww > 0 then
+            if s.current then
+                bb:hatchRect(cx, by, ww, bar_h, math.max(1, math.floor(bar_h / 4)), Blitbuffer.COLOR_BLACK)
+            else
+                bb:paintRect(cx, by, ww, bar_h, Blitbuffer.COLOR_DARK_GRAY)
+            end
+        end
+        cx = cx + self.bar_w + self.sp
+        paintText(bb, tostring(s.wpm or 0), self.face, cx, ty)
+        -- Thin line between days
+        local nxt = self.items[i + 1]
+        if nxt and i < last and not nxt.current then
+            local d1 = s.current and os.date("%Y%m%d") or os.date("%Y%m%d", s.start_time)
+            if d1 ~= os.date("%Y%m%d", nxt.start_time) then
+                bb:paintRect(x + self.pad, ry + self.row_h - 1, self.width - 2 * self.pad, 1, Blitbuffer.COLOR_GRAY)
+            end
+        end
+    end
+    -- Screen number, when the list does not fit in one
+    local nb_screens = math.ceil(#self.items / self.rows_per_screen)
+    if nb_screens > 1 then
+        local str = string.format("%d/%d", math.floor((self.first - 1) / self.rows_per_screen) + 1, nb_screens)
+        paintText(bb, str, self.face, x + self.width - self.pad - textWidth(str, self.face),
+                  y + self.height - self.text_h - Size.padding.small)
+    end
+end
+
+-- ===== Speed: the book from left to right, the height is the wpm of each session =====
+
+local SessionSpeed = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the SessionBookMap
+}
+
+function SessionSpeed:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 14)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.pad = Size.padding.large
+end
+
+function SessionSpeed:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local p = self.parent
+    local face = self.face
+    local th = self.text_h
+    -- Y scale: round up to the next 100 wpm
+    local top_wpm = math.max(p.max_wpm, p.session_wpm or 0, 100)
+    top_wpm = math.ceil(top_wpm / 100) * 100
+    local label_w = textWidth("000", face) + Size.padding.small
+    local cx0 = x + self.pad + label_w           -- chart left
+    local cw = self.width - 2 * self.pad - label_w -- chart width
+    local cy0 = y + th                           -- chart top
+    local ch = self.height - 3 * th - 2 * Size.padding.default -- chart height
+    local base = cy0 + ch                        -- y of 0 wpm
+    local function yOf(wpm) return base - math.floor(wpm * ch / top_wpm) end
+    local function xOf(page) return cx0 + math.floor((page - 1) * cw / p.ref_total) end
+    -- Grid lines every 100 wpm, with labels
+    for v = 0, top_wpm, 100 do
+        local ly = yOf(v)
+        if v > 0 then
+            for gx = cx0, cx0 + cw, Screen:scaleBySize(6) do
+                bb:paintRect(gx, ly, Screen:scaleBySize(2), 1, Blitbuffer.COLOR_GRAY)
+            end
+        end
+        local str = tostring(v)
+        paintText(bb, str, face, cx0 - Size.padding.small - textWidth(str, face), ly - math.floor(th / 2))
+    end
+    -- Sessions: one bar each, from its first to its last page, as high as its wpm
+    for i, s in ipairs(p.data.sessions) do
+        if s.wpm > 0 then
+            local bx = xOf(s.first_page)
+            local bw = math.max(1, xOf(s.last_page + 1) - bx - 1)
+            local by = yOf(s.wpm)
+            bb:paintRect(bx, by, bw, base - by,
+                         (i % 2 == 1) and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_GRAY_5)
+            bb:paintRect(bx, by, bw, Size.line.thick, Blitbuffer.COLOR_BLACK) -- top edge
+        end
+    end
+    -- Session in progress: hatched
+    if p.nb_current > 0 and p.session_wpm and p.session_wpm > 0 then
+        local first, last
+        for page in pairs(p.current_pages) do
+            if not first or page < first then first = page end
+            if not last or page > last then last = page end
+        end
+        local bx = xOf(first)
+        local bw = math.max(2, xOf(last + 1) - bx - 1)
+        local by = yOf(p.session_wpm)
+        bb:hatchRect(bx, by, bw, base - by, Screen:scaleBySize(3), Blitbuffer.COLOR_BLACK)
+    end
+    -- Average: dashed black line, with its value at the right
+    if p.avg_wpm > 0 then
+        local ay = yOf(p.avg_wpm)
+        local dash, gapd = Screen:scaleBySize(10), Screen:scaleBySize(6)
+        for gx = cx0, cx0 + cw, dash + gapd do
+            bb:paintRect(gx, ay, math.min(dash, cx0 + cw - gx), Size.line.thick, Blitbuffer.COLOR_BLACK)
+        end
+        local str = string.format("average %d", p.avg_wpm)
+        local sw = textWidth(str, face)
+        bb:paintRect(cx0 + cw - sw - 2 * Size.padding.small, ay - th - Size.padding.small,
+                     sw + 2 * Size.padding.small, th, Blitbuffer.COLOR_WHITE)
+        paintText(bb, str, face, cx0 + cw - sw - Size.padding.small, ay - th - Size.padding.small)
+    end
+    -- X axis, parts of the book (first TOC level) as ticks, current position as a triangle
+    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+    local top_depth
+    for _, item in ipairs(p.toc) do
+        if not top_depth or item.depth < top_depth then top_depth = item.depth end
+    end
+    for _, item in ipairs(p.toc) do
+        if item.depth == top_depth then
+            bb:paintRect(xOf(item.page), base, Size.line.thick, math.floor(th / 2), Blitbuffer.COLOR_BLACK)
+        end
+    end
+    local tri = math.floor(th * 0.6)
+    local tx = xOf(p.cur_ref_page)
+    for row = 0, tri - 1 do -- small upward triangle under the axis
+        bb:paintRect(tx - row, base + Size.line.thick + 1 + row, 2 * row + 1, 1, Blitbuffer.COLOR_BLACK)
+    end
+    -- X labels: first page, quarters, last page
+    local ly = base + Size.line.thick + tri + Size.padding.small
+    for q = 0, 4 do
+        local page = math.max(1, math.floor(p.ref_total * q / 4))
+        local str = tostring(page)
+        local sw = textWidth(str, face)
+        local lx = xOf(page) - math.floor(sw / 2)
+        lx = math.max(cx0, math.min(lx, cx0 + cw - sw))
+        paintText(bb, str, face, lx, ly)
+    end
+end
+
+-- ===== Helpers for the progress, hours and fonts views =====
+
+-- wpm of a group of sessions: words / reading time when saved, else the average wpm weighted by duration
+local function groupWpm(words, read_secs, wpm_dur, dur)
+    if read_secs > 0 and words > 0 then
+        return math.floor(words / (read_secs / 60))
+    elseif dur > 0 then
+        return math.floor(wpm_dur / dur)
+    end
+    return 0
+end
+
+local function newAcc()
+    return { secs = 0, words = 0, read_secs = 0, wpm_dur = 0, dur = 0, pages = 0, sessions = 0 }
+end
+
+local function accAdd(acc, s, fraction)
+    fraction = fraction or 1
+    acc.secs = acc.secs + s.duration * fraction
+    if s.words and s.read_secs and s.read_secs > 0 then
+        acc.words = acc.words + s.words * fraction
+        acc.read_secs = acc.read_secs + s.read_secs * fraction
+    end
+    if s.wpm > 0 then
+        acc.wpm_dur = acc.wpm_dur + s.wpm * s.duration * fraction
+        acc.dur = acc.dur + s.duration * fraction
+    end
+end
+
+local function accWpm(acc)
+    return groupWpm(acc.words, acc.read_secs, acc.wpm_dur, acc.dur)
+end
+
+-- Local midnight of a timestamp, and day index between 2 midnights (safe with DST changes)
+local function midnight(ts)
+    local t = os.date("*t", ts)
+    return os.time{ year = t.year, month = t.month, day = t.day, hour = 0 }
+end
+
+local function dayIndex(from_midnight, ts)
+    return math.floor((midnight(ts) - from_midnight) / 86400 + 0.5)
+end
+
+local function dashedLine(bb, x1, y1, x2, y2, thickness, color)
+    local len = math.max(math.abs(x2 - x1), math.abs(y2 - y1))
+    local dash, gap = Screen:scaleBySize(8), Screen:scaleBySize(5)
+    local step = 1
+    local pos = 0
+    while pos <= len do
+        if pos % (dash + gap) < dash then
+            local t = len > 0 and pos / len or 0
+            bb:paintRect(math.floor(x1 + (x2 - x1) * t), math.floor(y1 + (y2 - y1) * t), thickness, thickness, color)
+        end
+        pos = pos + step
+    end
+end
+
+-- ===== Progress: furthest page reached each day, and when the book would be finished =====
+
+local SessionProgress = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the SessionBookMap
+}
+
+function SessionProgress:init()
+    local p = self.parent
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 14)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.pad = Size.padding.large
+    local sessions = p.data.sessions
+    self.first_mid = midnight(sessions[1].start_time)
+    local now = os.time()
+    self.today_idx = dayIndex(self.first_mid, now)
+    -- Furthest page reached at the end of each day, and days with reading
+    self.progress, self.read_day = {}, {}
+    local furthest = 0
+    local si = 1
+    for d = 0, self.today_idx do
+        while si <= #sessions and dayIndex(self.first_mid, sessions[si].start_time) <= d do
+            furthest = math.max(furthest, sessions[si].last_page)
+            self.read_day[d] = true
+            si = si + 1
+        end
+        self.progress[d] = furthest
+    end
+    -- Today: where you are now
+    self.progress[self.today_idx] = math.max(self.progress[self.today_idx], p.cur_ref_page)
+    if p.nb_current > 0 then self.read_day[self.today_idx] = true end
+    -- Pace: pages read in the sessions of the last 14 days (or since the first session)
+    local window = math.min(14, self.today_idx + 1)
+    local from = now - window * 86400
+    local pages = 0
+    for _, s in ipairs(sessions) do
+        if s.start_time >= from then
+            pages = pages + (s.last_page - s.first_page + 1)
+        end
+    end
+    pages = pages + (p.nb_current or 0)
+    self.pace = pages / window
+    self.left = math.max(0, p.ref_total - p.cur_ref_page)
+    if self.pace > 0 and self.left > 0 then
+        self.days_left = math.ceil(self.left / self.pace)
+        self.finish_idx = self.today_idx + math.min(self.days_left, 365)
+    end
+end
+
+function SessionProgress:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local p = self.parent
+    local face, th = self.face, self.text_h
+    local label_w = textWidth("0000", face) + Size.padding.small
+    local cx0 = x + self.pad + label_w
+    local cw = self.width - 2 * self.pad - label_w
+    local cy0 = y + th
+    local ch = self.height - 5 * th - 3 * Size.padding.default
+    local base = cy0 + ch
+    local last_idx = math.max(self.today_idx, self.finish_idx or 0)
+    local nb_days = last_idx + 1
+    local day_w = cw / nb_days
+    local function xOf(d) return cx0 + math.floor(d * day_w) end
+    local function yOf(page) return base - math.floor(page * ch / p.ref_total) end
+    -- Y grid and labels: 0, half, last page
+    for _, page in ipairs({ 0, math.floor(p.ref_total / 2), p.ref_total }) do
+        local ly = yOf(page)
+        if page > 0 then
+            for gx = cx0, cx0 + cw, Screen:scaleBySize(6) do
+                bb:paintRect(gx, ly, Screen:scaleBySize(2), 1, Blitbuffer.COLOR_GRAY)
+            end
+        end
+        local str = tostring(page)
+        paintText(bb, str, face, cx0 - Size.padding.small - textWidth(str, face), ly - math.floor(th / 2))
+    end
+    -- One bar per day up to today: dark on days you read, light on days you did not
+    for d = 0, self.today_idx do
+        local bx = xOf(d)
+        local bw = math.max(1, xOf(d + 1) - bx - (day_w >= 4 and 1 or 0))
+        local by = yOf(self.progress[d])
+        if self.progress[d] > 0 then
+            bb:paintRect(bx, by, bw, base - by,
+                         self.read_day[d] and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    -- Forecast: dashed line from today to the last page
+    if self.finish_idx then
+        dashedLine(bb, xOf(self.today_idx + 1), yOf(self.progress[self.today_idx]),
+                   xOf(self.finish_idx + 1) - 1, yOf(p.ref_total), Size.line.thick + 1, Blitbuffer.COLOR_BLACK)
+    end
+    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+    -- X labels: first day, today, finish day
+    local ly = base + Size.line.thick + Size.padding.small
+    local labels = {
+        { 0, os.date("%d/%m", self.first_mid) },
+        { self.today_idx, "today" },
+    }
+    if self.finish_idx then
+        table.insert(labels, { self.finish_idx, os.date("%d/%m", self.first_mid + self.finish_idx * 86400 + 43200) })
+    end
+    local prev_end = -1
+    for _, l in ipairs(labels) do
+        local sw = textWidth(l[2], face)
+        local lx = xOf(l[1]) + math.floor(day_w / 2) - math.floor(sw / 2)
+        lx = math.max(cx0, math.min(lx, cx0 + cw - sw))
+        if lx > prev_end + Size.padding.small then
+            paintText(bb, l[2], face, lx, ly)
+            prev_end = lx + sw
+        end
+    end
+    -- Summary
+    local line
+    if self.left == 0 then
+        line = "Book finished"
+    elseif self.finish_idx then
+        line = string.format("Pace: %.0f pages/day · %d left · about %d days, around %s",
+            self.pace, self.left, self.days_left,
+            os.date("%d/%m", self.first_mid + self.finish_idx * 86400 + 43200))
+    else
+        line = string.format("%d pages left · no reading in the last 14 days", self.left)
+    end
+    paintText(bb, line, face, x + self.pad, y + self.height - 2 * th - Size.padding.default,
+              self.width - 2 * self.pad)
+    paintText(bb, "Dark bar: day with reading · light: no reading · dashed: forecast", face,
+              x + self.pad, y + self.height - th - Size.padding.small, self.width - 2 * self.pad)
+end
+
+-- ===== Hours: when you read this book, and how fast =====
+
+local SessionHours = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the SessionBookMap
+}
+
+function SessionHours:init()
+    local p = self.parent
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 14)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.pad = Size.padding.large
+    self.hours = {}
+    for h = 0, 23 do self.hours[h] = newAcc() end
+    -- Each session split by the hours it covers
+    for _, s in ipairs(p.data.sessions) do
+        local t, left = s.start_time, s.duration
+        while left > 0 do
+            local lt = os.date("*t", t)
+            local chunk = math.min(left, 3600 - (lt.min * 60 + lt.sec))
+            if chunk <= 0 then chunk = math.min(left, 3600) end
+            accAdd(self.hours[lt.hour], s, s.duration > 0 and chunk / s.duration or 1)
+            t, left = t + chunk, left - chunk
+        end
+    end
+    self.max_secs, self.min_wpm, self.max_wpm = 0, nil, 0
+    self.most, self.fastest, self.slowest = nil, nil, nil
+    for h = 0, 23 do
+        local acc = self.hours[h]
+        acc.wpm = accWpm(acc)
+        if acc.secs > self.max_secs then self.max_secs = acc.secs; self.most = h end
+        if acc.secs >= 300 and acc.wpm > 0 then -- at least 5 minutes to count for speed
+            if acc.wpm > self.max_wpm then self.max_wpm = acc.wpm; self.fastest = h end
+            if not self.min_wpm or acc.wpm < self.min_wpm then self.min_wpm = acc.wpm; self.slowest = h end
+        end
+    end
+    self.min_wpm = self.min_wpm or 0
+end
+
+function SessionHours:wpmColor(wpm)
+    local t = 1
+    if self.max_wpm > self.min_wpm then
+        t = (wpm - self.min_wpm) / (self.max_wpm - self.min_wpm)
+    end
+    t = math.max(0, math.min(1, t))
+    return Blitbuffer.Color8(math.floor(0xC8 * (1 - t)))
+end
+
+function SessionHours:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local face, th = self.face, self.text_h
+    local cx0 = x + self.pad
+    local cw = self.width - 2 * self.pad
+    local cy0 = y + th
+    local ch = self.height - 6 * th - 4 * Size.padding.default
+    local base = cy0 + ch
+    local slot = cw / 24
+    local gap = slot >= 6 and Screen:scaleBySize(2) or 0
+    for h = 0, 23 do
+        local acc = self.hours[h]
+        local bx = cx0 + math.floor(h * slot)
+        local bw = math.max(1, math.floor((h + 1) * slot) - math.floor(h * slot) - gap)
+        if acc.secs > 0 then
+            local bh = math.max(2, math.floor(acc.secs * ch / self.max_secs))
+            bb:paintRect(bx, base - bh, bw, bh, self:wpmColor(acc.wpm))
+            bb:paintRect(bx, base - bh, bw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+        end
+        if h % 3 == 0 then
+            local str = tostring(h)
+            paintText(bb, str, face, bx + math.floor((bw - textWidth(str, face)) / 2),
+                      base + Size.line.thick + Size.padding.small)
+        end
+    end
+    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+    -- Text: the most read hour, the fastest and the slowest one
+    local ty = base + th + 2 * Size.padding.default
+    local lines = {}
+    if self.most then
+        table.insert(lines, string.format("You read the most at %d h (%s in total)", self.most,
+            shortDuration(self.hours[self.most].secs)))
+    end
+    if self.fastest then
+        table.insert(lines, string.format("Fastest at %d h: %d wpm · slowest at %d h: %d wpm",
+            self.fastest, self.max_wpm, self.slowest, self.min_wpm))
+    end
+    table.insert(lines, "Height: time read · tone: wpm (dark = faster)")
+    for i, line in ipairs(lines) do
+        paintText(bb, line, face, x + self.pad, ty + (i - 1) * (th + Size.padding.small), self.width - 2 * self.pad)
+    end
+end
+
+-- ===== Fonts: speed, time and pages with each font =====
+
+local SessionFonts = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the SessionBookMap
+}
+
+function SessionFonts:init()
+    local p = self.parent
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 15)
+    self.small_face = Font:getFace("smallinfofont", 12)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.pad = Size.padding.large
+    local by_font, order = {}, {}
+    for _, s in ipairs(p.data.sessions) do
+        local name = (s.font_name and s.font_name ~= "") and s.font_name or "—"
+        local acc = by_font[name]
+        if not acc then
+            acc = newAcc()
+            acc.name = name
+            acc.leg_sum, acc.leg_n = 0, 0
+            by_font[name] = acc
+            table.insert(order, acc)
+        end
+        accAdd(acc, s)
+        acc.pages = acc.pages + (s.last_page - s.first_page + 1)
+        acc.sessions = acc.sessions + 1
+        if s.legibility then
+            acc.leg_sum = acc.leg_sum + s.legibility
+            acc.leg_n = acc.leg_n + 1
+        end
+    end
+    self.max_wpm = 1
+    for _, acc in ipairs(order) do
+        acc.wpm = accWpm(acc)
+        if acc.wpm > self.max_wpm then self.max_wpm = acc.wpm end
+    end
+    table.sort(order, function(a, b) return a.wpm > b.wpm end)
+    self.rows = order
+    self.row_h = math.floor(self.text_h * 2.6)
+end
+
+function SessionFonts:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local face, th = self.face, self.text_h
+    local W = self.width - 2 * self.pad
+    local name_w = math.floor(W * 0.32)
+    local num_w = textWidth("000 wpm", face)
+    local bar_w = W - name_w - num_w - 2 * Size.padding.default
+    local bar_h = math.floor(th * 0.7)
+    local max_rows = math.max(1, math.floor((self.height - th) / self.row_h))
+    for i = 1, math.min(#self.rows, max_rows) do
+        local acc = self.rows[i]
+        local ry = y + Size.padding.small + (i - 1) * self.row_h
+        local cx = x + self.pad
+        paintText(bb, acc.name, face, cx, ry, name_w - Size.padding.small)
+        cx = cx + name_w
+        local ww = math.floor(acc.wpm * bar_w / self.max_wpm)
+        local by = ry + math.floor((th - bar_h) / 2)
+        bb:paintBorder(cx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
+        if ww > 0 then
+            bb:paintRect(cx, by, ww, bar_h, i == 1 and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY)
+        end
+        cx = cx + bar_w + Size.padding.default
+        paintText(bb, string.format("%d wpm", acc.wpm), face, cx, ry)
+        -- Second line: time, pages, sessions, legibility
+        local details = string.format("%s · %d pages · %d %s", shortDuration(acc.secs), acc.pages,
+            acc.sessions, acc.sessions == 1 and "session" or "sessions")
+        if acc.leg_n > 0 then
+            details = details .. string.format(" · legibility %d", math.floor(acc.leg_sum / acc.leg_n + 0.5))
+        end
+        paintText(bb, details, self.small_face, x + self.pad + name_w, ry + th + Size.padding.small, bar_w + num_w)
+        if i < math.min(#self.rows, max_rows) then
+            bb:paintRect(x + self.pad, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    if #self.rows == 1 and self.rows[1].name == "—" then
+        paintText(bb, "The sessions of this book have no font saved.", self.small_face,
+                  x + self.pad, y + self.row_h + th, W)
+    end
+end
+
+-- ===== Widget =====
+
+local SessionBookMap = InputContainer:extend{
+    ui = nil,
+    data = nil,
+    session_wpm = nil, -- wpm of the session in progress (optional)
+}
+
+function SessionBookMap:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+    self.covers_fullscreen = true
+
+    if Device:isTouchDevice() then
+        local range = self.dimen
+        self.ges_events = {
+            Tap = { GestureRange:new{ ges = "tap", range = range } },
+            Swipe = { GestureRange:new{ ges = "swipe", range = range } },
+            MultiSwipe = { GestureRange:new{ ges = "multiswipe", range = range } },
+            TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = range } },
+            Hold = { GestureRange:new{ ges = "hold", range = range } },
+        }
+    end
+    if Device:hasKeys() then
+        self.key_events = {
+            Close = { { Device.input.group.Back } },
+            ScrollPageUp = { { Device.input.group.PgBack } },
+            ScrollPageDown = { { Device.input.group.PgFwd } },
+        }
+    end
+
+    self:prepareData()
+
+    self.scrollbar_width = ScrollableContainer:getScrollbarWidth()
+    self.row_width = self.dimen.w - self.scrollbar_width
+    self.row_left_spacing = self.scrollbar_width
+
+    self.title_bar = TitleBar:new{
+        fullscreen = true,
+        title = "Session map",
+        subtitle = self.book_title,
+        left_icon = "appbar.menu",
+        left_icon_tap_callback = function() self:toggleView() end,
+        close_callback = function() self:onClose() end,
+        show_parent = self,
+    }
+
+    self.summary = TextBoxWidget:new{
+        text = self:getSummaryText(),
+        width = self.dimen.w - 2 * Size.padding.large,
+        face = Font:getFace("smallinfofont"),
+    }
+    local summary_frame = FrameContainer:new{
+        padding = Size.padding.small,
+        padding_left = Size.padding.large,
+        padding_right = Size.padding.large,
+        margin = 0,
+        bordersize = 0,
+        self.summary,
+    }
+
+    self.toc_span_face = Font:getFace("infofont", 14)
+    self.span_height = TextWidget.getTextHeight("z", self.toc_span_face) + BookMapRow.toc_span_border
+    self.crop_height = self.dimen.h - self.title_bar:getHeight() - summary_frame:getSize().h - Size.margin.small
+    self.crop_top = self.title_bar:getHeight() + summary_frame:getSize().h
+
+    self.vgroup = VerticalGroup:new{ align = "left" }
+    self.vgroup.propagateEvent = function() return false end
+    self.cropping_widget = ScrollableContainer:new{
+        dimen = Geom:new{ w = self.dimen.w, h = self.crop_height },
+        show_parent = self,
+        ignore_events = { "swipe" },
+        self.vgroup,
+    }
+
+    self.summary_frame = summary_frame
+
+    self.max_toc_depth = self.ui.toc.toc_depth or 0
+    self.toc_depth = math.min(self.max_toc_depth, 2)
+    self.pages_per_row = nil -- fit to the screen on first update()
+    -- "grid": calendar-like grid, one square per reference page. "map": book map rows.
+    -- Always open on the reading history table (the first view)
+    self.view_mode = "table"
+    self:refreshView()
+end
+
+function SessionBookMap:buildFrame(content)
+    self[1] = FrameContainer:new{
+        width = self.dimen.w,
+        height = self.dimen.h,
+        padding = 0,
+        margin = 0,
+        bordersize = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        VerticalGroup:new{
+            align = "left",
+            self.title_bar,
+            self.summary_frame,
+            content,
+        },
+    }
+end
+
+-- Views, in the order the menu icon goes through them
+local VIEWS = { "table", "grid", "list", "speed", "progress", "hours", "fonts", "map" }
+local VIEW_TITLES = {
+    table = "Reading history",
+    grid = "Session map",
+    list = "Sessions",
+    speed = "Speed",
+    progress = "Progress",
+    hours = "Time of day",
+    fonts = "Fonts",
+    map = "Book map",
+}
+local VIEW_CLASSES = {
+    grid = SessionGrid,
+    list = SessionList,
+    speed = SessionSpeed,
+    progress = SessionProgress,
+    hours = SessionHours,
+    fonts = SessionFonts,
+}
+
+-- ===== Reading History Popup Table Plus (embedded) =====
+-- The code of reading_history_popup_table_plus.lua (version 2.13.0), inside this file so nothing has
+-- to be loaded: it is the first view of the session map. Its own Dispatcher action and ReaderUI
+-- event handler are left out (the session map shows it). It is wrapped in a function so its
+-- local variables do not mix with the ones of this file.
+local ReadingStatsTable = (function()
+    local Blitbuffer = require("ffi/blitbuffer")
+    local DataStorage = require("datastorage")
+    local Device = require("device")
+    local Font = require("ui/font")
+    local FrameContainer = require("ui/widget/container/framecontainer")
+    local Geom = require("ui/geometry")
+    local GestureRange = require("ui/gesturerange")
+    local HorizontalGroup = require("ui/widget/horizontalgroup")
+    local HorizontalSpan = require("ui/widget/horizontalspan")
+    local InputContainer = require("ui/widget/container/inputcontainer")
+    local CenterContainer = require("ui/widget/container/centercontainer")
+    local LeftContainer = require("ui/widget/container/leftcontainer")
+    local RightContainer = require("ui/widget/container/rightcontainer")
+    local LineWidget = require("ui/widget/linewidget")
+    local SQ3 = require("lua-ljsqlite3/init")
+    local Size = require("ui/size")
+    local TextWidget = require("ui/widget/textwidget")
+    local UIManager = require("ui/uimanager")
+    local VerticalGroup = require("ui/widget/verticalgroup")
+    local VerticalSpan = require("ui/widget/verticalspan")
+    local Screen = Device.screen
+    local gettext = require("gettext")
+
+    local PATCH_L10N = {
+        en = {
+            ["DATE"] = "DATE",
+            ["TIME"] = "TIME",
+            ["PAGES"] = "PAGES",
+            ["SPEED"] = "SPEED",
+            ["DELTA"] = "ΔPROG",
+            ["TOTAL"] = "TOTAL",
+            ["RANGE"] = "RANGE",
+            ["Days Read"] = "Days read",
+            ["reading in this session"] = "reading in this session",
+            ["Book total"] = "Book total",
+            ["Actual reading total"] = "Actual reading",
+            ["Visible period"] = "Visible period",
+            ["Visible sessions"] = "Visible sessions",
+            ["Daily avg"] = "Daily avg",
+            ["Avg session"] = "Avg session",
+            ["Med session"] = "Med session",
+            ["Summary"] = "Summary",
+            ["PAGES and SPEED count stable pages"] = "PAGES and SPEED count stable pages",
+            ["Pages per hour"] = "Stable pages / hour",
+            ["Pages per session"] = "Stable pages / session",
+            ["Progress per hour"] = "Progress / hour",
+            ["total"] = "total",
+            ["gain"] = "gain",
+            ["days"] = "days",
+            ["No data"] = "No data",
+            ["avg"] = "avg",
+            ["min"] = "min",
+            ["max"] = "max",
+            ["early"] = "early",
+            ["late"] = "late",
+        }
+    }
+
+    local function l10nLookup(msg)
+        local lang = "en"
+        if G_reader_settings and G_reader_settings.readSetting then
+            lang = G_reader_settings:readSetting("language") or "en"
+        end
+        local lang_base = lang:match("^([a-z]+)") or lang
+        local map = PATCH_L10N[lang] or PATCH_L10N[lang_base] or PATCH_L10N.en or {}
+        return map[msg]
+    end
+
+    local function _(msg)
+        return l10nLookup(msg) or gettext(msg)
+    end
+
+    local stats_db_path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
+    local ROWS_PER_PAGE = 7
+    local SPEED_MIN_DURATION_SECONDS = 120
+    local SPEED_MIN_PAGES = 3
+    local _current_page = 1
+
+    -- Colours: black for what matters, grey for labels and secondary text
+    local COLOR_TEXT  = Blitbuffer.COLOR_BLACK
+    local COLOR_MUTED = Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_BLACK
+    local COLOR_RULE  = Blitbuffer.COLOR_LIGHT_GRAY
+
+    local function truncateTitle(title, max_chars)
+        if not title then return "" end
+        if #title > max_chars then
+            return title:sub(1, max_chars - 3) .. "..."
+        end
+        return title
+    end
+
+
+    local function wrapTitle(title, max_chars_per_line, max_lines)
+        if not title then return "" end
+        max_chars_per_line = max_chars_per_line or 28
+        max_lines = max_lines or 2
+
+        local words = {}
+        for w in tostring(title):gmatch("%S+") do
+            table.insert(words, w)
+        end
+        if #words == 0 then return "" end
+
+        local lines = {}
+        local current = ""
+        for _, w in ipairs(words) do
+            local candidate = (current == "") and w or (current .. " " .. w)
+            if #candidate <= max_chars_per_line then
+                current = candidate
+            else
+                if current ~= "" then
+                    table.insert(lines, current)
+                end
+                current = w
+                if #lines >= max_lines - 1 then
+                    break
+                end
+            end
+        end
+        if current ~= "" and #lines < max_lines then
+            table.insert(lines, current)
+        end
+
+        local used_words = 0
+        for _, line in ipairs(lines) do
+            for _ in line:gmatch("%S+") do
+                used_words = used_words + 1
+            end
+        end
+        if used_words < #words and #lines > 0 then
+            lines[#lines] = lines[#lines] .. "..."
+        end
+
+        return table.concat(lines, "\n")
+    end
+
+    local function formatDate(iso_date)
+        local year, month, day = iso_date:match("(%d+)-(%d+)-(%d+)")
+        if year then
+            local yy = year:sub(-2)
+            return string.format("%s/%s/%s", day, month, yy)
+        end
+        return iso_date
+    end
+
+    local function formatSeconds(seconds)
+        if not seconds or seconds <= 0 then
+            return "0m 0s"
+        end
+        local hours = math.floor(seconds / 3600)
+        local minutes = math.floor((seconds % 3600) / 60)
+        local secs = math.floor(seconds % 60)
+        if hours > 0 then
+            return string.format("%dh %dm %ds", hours, minutes, secs)
+        else
+            return string.format("%dm %ds", minutes, secs)
+        end
+    end
+
+    local function formatDurationCompact(seconds)
+        if not seconds or seconds <= 0 then
+            return "0m"
+        end
+        local hours = math.floor(seconds / 3600)
+        local minutes = math.floor((seconds % 3600) / 60)
+        if hours > 0 then
+            return string.format("%dh %dm", hours, minutes)
+        else
+            return string.format("%dm", minutes)
+        end
+    end
+
+    local function formatHoursMinutes(seconds)
+        if not seconds or seconds <= 0 then
+            return "0 hr 0 min"
+        end
+        local hours = math.floor(seconds / 3600)
+        local minutes = math.floor((seconds % 3600) / 60)
+        return string.format("%d hr %d min", hours, minutes)
+    end
+
+    local function formatMinutesSeconds(seconds)
+        if not seconds or seconds <= 0 then
+            return "0m"
+        end
+        local minutes = math.floor(seconds / 60)
+        local secs = math.floor(seconds % 60)
+        return string.format("%dm %ds", minutes, secs)
+    end
+
+    local function formatProgressDelta(delta)
+        local value = tonumber(delta)
+        if not value then return "-" end
+        return string.format("%+.1f%%", value * 100)
+    end
+
+    local function formatProgressTotal(progress)
+        local value = tonumber(progress)
+        if not value then return "-" end
+        return string.format("%.1f%%", value * 100)
+    end
+
+    local function formatSpeed(pages, seconds)
+        if not pages or pages < SPEED_MIN_PAGES or not seconds or seconds < SPEED_MIN_DURATION_SECONDS then
+            return "-"
+        end
+        local pph = (pages * 3600) / seconds
+        return string.format("%.0fpg/h", pph)
+    end
+
+    local function formatPages(pages)
+        if pages == nil then return "-" end
+        return string.format("%d", math.floor(pages + 0.5))
+    end
+
+    local function formatRange(first_page, last_page, max_page)
+        if first_page == nil and last_page == nil then
+            return "-"
+        end
+        first_page = tonumber(first_page)
+        last_page = tonumber(last_page)
+        max_page = tonumber(max_page)
+        if max_page and max_page > 0 then
+            if first_page then first_page = math.min(first_page, max_page) end
+            if last_page then last_page = math.min(last_page, max_page) end
+        end
+        if first_page and last_page then
+            if first_page == last_page then
+                return tostring(first_page)
+            end
+            return string.format("%d-%d", first_page, last_page)
+        elseif first_page then
+            return tostring(first_page)
+        elseif last_page then
+            return tostring(last_page)
+        end
+        return "-"
+    end
+
+    local function getDB()
+        return SQ3.open(stats_db_path)
+    end
+
+    -- ---------------------------------------------------------------------------
+    -- Data layer: everything comes from the table wpm_stat_data (one row per stored
+    -- reading session). Nothing is guessed from page_stat_data anymore.
+    --   duration   = wall-clock time of the session
+    --   read_secs  = counted reading time of the session
+    --   ref_pages  = stable (reference) pages read in the session  (NULL if none)
+    --   ref_start / ref_end = reference page at the start / end of the session
+    --   pct_start / pct_end = book progress in % at the start / end of the session
+    -- Sessions stored before those columns existed have NULLs: they show "-".
+    -- ---------------------------------------------------------------------------
+    local function getTableColumns(conn, table_name)
+        local cols = {}
+        local res = conn:exec("PRAGMA table_info(" .. table_name .. ");")
+        if res and res.name then
+            for i = 1, #res.name do
+                cols[res.name[i]] = true
+            end
+        end
+        return cols
+    end
+
+    -- Stored sessions of the book, oldest first.
+    local function loadSessions(book_id, days)
+        if not book_id or not days or days <= 0 then return {} end
+        local ok_open, conn = pcall(getDB)
+        if not ok_open or not conn then return {} end
+
+        local sessions = {}
+        local ok = pcall(function()
+            local cols = getTableColumns(conn, "wpm_stat_data")
+            if not cols.start_time then return end
+
+            local select_list = { "start_time", "date(start_time, 'unixepoch', 'localtime') AS dates" }
+            local optional = { "duration", "read_secs", "total_pages", "ref_pages", "ref_start", "ref_end", "pct_start", "pct_end" }
+            local present = {}
+            for _i, col in ipairs(optional) do
+                if cols[col] then
+                    table.insert(select_list, col)
+                    table.insert(present, col)
+                end
+            end
+
+            local sql = string.format([[
+                SELECT %s
+                FROM wpm_stat_data
+                WHERE id_book = %d
+                  AND date(start_time, 'unixepoch', 'localtime') >= date('now', '-' || %d || ' days')
+                ORDER BY start_time ASC;
+            ]], table.concat(select_list, ", "), book_id, days)
+
+            local results = conn:exec(sql)
+            if not results or not results.start_time then return end
+
+            local function num(col, i)
+                local values = results[col]
+                if not values then return nil end
+                return tonumber(values[i])
+            end
+
+            for i = 1, #results.start_time do
+                local pct_start = num("pct_start", i)
+                local pct_end = num("pct_end", i)
+                local delta
+                if pct_start and pct_end then
+                    delta = (pct_end - pct_start) / 100
+                end
+                table.insert(sessions, {
+                    start_time = tonumber(results.start_time[i]) or 0,
+                    date = results.dates[i],
+                    duration = num("duration", i) or 0,
+                    read_secs = num("read_secs", i),
+                    screens = num("total_pages", i),
+                    pages = num("ref_pages", i),
+                    first_page = num("ref_start", i),
+                    last_page = num("ref_end", i),
+                    progress = pct_end and (pct_end / 100) or nil,
+                    delta_progress = delta,
+                })
+            end
+        end)
+        conn:close()
+        if not ok then return {} end
+        return sessions
+    end
+
+    -- Sessions grouped by day, newest day first.
+    local function buildDailyStats(sessions)
+        local by_date, order = {}, {}
+        for _i, s in ipairs(sessions or {}) do
+            local day = by_date[s.date]
+            if not day then
+                day = {
+                    date = s.date,
+                    duration = 0,
+                    read_secs = 0,
+                    pages = nil,
+                    first_page = nil,
+                    last_page = nil,
+                    progress = nil,
+                    delta_progress = nil,
+                    delta_duration = 0,
+                    speed_pages = 0,
+                    speed_secs = 0,
+                    sessions = 0,
+                }
+                by_date[s.date] = day
+                table.insert(order, day)
+            end
+            day.sessions = day.sessions + 1
+            day.duration = day.duration + (s.duration or 0)
+            day.read_secs = day.read_secs + (s.read_secs or 0)
+            if s.pages then
+                day.pages = (day.pages or 0) + s.pages
+                if s.read_secs and s.read_secs > 0 then
+                    day.speed_pages = day.speed_pages + s.pages
+                    day.speed_secs = day.speed_secs + s.read_secs
+                end
+            end
+            if day.first_page == nil then day.first_page = s.first_page end
+            if s.last_page ~= nil then day.last_page = s.last_page end
+            if s.progress ~= nil then day.progress = s.progress end
+            if s.delta_progress ~= nil then
+                day.delta_progress = (day.delta_progress or 0) + s.delta_progress
+                day.delta_duration = day.delta_duration + (s.duration or 0)
+            end
+        end
+
+        local out = {}
+        for i = #order, 1, -1 do
+            table.insert(out, order[i])
+        end
+        return out
+    end
+
+    local function getTotalDaysRead(book_id)
+        if not book_id then return 0 end
+        local ok_open, conn = pcall(getDB)
+        if not ok_open or not conn then return 0 end
+        local value = 0
+        pcall(function()
+            local result = conn:rowexec(string.format([[
+                SELECT count(DISTINCT date(start_time, 'unixepoch', 'localtime'))
+                FROM wpm_stat_data
+                WHERE id_book = %d;
+            ]], book_id))
+            value = tonumber(result) or 0
+        end)
+        conn:close()
+        return value
+    end
+
+    -- Sum of the counted reading time (read_secs) of every stored session of the book.
+    local function getActualReadingTotal(book_id)
+        if not book_id then return 0 end
+        local ok_open, conn = pcall(getDB)
+        if not ok_open or not conn then return 0 end
+        local value = 0
+        pcall(function()
+            local cols = getTableColumns(conn, "wpm_stat_data")
+            if not cols.read_secs then return end
+            local result = conn:rowexec(string.format([[
+                SELECT COALESCE(sum(read_secs), 0)
+                FROM wpm_stat_data
+                WHERE id_book = %d;
+            ]], book_id))
+            value = tonumber(result) or 0
+        end)
+        conn:close()
+        return value
+    end
+
+    local function getCurrentSessionDuration(book_id, start_current_period)
+        if not book_id or not start_current_period then return 0 end
+        local conn = getDB()
+        if not conn then return 0 end
+
+        local sql_stmt = [[
+            SELECT count(*),
+                   sum(sum_duration)
+            FROM (
+                SELECT sum(duration) AS sum_duration
+                FROM page_stat
+                WHERE start_time >= %d
+                GROUP BY id_book, page
+            );
+        ]]
+        local _, current_duration = conn:rowexec(string.format(sql_stmt, start_current_period))
+        conn:close()
+
+        if current_duration == nil then
+            current_duration = 0
+        end
+        return tonumber(current_duration) or 0
+    end
+
+    local function getBookTitle(ui)
+        if not ui then return "" end
+        local book_title = ui.doc_props and ui.doc_props.display_title or ""
+        local colon_pos = book_title:find(":")
+        if colon_pos then
+            book_title = book_title:sub(1, colon_pos - 1)
+        end
+        return book_title
+    end
+
+    local function getBookAuthor(ui)
+        if not ui or not ui.doc_props then return "" end
+        local author = ui.doc_props.display_author or ui.doc_props.authors or ui.doc_props.author or ""
+        if type(author) == "table" then
+            author = table.concat(author, ", ")
+        end
+        return tostring(author)
+    end
+
+    local function getEffectiveTotalPages(ui)
+        if not ui or not ui.document then
+            return nil
+        end
+        local doc = ui.document
+
+        if doc.hasHiddenFlows and doc:hasHiddenFlows()
+            and ui.getCurrentPage and doc.getPageFlow and doc.getTotalPagesInFlow then
+            local current_page = ui:getCurrentPage()
+            if current_page then
+                local flow = doc:getPageFlow(current_page)
+                local flow_total = flow and doc:getTotalPagesInFlow(flow) or nil
+                if flow_total and flow_total > 0 then
+                    return flow_total
+                end
+            end
+        end
+        if doc.getPageCount then
+            return doc:getPageCount()
+        end
+        return nil
+    end
+
+    local function sumDuration(stats)
+        local total = 0
+        for _, row in ipairs(stats or {}) do
+            total = total + (tonumber(row.duration) or 0)
+        end
+        return total
+    end
+
+    local function getDailyAverageSeconds(stats)
+        local total_time = sumDuration(stats)
+        local total_days = #(stats or {})
+        if total_days == 0 then
+            return 0
+        end
+        return total_time / total_days
+    end
+
+    local function getFilteredSessionStatsByDates(session_stats, daily_rows)
+        local allowed_dates = {}
+        for _, row in ipairs(daily_rows or {}) do
+            if row and row.date then
+                allowed_dates[row.date] = true
+            end
+        end
+
+        local filtered = {}
+        for _, session in ipairs(session_stats or {}) do
+            if session and session.date and allowed_dates[session.date] then
+                table.insert(filtered, session)
+            end
+        end
+        return filtered
+    end
+
+    -- Stored sessions are already valid ones (>= 3 minutes and >= 3 counted pages),
+    -- so only the duration is checked here.
+    local function getSessionDurations(stats)
+        local durations = {}
+        for _, row in ipairs(stats or {}) do
+            local duration = tonumber(row.duration) or 0
+            if duration >= 60 then
+                table.insert(durations, duration)
+            end
+        end
+        return durations
+    end
+
+    local function formatAvgSessionLength(stats)
+        local durations = getSessionDurations(stats)
+        if #durations == 0 then
+            return "-"
+        end
+        local total = 0
+        for _, d in ipairs(durations) do total = total + d end
+        return formatMinutesSeconds(total / #durations)
+    end
+
+    local function getMedianSessionLength(stats)
+        local durations = getSessionDurations(stats)
+        if #durations == 0 then
+            return "-"
+        end
+        table.sort(durations)
+        local n = #durations
+        local median
+        if n % 2 == 1 then
+            median = durations[(n + 1) / 2]
+        else
+            median = (durations[n / 2] + durations[n / 2 + 1]) / 2
+        end
+        return formatMinutesSeconds(median)
+    end
+
+    -- Average stable pages per session (only sessions that have stored reference pages).
+    local function getPagesPerSession(stats)
+        local count, total = 0, 0
+        for _, row in ipairs(stats or {}) do
+            if row.pages and (tonumber(row.duration) or 0) >= 60 then
+                count = count + 1
+                total = total + row.pages
+            end
+        end
+        if count == 0 then
+            return "-"
+        end
+        return string.format("%.1f", total / count)
+    end
+
+    -- Stable pages per hour of counted reading time (read_secs), over the sessions that have both.
+    local function getOverallSpeed(stats)
+        local pages, secs = 0, 0
+        for _, row in ipairs(stats or {}) do
+            if row.pages and row.read_secs and row.read_secs > 0 then
+                pages = pages + row.pages
+                secs = secs + row.read_secs
+            end
+        end
+        if pages < SPEED_MIN_PAGES or secs < SPEED_MIN_DURATION_SECONDS then
+            return nil
+        end
+        return (pages * 3600) / secs
+    end
+
+    -- Book progress gained per hour (wall-clock time of the days that have stored progress).
+    local function getProgressEfficiency(days)
+        local total_delta, total_seconds = 0, 0
+        for _, day in ipairs(days or {}) do
+            if day.delta_progress ~= nil then
+                total_delta = total_delta + day.delta_progress
+                total_seconds = total_seconds + (day.delta_duration or 0)
+            end
+        end
+        if total_seconds <= 0 then
+            return "-"
+        end
+        return string.format("%.2f", (total_delta * 100) / (total_seconds / 3600))
+    end
+
+    local function fixedCol(widget, width)
+        return LeftContainer:new{
+            dimen = Geom:new{ w = width, h = widget:getSize().h },
+            widget,
+        }
+    end
+
+    local function buildRowSeparator(width)
+        return LineWidget:new{
+            dimen = Geom:new{ w = width, h = Size.line.thin },
+            background = COLOR_RULE,
+        }
+    end
+
+    local function buildLayout(screen_w, padding_h, column_gap)
+        local col_count = 7
+        local col_width = math.floor((screen_w - 2 * padding_h - (col_count - 1) * 2 * column_gap) / col_count)
+        return {
+            full_width = screen_w,
+            padding_h = padding_h,
+            column_gap = column_gap,
+            col_width = col_width,
+        }
+    end
+
+    local function buildTableHeader(fonts, layout)
+        local headers = { _("DATE"), _("TIME"), _("PAGES"), _("SPEED"), _("DELTA"), _("TOTAL"), _("RANGE") }
+        local header_row = HorizontalGroup:new{ align = "center" }
+        for i, header_text in ipairs(headers) do
+            local header_widget = TextWidget:new{ text = header_text, face = fonts.header, fgcolor = COLOR_MUTED }
+            table.insert(header_row, fixedCol(header_widget, layout.col_width))
+            if i < #headers then
+                table.insert(header_row, HorizontalSpan:new{ width = 2 * layout.column_gap })
+            end
+        end
+        return VerticalGroup:new{
+            align = "left",
+            FrameContainer:new{
+                background = Blitbuffer.COLOR_WHITE,
+                bordersize = 0,
+                padding_top = Size.padding.small,
+                padding_bottom = Size.padding.small,
+                padding_left = layout.padding_h,
+                padding_right = layout.padding_h,
+                header_row,
+            },
+            LineWidget:new{
+                dimen = Geom:new{ w = layout.full_width, h = Size.line.medium },
+                background = COLOR_TEXT,
+            },
+        }
+    end
+
+    local function buildTableRows(stats_data, fonts, layout)
+        local rows = VerticalGroup:new{ align = "left" }
+        local today_iso = os.date("%Y-%m-%d")
+        local highlight_latest = stats_data[1] and stats_data[1].date == today_iso
+        local gap = HorizontalSpan:new{ width = 2 * layout.column_gap }
+        local pad = Size.padding.small or 4
+        for idx, item in ipairs(stats_data) do
+            local is_today = highlight_latest and idx == 1
+            local value_face = (is_today and (fonts.cell_bold or fonts.cell)) or fonts.cell
+            local function cell(text, face, color)
+                return fixedCol(TextWidget:new{ text = text, face = face, fgcolor = color or COLOR_TEXT }, layout.col_width)
+            end
+
+            local row = HorizontalGroup:new{
+                align = "center",
+                cell(formatDate(item.date), fonts.cell, COLOR_MUTED), gap,
+                cell(formatDurationCompact(item.duration), value_face), gap,
+                cell(item.pages and (formatPages(item.pages) .. "pg") or "-", value_face), gap,
+                cell(formatSpeed(item.speed_pages, item.speed_secs), value_face), gap,
+                cell(formatProgressDelta(item.delta_progress), value_face), gap,
+                cell(formatProgressTotal(item.progress), fonts.cell, COLOR_MUTED), gap,
+                cell(formatRange(item.first_page, item.last_page, nil), fonts.cell, COLOR_MUTED),
+            }
+
+            table.insert(rows, VerticalSpan:new{ height = pad })
+            table.insert(rows, row)
+            table.insert(rows, VerticalSpan:new{ height = pad })
+            if idx < #stats_data then
+                table.insert(rows, buildRowSeparator(layout.full_width - 2 * layout.padding_h))
+            end
+        end
+        return rows
+    end
+
+    local function buildPaginationBar(fonts, layout, current_page, total_pages)
+        local bar_h  = Screen:scaleBySize(44)
+        local full_w = layout.full_width
+        local can_prev = current_page > 1
+        local can_next = current_page < total_pages
+        local zone_w = math.floor(full_w / 5)
+        local lbl_w  = full_w - zone_w * 4
+
+        local function makeZone(label, enabled, w)
+            return CenterContainer:new{
+                dimen = Geom:new{ w = w, h = bar_h },
+                TextWidget:new{
+                    text = label,
+                    face = enabled and fonts.cell or fonts.header,
+                },
+            }
+        end
+
+        local function makeSep()
+            return LineWidget:new{
+                dimen = Geom:new{ w = Size.line.thin, h = Screen:scaleBySize(24) },
+                background = Blitbuffer.COLOR_LIGHT_GRAY,
+            }
+        end
+
+        local page_lbl = TextWidget:new{
+            text = string.format("%d / %d", current_page, total_pages),
+            face = fonts.cell,
+        }
+        local lbl_zone = CenterContainer:new{
+            dimen = Geom:new{ w = lbl_w, h = bar_h },
+            page_lbl,
+        }
+
+        local bar = HorizontalGroup:new{ align = "center",
+            makeZone("«", can_prev, zone_w), makeSep(),
+            makeZone("‹", can_prev, zone_w), makeSep(),
+            lbl_zone, makeSep(),
+            makeZone("›", can_next, zone_w), makeSep(),
+            makeZone("»", can_next, zone_w),
+        }
+
+        local frame = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE,
+            bordersize = 0,
+            padding = 0,
+            bar,
+        }
+
+        local x0 = 0
+        local x1 = zone_w
+        local x2 = zone_w * 2
+        local x3 = zone_w * 2 + lbl_w
+        local x4 = x3 + zone_w
+
+        local hits = {
+            { enabled = can_prev, target = 1,                x_min = x0, x_max = x1 },
+            { enabled = can_prev, target = current_page - 1, x_min = x1, x_max = x2 },
+            { enabled = can_next, target = current_page + 1, x_min = x3, x_max = x4 },
+            { enabled = can_next, target = total_pages,      x_min = x4, x_max = full_w },
+        }
+        return frame, hits
+    end
+
+
+    local ReadingStatsTable = InputContainer:extend{
+        modal = true,
+        ui = nil,
+    }
+
+    function ReadingStatsTable:init()
+        local screen_w = Screen:getWidth()
+        local screen_h = Screen:getHeight()
+        self.screen_w = screen_w
+        self.screen_h = screen_h
+
+        self.fonts = {
+            header  = Font:getFace("NotoSans-Regular.ttf", 14),
+            cell    = Font:getFace("NotoSans-Regular.ttf", 15),
+            cell_bold = Font:getFace("NotoSans-Bold.ttf", 15),
+            title   = Font:getFace("NotoSans-Regular.ttf", 18),
+            title_main = Font:getFace("NotoSans-Bold.ttf", 20),
+            stat_value = Font:getFace("NotoSans-Bold.ttf", 17),
+            stat_label = Font:getFace("NotoSans-Regular.ttf", 12),
+            title_author = Font:getFace("NotoSans-Regular.ttf", 13),
+            title_meta = Font:getFace("NotoSans-Regular.ttf", 14),
+            meta    = Font:getFace("NotoSans-Regular.ttf", 15),
+            session = Font:getFace("NotoSans-Regular.ttf", 16),
+            session_bold = Font:getFace("NotoSans-Bold.ttf", 16),
+            summary = Font:getFace("NotoSans-Regular.ttf", 15),
+        }
+
+        self.layout = buildLayout(screen_w, Size.padding.default, Screen:scaleBySize(4))
+        self.dimen = Geom:new{ w = screen_w, h = screen_h }
+        self.stats_plugin = self.ui and self.ui.statistics
+        self:buildContent()
+
+        if Device:isTouchDevice() then
+            self.ges_events.TapClose = {
+                GestureRange:new{
+                    ges = "tap",
+                    range = self.dimen,
+                }
+            }
+        end
+        if Device:hasKeys() then
+            self.key_events.AnyKeyPressed = { { Device.input.group.Any } }
+        end
+    end
+
+    function ReadingStatsTable:buildContent()
+        if self.stats_plugin then
+            self.stats_plugin:insertDB()
+        end
+
+        local book_id = self.stats_plugin and self.stats_plugin.id_curr_book
+        local session_stats = loadSessions(book_id, 365)
+        local daily_stats = buildDailyStats(session_stats)
+
+        -- the session in progress is not stored in wpm_stat_data yet: add it to today and the book totals
+        -- (unless a row for it is already there, so it is never counted twice)
+        local session_duration = getCurrentSessionDuration(
+            book_id,
+            self.stats_plugin and self.stats_plugin.start_current_period
+        )
+        if self.stats_plugin and self.stats_plugin.page_start_time then
+            local live_seconds = os.time() - self.stats_plugin.page_start_time
+            if live_seconds > 0 then
+                session_duration = session_duration + live_seconds
+            end
+        end
+        local period_start = self.stats_plugin and self.stats_plugin.start_current_period
+        local session_stored = false
+        if period_start then
+            for _i, s in ipairs(session_stats) do
+                if s.start_time >= period_start then session_stored = true break end
+            end
+        end
+        local add_session = not session_stored and session_duration > 0
+        if add_session then
+            -- into today's row (a new one if nothing is stored for today yet)
+            local today = os.date("%Y-%m-%d")
+            local first = daily_stats[1]
+            if first and first.date == today then
+                first.duration = first.duration + session_duration
+                first.read_secs = first.read_secs + session_duration
+            else
+                table.insert(daily_stats, 1, {
+                    date = today,
+                    duration = session_duration,
+                    read_secs = session_duration,
+                    progress = first and first.progress, -- last stored progress
+                    delta_duration = 0,
+                    speed_pages = 0,
+                    speed_secs = 0,
+                    sessions = 1,
+                })
+            end
+        end
+
+        local all_stats = daily_stats
+
+        local book_title = getBookTitle(self.ui)
+        local book_author = getBookAuthor(self.ui)
+        local days_read = getTotalDaysRead(book_id)
+
+        local display_stats = all_stats
+
+        local total_rows = #display_stats
+        local total_pages = math.max(1, math.ceil(total_rows / ROWS_PER_PAGE))
+        local has_pagination = total_rows > ROWS_PER_PAGE
+
+        if _current_page > total_pages then _current_page = total_pages end
+        if _current_page < 1 then _current_page = 1 end
+
+        local page_start = (_current_page - 1) * ROWS_PER_PAGE + 1
+        local page_end   = math.min(page_start + ROWS_PER_PAGE - 1, total_rows)
+        local stats_data = {}
+        for i = page_start, page_end do
+            table.insert(stats_data, display_stats[i])
+        end
+
+        local inner_w = self.layout.full_width - 2 * self.layout.padding_h
+        local fonts = self.fonts
+
+        -- small grey label over the value, in a column of the given width
+        local function statBlock(value, label, width)
+            return LeftContainer:new{
+                dimen = Geom:new{ w = width, h = 0 },
+                VerticalGroup:new{
+                    align = "left",
+                    TextWidget:new{ text = label, face = fonts.stat_label, fgcolor = COLOR_MUTED },
+                    TextWidget:new{ text = value, face = fonts.stat_value, fgcolor = COLOR_TEXT },
+                },
+            }
+        end
+        local function statRow(blocks)
+            local col_w = math.floor(inner_w / #blocks)
+            local row = HorizontalGroup:new{ align = "top" }
+            local h = 0
+            for _i, b in ipairs(blocks) do
+                local w = statBlock(b[1], b[2], col_w)
+                h = math.max(h, w[1]:getSize().h)
+                row[#row + 1] = w
+            end
+            for _i, w in ipairs(row) do w.dimen.h = h end
+            return row
+        end
+
+        local total_book_time = sumDuration(daily_stats)
+        local actual_book_time = getActualReadingTotal(book_id)
+        if add_session then
+            actual_book_time = actual_book_time + session_duration
+        end
+
+        -- title and author
+        local title = VerticalGroup:new{
+            align = "left",
+            TextWidget:new{
+                text = wrapTitle(book_title, 28, 2),
+                face = fonts.title_main, fgcolor = COLOR_TEXT,
+            },
+            VerticalSpan:new{ height = Size.padding.tiny or 2 },
+            TextWidget:new{
+                text = book_author or "",
+                face = fonts.title_author, fgcolor = COLOR_MUTED,
+            },
+        }
+
+        -- the book in three numbers
+        local book_row = statRow{
+            { string.format("%dd", days_read), _("Days Read") },
+            { formatDurationCompact(total_book_time), _("Book total") },
+            { formatDurationCompact(actual_book_time), _("Actual reading total") },
+        }
+
+        local all_time = sumDuration(all_stats)
+        local visible_speed = "-"
+        local overall_pph = getOverallSpeed(session_stats)
+        if overall_pph then
+            visible_speed = string.format("%.0fpg/h", overall_pph)
+        end
+        local daily_avg_seconds = getDailyAverageSeconds(all_stats)
+        local visible_sessions = getFilteredSessionStatsByDates(session_stats, all_stats)
+        local avg_session_minutes = formatAvgSessionLength(visible_sessions)
+        local med_session_minutes = getMedianSessionLength(visible_sessions)
+        local pages_per_session = getPagesPerSession(visible_sessions)
+        local progress_efficiency = getProgressEfficiency(all_stats)
+
+        -- habits: time per day and per session, then speed
+        local habits_row = statRow{
+            { formatDurationCompact(daily_avg_seconds), _("Daily avg") },
+            { avg_session_minutes, _("Avg session") },
+            { med_session_minutes, _("Med session") },
+        }
+        local speed_row = statRow{
+            { visible_speed, _("Pages per hour") },
+            { pages_per_session == "-" and "-" or (pages_per_session .. "pg"), _("Pages per session") },
+            { progress_efficiency == "-" and "-" or (progress_efficiency .. "%/h"), _("Progress per hour") },
+        }
+
+        local stats_widget = VerticalGroup:new{
+            align = "left",
+            book_row,
+            VerticalSpan:new{ height = Size.padding.default },
+            habits_row,
+            VerticalSpan:new{ height = Size.padding.default },
+            speed_row,
+        }
+
+        local session_widget = HorizontalGroup:new{
+            TextWidget:new{ text = _("This session") .. "  ", face = fonts.session, fgcolor = COLOR_MUTED },
+            TextWidget:new{ text = formatSeconds(session_duration), face = fonts.session_bold, fgcolor = COLOR_TEXT },
+        }
+
+        local note_widget = TextWidget:new{
+            text = _("PAGES and SPEED count stable pages"),
+            face = fonts.stat_label, fgcolor = COLOR_MUTED,
+        }
+
+        local summary_widget = TextWidget:new{
+            text = string.format("%s: %s · %s %s · %s %s",
+                _("Summary"),
+                formatDurationCompact(all_time),
+                formatProgressTotal((all_stats[1] and all_stats[1].progress) or 0), _("total"),
+                formatProgressDelta((all_stats[1] and all_stats[1].delta_progress) or 0), _("gain")),
+            face = fonts.summary, fgcolor = COLOR_MUTED,
+        }
+
+        local summary_block = VerticalGroup:new{
+            align = "left",
+            summary_widget,
+            VerticalSpan:new{ height = Size.padding.tiny or 2 },
+            note_widget,
+        }
+
+        local header = buildTableHeader(self.fonts, self.layout)
+        local rows = buildTableRows(stats_data, self.fonts, self.layout)
+
+        local table_content = VerticalGroup:new{ align = "left" }
+
+        local function makeFrame(widget, pt, pb)
+            return FrameContainer:new{
+                background = Blitbuffer.COLOR_WHITE,
+                bordersize = 0,
+                padding_top = pt,
+                padding_bottom = pb,
+                padding_left = self.layout.padding_h,
+                padding_right = self.layout.padding_h,
+                widget,
+            }
+        end
+
+        local title_frame = makeFrame(title, Size.padding.large or Size.padding.default, Size.padding.default)
+        local stats_frame = makeFrame(stats_widget, 0, Size.padding.default)
+        local session_frame = makeFrame(session_widget, Size.padding.small, Size.padding.default)
+        local rows_frame = makeFrame(rows, Size.padding.small, Size.padding.small)
+        local summary_frame = makeFrame(summary_block, Size.padding.default, Size.padding.default)
+
+        table.insert(table_content, title_frame)
+        table.insert(table_content, stats_frame)
+        table.insert(table_content, session_frame)
+        table.insert(table_content, header)
+        table.insert(table_content, rows_frame)
+        table.insert(table_content, summary_frame)
+
+        local current_y = title_frame:getSize().h + stats_frame:getSize().h
+            + session_frame:getSize().h + header:getSize().h + rows_frame:getSize().h + summary_frame:getSize().h
+
+        self._chart_hit = nil
+
+        if has_pagination then
+            local sep_line = LineWidget:new{
+                dimen = Geom:new{ w = self.layout.full_width, h = Size.line.thin },
+                background = Blitbuffer.COLOR_LIGHT_GRAY,
+            }
+            local pagination_frame, hits = buildPaginationBar(self.fonts, self.layout, _current_page, total_pages)
+
+            self._pagination_hits = hits
+            self._pagination_bar_y = current_y + sep_line:getSize().h
+
+            table.insert(table_content, sep_line)
+            table.insert(table_content, pagination_frame)
+
+            current_y = self._pagination_bar_y + pagination_frame:getSize().h
+        else
+            self._pagination_hits = nil
+            self._pagination_bar_y = nil
+        end
+
+        local bottom_line = LineWidget:new{
+            dimen = Geom:new{ w = self.layout.full_width, h = Size.line.medium },
+            background = Blitbuffer.COLOR_BLACK,
+        }
+        table.insert(table_content, bottom_line)
+
+        self._popup_bottom_y = current_y + bottom_line:getSize().h
+
+        self.popup_frame = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE,
+            bordersize = 0,
+            radius = 0,
+            padding = 0,
+            width = self.screen_w,
+            table_content,
+        }
+
+        self[1] = self.popup_frame
+    end
+
+    function ReadingStatsTable:onShow()
+        -- "ui" repaints only what changed, without the black flash of a full refresh
+        UIManager:setDirty(self, function()
+            return "ui", self.dimen
+        end)
+        return true
+    end
+
+    -- Changes the page of the table in place (no close and reopen, so one single refresh)
+    function ReadingStatsTable:goToPage(target)
+        _current_page = target
+        self:buildContent()
+        UIManager:setDirty(self, function()
+            return "ui", self.dimen
+        end)
+    end
+
+    function ReadingStatsTable:onTapClose(arg, ges_ev)
+        if ges_ev and ges_ev.pos then
+            local tx = ges_ev.pos.x
+            local ty = ges_ev.pos.y
+
+            local bar_y = self._pagination_bar_y or 0
+            local popup_bot = self._popup_bottom_y or 0
+
+            if ty <= popup_bot then
+                if ty >= bar_y and self._pagination_hits then
+                    for _, hit in ipairs(self._pagination_hits) do
+                        if hit.enabled and tx >= hit.x_min and tx <= hit.x_max then
+                            self:goToPage(hit.target)
+                            return true
+                        end
+                    end
+                    return true
+                end
+                return true
+            end
+        end
+
+        UIManager:close(self)
+        return true
+    end
+
+    function ReadingStatsTable:onAnyKeyPressed()
+        UIManager:close(self)
+        return true
+    end
+
+    function ReadingStatsTable:onCloseWidget()
+        UIManager:setDirty(nil, "ui")
+    end
+
+    return ReadingStatsTable
+end)()
+
+-- Reading history table (embedded above), shown full screen as the first view.
+-- Its own popup is not shown: only its content is put here, and its page bar is handled by us.
+function SessionBookMap:showTable(target_page)
+    if not self.history_table then
+        local ok2, tbl = xpcall(function() return ReadingStatsTable:new{ ui = self.ui } end,
+            debug and debug.traceback or tostring)
+        if not ok2 or not tbl then
+            error(tbl or "ReadingStatsTable:new returned nothing", 0)
+        end
+        self.history_table = tbl
+        -- Always start on the first page of the table (it remembers the last page used otherwise)
+        pcall(tbl.goToPage, tbl, 1)
+    elseif target_page then
+        -- goToPage() rebuilds its content (its own refresh is ignored: it is not shown by itself)
+        self.history_table:goToPage(target_page)
+    end
+    self.view_widget = nil
+    self[1] = FrameContainer:new{
+        width = self.dimen.w,
+        height = self.dimen.h,
+        padding = 0,
+        margin = 0,
+        bordersize = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        self.history_table.popup_frame,
+    }
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+-- Table page bar: page to go to for a tap at (x, y), or nil (and whether the tap was on the bar)
+function SessionBookMap:getTablePageAt(x, y)
+    local t = self.history_table
+    if not (t and t._pagination_hits and t._pagination_bar_y) then return nil, false end
+    if y < t._pagination_bar_y or y > (t._popup_bottom_y or 0) then return nil, false end
+    for _, hit in ipairs(t._pagination_hits) do
+        if hit.enabled and x >= hit.x_min and x <= hit.x_max then
+            return hit.target, true
+        end
+    end
+    return nil, true
+end
+
+-- Next table page (after the last one, the first one), or the previous one
+function SessionBookMap:scrollTable(dir)
+    local hits = self.history_table and self.history_table._pagination_hits
+    if not hits then return end
+    local target
+    if dir > 0 then
+        if hits[3].enabled then target = hits[3].target elseif hits[1].enabled then target = 1 end
+    else
+        if hits[2].enabled then target = hits[2].target end
+    end
+    if target then self:showTable(target) end
+end
+
+function SessionBookMap:refreshView()
+    if not VIEW_TITLES[self.view_mode] then self.view_mode = "table" end
+    if self.view_mode == "table" then
+        local ok, shown = pcall(self.showTable, self)
+        if ok and shown then return end
+        logger.warn("SessionBookMap: reading history table error:", shown)
+        UIManager:show(InfoMessage:new{
+            text = "Reading history table error:\n" .. tostring(shown or "it could not be built"):sub(1, 600),
+        })
+        self.view_mode = "grid" -- table not available: go on with the grid
+    end
+    self.title_bar:setTitle(VIEW_TITLES[self.view_mode], true)
+    local class = VIEW_CLASSES[self.view_mode]
+    if class then
+        self.view_widget = class:new{
+            width = self.dimen.w,
+            height = self.crop_height,
+            parent = self,
+        }
+        self:buildFrame(self.view_widget)
+        UIManager:setDirty(self, function() return "ui", self.dimen end)
+    else
+        self.view_widget = nil
+        self:buildFrame(self.cropping_widget)
+        self:update()
+    end
+end
+
+function SessionBookMap:setView(mode)
+    self.view_mode = mode
+    self:refreshView()
+end
+
+local function nextIn(list, current)
+    for i, v in ipairs(list) do
+        if v == current then return list[i % #list + 1] end
+    end
+    return list[1]
+end
+
+local function prevIn(list, current)
+    for i, v in ipairs(list) do
+        if v == current then return list[(i - 2) % #list + 1] end
+    end
+    return list[1]
+end
+
+-- Menu icon: next view (grid -> list -> speed -> progress -> hours -> fonts -> map -> grid)
+function SessionBookMap:toggleView()
+    self:setView(nextIn(VIEWS, self.view_mode))
+end
+
+function SessionBookMap:prepareData()
+    local data = self.data
+    local ref_total = data.ref_total
+    self.ref_total = ref_total
+    local props = self.ui.doc_props or {}
+    self.book_title = props.display_title or props.title or ""
+
+    -- Saved sessions
+    local max_wpm, min_wpm = 0, nil
+    for _, s in ipairs(data.sessions) do
+        if s.wpm > max_wpm then max_wpm = s.wpm end
+        if s.wpm > 0 and (not min_wpm or s.wpm < min_wpm) then min_wpm = s.wpm end
+    end
+    self.max_wpm = max_wpm
+    self.min_wpm = min_wpm or 0
+    self.session_by_page = {}
+    self.read_pages = {}
+    local total_secs, total_words, total_read_secs, wpm_sum, wpm_n = 0, 0, 0, 0, 0
+    for i, s in ipairs(data.sessions) do
+        s.idx = i
+        s.first_page, s.last_page = sessionRange(s, ref_total)
+        local ratio = max_wpm > 0 and s.wpm / max_wpm or 1
+        ratio = math.max(ratio, 0.15)
+        for p = s.first_page, s.last_page do
+            -- The latest session that read the page gives its color
+            self.session_by_page[p] = { idx = i, first_page = s.first_page, wpm = s.wpm }
+            self.read_pages[p] = { ratio, 0 }
+        end
+        total_secs = total_secs + s.duration
+        if s.words and s.read_secs and s.read_secs > 0 then
+            total_words = total_words + s.words
+            total_read_secs = total_read_secs + s.read_secs
+        end
+        if s.wpm > 0 then
+            wpm_sum = wpm_sum + s.wpm
+            wpm_n = wpm_n + 1
+        end
+    end
+    self.total_secs = total_secs
+    if total_read_secs > 0 and total_words > 0 then
+        self.avg_wpm = math.floor(total_words / (total_read_secs / 60))
+    elseif wpm_n > 0 then
+        self.avg_wpm = math.floor(wpm_sum / wpm_n)
+    else
+        self.avg_wpm = 0
+    end
+    self.nb_read = util.tableSize(self.read_pages)
+
+    -- Session in progress
+    local nb_pages = self.ui.document:getPageCount()
+    self.nb_pages = nb_pages
+    self.current_pages = {}
+    local function addLayoutPage(page, total)
+        if page and total and total > 0 then
+            local first, last = layoutToRef(page, total, ref_total)
+            for p = first, last do self.current_pages[p] = true end
+        end
+    end
+    for _, item in ipairs(data.current_db_pages or {}) do
+        addLayoutPage(item[1], item[2])
+    end
+    local stats = self.ui.statistics
+    if stats and type(stats.page_stat) == "table" then
+        for page in pairs(stats.page_stat) do
+            addLayoutPage(tonumber(page), nb_pages)
+        end
+    end
+    self.nb_current = util.tableSize(self.current_pages)
+
+    -- Current position
+    local cur_page = self.ui:getCurrentPage()
+    self.cur_ref_page = (layoutToRef(cur_page, nb_pages, ref_total))
+
+    -- TOC, in reference pages
+    self.ui.toc:fillToc()
+    self.toc = {}
+    local seq = {}
+    for _, item in ipairs(self.ui.toc.toc or {}) do
+        if item.page and item.depth then
+            local ref = (layoutToRef(item.page, nb_pages, ref_total))
+            seq[item.depth] = (seq[item.depth] or 0) + 1
+            table.insert(self.toc, {
+                title = self.ui.toc:cleanUpTocTitle(item.title, true),
+                page = ref,
+                depth = item.depth,
+                seq_in_level = seq[item.depth],
+            })
+        end
+    end
+end
+
+function SessionBookMap:getSummaryText()
+    local lines = {}
+    table.insert(lines, string.format("%d sessions · %s · %d wpm on average",
+        #self.data.sessions, formatDuration(self.total_secs), self.avg_wpm))
+    local pct = math.floor(self.nb_read * 100 / self.ref_total + 0.5)
+    local line2 = string.format("Read %d of %d pages (%d %%)", self.nb_read, self.ref_total, pct)
+    if self.nb_current > 0 then
+        line2 = line2 .. string.format(" · Current session: %d pages", self.nb_current)
+        if self.session_wpm and self.session_wpm > 0 then
+            line2 = line2 .. string.format(", %d wpm", self.session_wpm)
+        end
+    end
+    table.insert(lines, line2)
+    return table.concat(lines, "\n")
+end
+
+function SessionBookMap:update()
+    local nb_toc_spans = self.toc_depth
+    self.row_height = math.ceil((nb_toc_spans + 2) * self.span_height + 2 * BookMapRow.pages_frame_border)
+    self.max_pages_per_row = math.floor(self.row_width - self.row_left_spacing - 2 * Size.border.default)
+    self.max_pages_per_row_with_sep = math.floor(self.max_pages_per_row / 4)
+    self.min_pages_per_row = 10
+    if not self.pages_per_row then
+        local fit_nb_rows = math.max(1, math.floor(self.crop_height / self.row_height))
+        self.pages_per_row = math.ceil(self.ref_total / fit_nb_rows)
+    end
+    self.pages_per_row = math.max(self.min_pages_per_row, math.min(self.pages_per_row, self.max_pages_per_row))
+
+    self.vgroup:clear()
+    self.cropping_widget:reset()
+
+    local alt_theme = G_reader_settings:isTrue("book_map_alt_theme")
+    local toc = self.toc
+    local toc_idx = 1
+    local cur_toc_items = {}
+    local p_start = 1
+    local total = self.ref_total
+    while true do
+        local p_max = p_start + self.pages_per_row - 1
+        local p_end = math.min(p_max, total)
+        -- Same TOC spans logic as BookMapWidget (grid mode)
+        local row_toc_items = {}
+        while toc_idx <= #toc do
+            local item = toc[toc_idx]
+            if item.page > p_max then break end
+            if item.depth <= self.toc_depth then
+                for lvl = item.depth, self.toc_depth do
+                    local done_item = cur_toc_items[lvl]
+                    cur_toc_items[lvl] = nil
+                    if done_item then
+                        done_item.p_end = math.max(item.page - 1, done_item.p_start)
+                        if done_item.p_end >= p_start then
+                            if done_item.p_start < p_start then
+                                done_item.p_start = p_start
+                                done_item.started_before = true
+                            end
+                            row_toc_items[lvl] = row_toc_items[lvl] or {}
+                            table.insert(row_toc_items[lvl], done_item)
+                        end
+                    end
+                end
+                cur_toc_items[item.depth] = {
+                    title = item.title,
+                    p_start = item.page,
+                    seq_in_level = item.seq_in_level,
+                }
+            end
+            toc_idx = toc_idx + 1
+        end
+        local is_last_row = p_end == total
+        for lvl = 1, nb_toc_spans do
+            local active = cur_toc_items[lvl]
+            if active then
+                local copy = {}
+                for k, v in pairs(active) do copy[k] = v end
+                if copy.p_start < p_start then
+                    copy.p_start = p_start
+                    copy.started_before = true
+                end
+                copy.p_end = p_end
+                copy.continues_after = not is_last_row
+                local coming = toc[toc_idx]
+                if coming and coming.page == p_max + 1 and coming.depth <= lvl then
+                    copy.continues_after = false
+                end
+                row_toc_items[lvl] = row_toc_items[lvl] or {}
+                table.insert(row_toc_items[lvl], copy)
+            end
+        end
+
+        local row = SessionRow:new{
+            height = self.row_height,
+            width = self.row_width,
+            show_parent = self,
+            left_spacing = self.row_left_spacing,
+            nb_toc_spans = nb_toc_spans,
+            span_height = self.span_height,
+            font_face = self.toc_span_face,
+            alt_theme = alt_theme,
+            start_page_text = table.concat(util.splitToChars(tostring(p_start)), "\n"),
+            start_page = p_start,
+            end_page = p_end,
+            pages_per_row = self.pages_per_row,
+            cur_page = self.cur_ref_page,
+            with_page_sep = self.pages_per_row < self.max_pages_per_row_with_sep,
+            toc_items = row_toc_items,
+            bookmarked_pages = {},
+            previous_locations = {},
+            next_locations = {},
+            read_pages = self.read_pages,
+            session_by_page = self.session_by_page,
+            current_pages = self.current_pages,
+            enable_focus_navigation = false,
+        }
+        table.insert(self.vgroup, row)
+        if is_last_row then break end
+        p_start = p_max + 1
+    end
+
+    self.vgroup:getSize()
+    -- Scroll so the row with the current position is in the middle of the screen
+    local _, _, row_y, row_h = self:getMatchingVGroupRow(function(r)
+        return r.start_page and self.cur_ref_page >= r.start_page and self.cur_ref_page <= r.end_page
+    end)
+    if row_y then
+        local top_y = row_y + row_h / 2 - self.crop_height / 2
+        local _, _, ry, rh = self:getMatchingVGroupRow(function(r, r_y, r_h)
+            return r_y < top_y and r_y + r_h > top_y
+        end)
+        if ry then
+            top_y = (top_y - ry > ry + rh - top_y) and ry + rh or ry
+        end
+        if top_y > 0 then
+            self.cropping_widget:initState()
+            if self.cropping_widget._is_scrollable then
+                self.cropping_widget:_scrollBy(0, top_y)
+            end
+        end
+    end
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+end
+
+function SessionBookMap:getMatchingVGroupRow(check_func)
+    for i = 1, #self.vgroup do
+        local row = self.vgroup[i]
+        local y = self.vgroup._offsets[i].y
+        local h = (i < #self.vgroup and self.vgroup._offsets[i + 1].y or self.vgroup._size.h) - y
+        if check_func(row, y, h) then
+            return row, i, y, h
+        end
+    end
+end
+
+function SessionBookMap:getRowAtScreenY(y)
+    y = y - self.crop_top + self.cropping_widget._scroll_offset_y
+    return self:getMatchingVGroupRow(function(r, r_y, r_h)
+        return y >= r_y and y < r_y + r_h
+    end)
+end
+
+-- ===== Page details =====
+
+function SessionBookMap:showPageDetails(page)
+    local lines = {}
+    local chapter
+    for _, item in ipairs(self.toc) do
+        if item.page <= page then chapter = item.title else break end
+    end
+    table.insert(lines, string.format("Page %d of %d", page, self.ref_total))
+    if chapter and chapter ~= "" then
+        table.insert(lines, chapter)
+    end
+    table.insert(lines, "")
+    local found = false
+    for _, s in ipairs(self.data.sessions) do
+        if page >= s.first_page and page <= s.last_page then
+            found = true
+            local line = string.format("%s · %s\n   pages %d–%d (%d) · %d wpm",
+                os.date("%d/%m/%y %H:%M", s.start_time),
+                formatDuration(s.duration),
+                s.first_page, s.last_page, s.last_page - s.first_page + 1,
+                s.wpm)
+            local extra = {}
+            if s.font_name and s.font_name ~= "" then table.insert(extra, s.font_name) end
+            if s.legibility then table.insert(extra, "legibility " .. s.legibility) end
+            if #extra > 0 then
+                line = line .. " · " .. table.concat(extra, " · ")
+            end
+            table.insert(lines, line)
+        end
+    end
+    if self.current_pages[page] then
+        found = true
+        local line = "Current session"
+        if self.session_wpm and self.session_wpm > 0 then
+            line = line .. string.format(" · %d wpm", self.session_wpm)
+        end
+        table.insert(lines, line)
+    end
+    if not found then
+        table.insert(lines, "Not read")
+    end
+    UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n") })
+end
+
+-- ===== Gestures =====
+
+function SessionBookMap:onTap(_, ges)
+    if self.view_mode == "table" then
+        local target = self:getTablePageAt(ges.pos.x, ges.pos.y)
+        if target then
+            self:showTable(target)
+            return true
+        end
+        -- Tap outside the table (below its bottom line): close
+        local bottom = self.history_table and self.history_table._popup_bottom_y
+        if bottom and ges.pos.y > bottom then
+            self:onClose()
+        end
+        return true
+    end
+    if self.view_widget then
+        if self.view_mode ~= "grid" then
+            return true -- taps do not change the view (swipe left / right does)
+        end
+        local page = self.view_widget.getPageAt and self.view_widget:getPageAt(ges.pos.x, ges.pos.y)
+        if page then
+            self:showPageDetails(page)
+        end
+        return true
+    end
+    if ges.pos:notIntersectWith(self.cropping_widget.dimen) then
+        return true
+    end
+    local row = self:getRowAtScreenY(ges.pos.y)
+    if row and row.start_page then
+        local page = row:getPageAtX(ges.pos.x, true)
+        if page then
+            self:showPageDetails(page)
+        end
+    end
+    return true
+end
+
+function SessionBookMap:onSwipe(_, ges)
+    local direction = ges.direction
+    -- One finger: left / up = next screen (next table page, next part of the map...), right =
+    -- previous screen, down = close. The views change with two fingers.
+    if direction == "west" or direction == "north" then
+        return self:onScrollPageDown()
+    elseif direction == "east" then
+        return self:onScrollPageUp()
+    elseif direction == "south" then
+        return self:onClose()
+    end
+    return true
+end
+
+-- Two fingers: left / right = next / previous view, in every view. In the book map, up / down =
+-- smaller / bigger page slots. Nothing below gets them.
+function SessionBookMap:onTwoFingerSwipe(_, ges)
+    local direction = ges.direction
+    if direction == "west" then
+        self:setView(nextIn(VIEWS, self.view_mode))
+    elseif direction == "east" then
+        self:setView(prevIn(VIEWS, self.view_mode))
+    elseif (direction == "north" or direction == "south") and self.view_mode == "map" and not self.view_widget then
+        local new = direction == "north" and math.ceil(self.pages_per_row * 1.5)
+                                          or math.floor(self.pages_per_row / 1.5)
+        new = math.max(self.min_pages_per_row, math.min(new, self.max_pages_per_row))
+        if new ~= self.pages_per_row then
+            self.pages_per_row = new
+            self:update()
+        end
+    end
+    return true
+end
+
+-- Long press in the book map: one more chapter level (after the deepest, none)
+function SessionBookMap:onHold()
+    if self.view_mode == "map" and not self.view_widget then
+        local depth = self.toc_depth + 1
+        if depth > self.max_toc_depth then depth = 0 end
+        if depth ~= self.toc_depth then
+            self.toc_depth = depth
+            self.pages_per_row = nil
+            self:update()
+        end
+    end
+    return true
+end
+
+function SessionBookMap:onScrollPageUp()
+    if self.view_mode == "table" then
+        self:scrollTable(-1)
+        return true
+    end
+    if self.view_widget then
+        if self.view_widget.scrollScreen then self.view_widget:scrollScreen(-1) end
+        UIManager:setDirty(self, function() return "ui", self.dimen end)
+        return true
+    end
+    self.cropping_widget:_scrollBy(0, -self.crop_height)
+    return true
+end
+
+function SessionBookMap:onScrollPageDown()
+    if self.view_mode == "table" then
+        self:scrollTable(1)
+        return true
+    end
+    if self.view_widget then
+        if self.view_widget.scrollScreen then self.view_widget:scrollScreen(1) end
+        UIManager:setDirty(self, function() return "ui", self.dimen end)
+        return true
+    end
+    local before = self.cropping_widget._scroll_offset_y
+    self.cropping_widget:_scrollBy(0, self.crop_height)
+    if self.cropping_widget._scroll_offset_y == before and before > 0 then
+        -- Already at the bottom: back to the top
+        self.cropping_widget:_scrollBy(0, -before)
+    end
+    return true
+end
+
+function SessionBookMap:onMultiSwipe()
+    self:onClose()
+    return true
+end
+
+function SessionBookMap:onClose()
+    UIManager:close(self)
+    UIManager:setDirty(self.ui.dialog, "full")
+    return true
+end
+
+-- ===== Entry point =====
+
+function SessionBookMap.show(ui, opts)
+    opts = opts or {}
+    local data, err = loadData(ui)
+    if not data then
+        UIManager:show(InfoMessage:new{ text = err, timeout = 3 })
+        return
+    end
+    UIManager:show(SessionBookMap:new{
+        ui = ui,
+        data = data,
+        session_wpm = opts.session_wpm,
+    })
+end
+
+-- ===== Hook into PageTextInfo =====
+-- Loaded from main.lua with:  require("session_book_map")(PageTextInfo)
+-- It adds PageTextInfo:onShowSessionBookMap(), called from onTwoFingerSwipe in main.lua
+-- with the two fingers swipe down.
+logger.warn("SessionBookMap: module loaded, version 3 (embedded reading history table)")
+
+return function(PageTextInfo)
+    function PageTextInfo:onShowSessionBookMap()
+        if not (self.ui and self.ui.document) then return false end
+        local session_wpm
+        if self.getSessionWpm then
+            local ok, wpm = pcall(self.getSessionWpm, self)
+            session_wpm = ok and wpm or nil
+        end
+        local ok, err = xpcall(function()
+            logger.warn("SessionBookMap: opening (version 3)")
+            SessionBookMap.show(self.ui, { session_wpm = session_wpm })
+        end, debug and debug.traceback or tostring)
+        if not ok then
+            -- Show what went wrong on the screen, so it can be fixed without looking at the log
+            logger.warn("SessionBookMap error:", err)
+            UIManager:show(InfoMessage:new{ text = "Session map error:\n" .. tostring(err):sub(1, 600) })
+        end
+        return true
+    end
+end

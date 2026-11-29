@@ -146,6 +146,8 @@ function FileManager:initGesListener()
                 "filemanager_two_finger_swipe_west_gestures",
                 "two_finger_swipe_north",
                 "filemanager_two_finger_swipe_north_gestures",
+                "two_finger_swipe_south",
+                "filemanager_two_finger_swipe_south_gestures",
             },
             handler = function(ges)
                 local direction = BD.flipDirectionIfMirroredUILayout(ges.direction)
@@ -155,6 +157,16 @@ function FileManager:initGesListener()
                     local pti = self.pagetextinfo or FileManager.pagetextinfo
                     if pti and pti.cycleFrontlight then
                         pti:cycleFrontlight()
+                        return true
+                    end
+                    return false
+                end
+                -- Two fingers down: library session map, the sessions of all the books
+                -- (library_session_map.lua, loaded by PageTextInfo)
+                if direction == "south" then
+                    local pti = self.pagetextinfo or FileManager.pagetextinfo
+                    if pti and pti.onShowLibrarySessionMap then
+                        pti:onShowLibrarySessionMap()
                         return true
                     end
                     return false

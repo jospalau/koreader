@@ -212,7 +212,7 @@ if G_reader_settings:isTrue("apply_extra_patches") then
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/reading-insights-popup.lua") -- In Reading insights plugin
     local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/kobo-style-sleepscreen-banner.lua")
     local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/reading-stats.lua")
-    local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/Reading_History_Popup_Table_Plus.lua")
+    -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/Reading_History_Popup_Table_Plus.lua")
     local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/other_books_author.lua")
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/real-books.lua")
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/mosaic-vertical-label-left.lua")

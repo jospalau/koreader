@@ -1,0 +1,1296 @@
+--[[
+Library session map
+The reading sessions of all the books (table wpm_stat_data of statistics.sqlite3), for the file manager.
+It is the library-wide companion of session_book_map.lua (which is about the book open in the reader).
+
+Seven views. Swipe left / right: next / previous view. The menu icon at the top left also goes to the
+next one: books -> calendar -> sessions -> months -> speed -> hours -> fonts.
+
+Books
+- One entry per book, the most recently read first: title, how far you got (furthest reference page),
+  author, last read, sessions, time and wpm. Tap on a book: its details.
+
+Calendar
+- Six month calendars (the last six months), each day shaded by the time read that day (under 15 min,
+  under 30 min, under 1 h, 1 h or more), with the time read in each month. Today has a thick frame.
+- Days read, current and longest streak, best day. Swipe up: the six months before (after the oldest,
+  back to the most recent).
+
+Sessions
+- Every session of every book, the most recent first: date, book, pages, duration, wpm bar and wpm.
+  A thin line between days. Swipe up: next screen (after the last, the first).
+
+Months
+- One bar per month: time read (height) and wpm (tone, dark = faster), with the hours below.
+  Swipe up: earlier months.
+
+Speed
+- One bar per week: the wpm of that week (weeks with less than 10 minutes are left out), with the
+  average as a dashed line. Swipe up: earlier weeks.
+
+Hours
+- One bar per hour of the day: time read at that hour in all the books, tone = wpm.
+
+Fonts
+- One row per font, the fastest first: wpm bar, time, pages, sessions, books and legibility.
+
+In every view: swipe up or two fingers left = next page of the view, two fingers right = previous page.
+Swipe down, any multiswipe or the close button: close. Taps never change the view.
+
+Usage: copy this file to the pagetextinfo plugin folder and add to main.lua, next to the other modules:
+    require("library_session_map")(PageTextInfo)
+Then the file manager calls self.pagetextinfo:onShowLibrarySessionMap() (two fingers down).
+]]
+
+local Blitbuffer = require("ffi/blitbuffer")
+local DataStorage = require("datastorage")
+local Device = require("device")
+local Font = require("ui/font")
+local FrameContainer = require("ui/widget/container/framecontainer")
+local Geom = require("ui/geometry")
+local GestureRange = require("ui/gesturerange")
+local InfoMessage = require("ui/widget/infomessage")
+local InputContainer = require("ui/widget/container/inputcontainer")
+local Size = require("ui/size")
+local SQ3 = require("lua-ljsqlite3/init")
+local TextBoxWidget = require("ui/widget/textboxwidget")
+local TextWidget = require("ui/widget/textwidget")
+local TitleBar = require("ui/widget/titlebar")
+local UIManager = require("ui/uimanager")
+local VerticalGroup = require("ui/widget/verticalgroup")
+local Widget = require("ui/widget/widget")
+local logger = require("logger")
+local Screen = Device.screen
+
+-- ===== Helpers =====
+
+local function shortDuration(secs)
+    secs = tonumber(secs) or 0
+    local h = math.floor(secs / 3600)
+    local m = math.floor((secs % 3600) / 60)
+    if h > 0 then
+        return string.format("%dh%02d", h, m)
+    end
+    return string.format("%d min", m)
+end
+
+local function longDuration(secs)
+    secs = tonumber(secs) or 0
+    local h = math.floor(secs / 3600)
+    local m = math.floor((secs % 3600) / 60)
+    if h > 0 then
+        return string.format("%d h %02d min", h, m)
+    end
+    return string.format("%d min", m)
+end
+
+local function paintText(bb, str, face, x, y, max_width)
+    local w = TextWidget:new{ text = str, face = face, padding = 0, max_width = max_width }
+    w:paintTo(bb, x, y)
+    local width = w:getWidth()
+    w:free()
+    return width
+end
+
+local function textWidth(str, face)
+    local w = TextWidget:new{ text = str, face = face, padding = 0 }
+    local width = w:getWidth()
+    w:free()
+    return width
+end
+
+-- wpm of a group of sessions: words / reading time when saved, else the average wpm weighted by duration
+local function newAcc()
+    return { secs = 0, words = 0, read_secs = 0, wpm_dur = 0, dur = 0, pages = 0, sessions = 0 }
+end
+
+local function accAdd(acc, s, fraction)
+    fraction = fraction or 1
+    acc.secs = acc.secs + s.duration * fraction
+    if s.words and s.read_secs and s.read_secs > 0 then
+        acc.words = acc.words + s.words * fraction
+        acc.read_secs = acc.read_secs + s.read_secs * fraction
+    end
+    if s.wpm > 0 then
+        acc.wpm_dur = acc.wpm_dur + s.wpm * s.duration * fraction
+        acc.dur = acc.dur + s.duration * fraction
+    end
+end
+
+local function accWpm(acc)
+    if acc.read_secs > 0 and acc.words > 0 then
+        return math.floor(acc.words / (acc.read_secs / 60))
+    elseif acc.dur > 0 then
+        return math.floor(acc.wpm_dur / acc.dur)
+    end
+    return 0
+end
+
+-- Local midnight of a timestamp, and day index between 2 midnights (safe with DST changes)
+local function midnight(ts)
+    local t = os.date("*t", ts)
+    return os.time{ year = t.year, month = t.month, day = t.day, hour = 0 }
+end
+
+local function dayIndex(from_midnight, ts)
+    return math.floor((midnight(ts) - from_midnight) / 86400 + 0.5)
+end
+
+-- Midnight of the Monday of the week of a timestamp
+local function weekStart(ts)
+    local t = os.date("*t", ts)
+    local back = (t.wday + 5) % 7 -- wday: 1 = Sunday ... 7 = Saturday; Monday -> 0
+    return os.time{ year = t.year, month = t.month, day = t.day - back, hour = 0 }
+end
+
+local function dashedLine(bb, x1, y1, x2, y2, thickness, color)
+    local len = math.max(math.abs(x2 - x1), math.abs(y2 - y1))
+    local dash, gap = Screen:scaleBySize(8), Screen:scaleBySize(5)
+    local pos = 0
+    while pos <= len do
+        if pos % (dash + gap) < dash then
+            local t = len > 0 and pos / len or 0
+            bb:paintRect(math.floor(x1 + (x2 - x1) * t), math.floor(y1 + (y2 - y1) * t), thickness, thickness, color)
+        end
+        pos = pos + 1
+    end
+end
+
+-- Grey for a value between lo and hi: light (0xC8) for lo, black for hi
+local function toneColor(v, lo, hi)
+    local t = 1
+    if hi > lo then t = (v - lo) / (hi - lo) end
+    t = math.max(0, math.min(1, t))
+    return Blitbuffer.Color8(math.floor(0xC8 * (1 - t)))
+end
+
+-- Months counted from year 0 (year * 12 + month - 1), to step through months easily
+local function monthKey(t) return t.year * 12 + (t.month - 1) end
+
+local MONTH_NAMES = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+
+-- ===== Data =====
+
+local function loadData()
+    local db_location = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
+    local data = { sessions = {}, books = {}, book_list = {} }
+    local ok, err = pcall(function()
+        local conn = SQ3.open(db_location)
+        -- The columns of wpm_stat_data may not be the same in every device (they were added over
+        -- time): use the optional ones only if they exist, NULL otherwise
+        local columns = {}
+        local info = conn:exec("PRAGMA table_info(wpm_stat_data);")
+        if info and info.name then
+            for _, name in ipairs(info.name) do columns[tostring(name)] = true end
+        end
+        if not columns.id_book then
+            data.no_table = true
+            conn:close()
+            return
+        end
+        local function col(name)
+            return columns[name] and ("w." .. name) or "NULL"
+        end
+        local stmt = conn:prepare(string.format([[
+            SELECT w.id_book, w.start_time, w.duration, w.wpm, %s, %s, %s, %s, %s, %s, %s,
+                   b.title, b.authors
+            FROM   wpm_stat_data w
+            LEFT JOIN book b ON b.id = w.id_book
+            WHERE  w.duration > 0
+            ORDER  BY w.start_time;
+        ]], col("ref_start"), col("ref_end"), col("ref_total"), col("words"), col("read_secs"),
+            col("font_name"), col("legibility")))
+        local res, nb = stmt:reset():resultset("i")
+        stmt:close()
+        if not res then nb = 0 end -- no rows: resultset() may return nothing
+        for i = 1, nb or 0 do
+            local s = {
+                id_book    = tonumber(res[1][i]) or 0,
+                start_time = tonumber(res[2][i]) or 0,
+                duration   = tonumber(res[3][i]) or 0,
+                wpm        = tonumber(res[4][i]) or 0,
+                ref_start  = tonumber(res[5][i]),
+                ref_end    = tonumber(res[6][i]),
+                ref_total  = tonumber(res[7][i]),
+                words      = tonumber(res[8][i]),
+                read_secs  = tonumber(res[9][i]),
+                font_name  = res[10][i],
+                legibility = tonumber(res[11][i]),
+            }
+            -- Pages read in the session (reference pages, both ends included), when known
+            if s.ref_start and s.ref_end and s.ref_end >= s.ref_start then
+                s.pages = s.ref_end - s.ref_start + 1
+            else
+                s.pages = 0
+            end
+            local book = data.books[s.id_book]
+            if not book then
+                local title = res[12][i]
+                local authors = res[13][i]
+                book = newAcc()
+                book.id = s.id_book
+                book.title = (title and tostring(title) ~= "") and tostring(title) or ("Book " .. s.id_book)
+                book.authors = authors and tostring(authors):gsub("\n", ", ") or ""
+                book.first_time = s.start_time
+                book.min_wpm, book.max_wpm = nil, 0
+                book.fonts = {}
+                data.books[s.id_book] = book
+                table.insert(data.book_list, book)
+            end
+            s.book = book
+            accAdd(book, s)
+            book.sessions = book.sessions + 1
+            book.pages = book.pages + s.pages
+            book.last_time = s.start_time + s.duration
+            if s.ref_end and s.ref_total and s.ref_total > 0 then
+                local pct = math.min(1, s.ref_end / s.ref_total)
+                if not book.progress or pct > book.progress then book.progress = pct end
+            end
+            if s.wpm > 0 and s.duration >= 300 then -- at least 5 minutes to count for the fastest / slowest
+                if s.wpm > book.max_wpm then book.max_wpm = s.wpm end
+                if not book.min_wpm or s.wpm < book.min_wpm then book.min_wpm = s.wpm end
+            end
+            if s.font_name and s.font_name ~= "" then
+                book.fonts[s.font_name] = (book.fonts[s.font_name] or 0) + s.duration
+            end
+            table.insert(data.sessions, s)
+        end
+        conn:close()
+    end)
+    if not ok then
+        logger.warn("LibrarySessionMap: error reading statistics.sqlite3:", err)
+        return nil, "Could not read the statistics database:\n" .. tostring(err)
+    end
+    if data.no_table then
+        return nil, "There is no wpm_stat_data table in the statistics database."
+    end
+    if #data.sessions == 0 then
+        return nil, "There are no sessions in wpm_stat_data yet."
+    end
+    -- Totals
+    local total = newAcc()
+    data.max_wpm, data.min_wpm = 1, nil
+    for _, s in ipairs(data.sessions) do
+        accAdd(total, s)
+        total.pages = total.pages + s.pages
+        if s.wpm > data.max_wpm then data.max_wpm = s.wpm end
+        if s.wpm > 0 and (not data.min_wpm or s.wpm < data.min_wpm) then data.min_wpm = s.wpm end
+    end
+    data.min_wpm = data.min_wpm or 0
+    total.wpm = accWpm(total)
+    data.total = total
+    for _, book in ipairs(data.book_list) do
+        book.wpm = accWpm(book)
+    end
+    -- Most recently read first
+    table.sort(data.book_list, function(a, b) return a.last_time > b.last_time end)
+    -- Time read per day (sessions split at midnight)
+    data.day_secs = {} -- [midnight timestamp] = seconds
+    for _, s in ipairs(data.sessions) do
+        local t, left = s.start_time, s.duration
+        while left > 0 do
+            local day = midnight(t)
+            local dt = os.date("*t", day)
+            local next_day = os.time{ year = dt.year, month = dt.month, day = dt.day + 1, hour = 0 }
+            local chunk = math.min(left, math.max(1, next_day - t))
+            data.day_secs[day] = (data.day_secs[day] or 0) + chunk
+            t, left = t + chunk, left - chunk
+        end
+    end
+    return data
+end
+
+-- ===== Books: one entry per book, the most recently read first =====
+
+local LibraryBooks = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the LibrarySessionMap
+}
+
+function LibraryBooks:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 16)
+    self.bold_face = Font:getFace("smallinfofont", 16)
+    self.small_face = Font:getFace("smallinfofont", 13)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.small_h = TextWidget.getTextHeight("0", self.small_face)
+    self.pad = Size.padding.large
+    self.row_h = self.text_h + self.small_h + 3 * Size.padding.default
+    self.items = self.parent.data.book_list
+    self.rows_per_screen = math.max(1, math.floor((self.height - self.text_h) / self.row_h))
+    self.first = 1
+end
+
+function LibraryBooks:scrollScreen(dir)
+    local new = self.first + dir * self.rows_per_screen
+    if new > #self.items then new = 1 end -- past the last screen: back to the first one
+    if new < 1 then return end
+    self.first = new
+end
+
+-- Book at a screen position (or nil)
+function LibraryBooks:getBookAt(x, y)
+    if not self.dimen.y then return end
+    local i = math.floor((y - self.dimen.y - Size.padding.small) / self.row_h)
+    if i < 0 or i >= self.rows_per_screen then return end
+    return self.items[self.first + i]
+end
+
+function LibraryBooks:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local W = self.width - 2 * self.pad
+    local pct_w = textWidth("100%", self.face)
+    local bar_w = math.floor(W * 0.22)
+    local title_w = W - bar_w - pct_w - 2 * Size.padding.default
+    local bar_h = math.floor(self.text_h * 0.6)
+    local last = math.min(#self.items, self.first + self.rows_per_screen - 1)
+    for i = self.first, last do
+        local b = self.items[i]
+        local ry = y + Size.padding.small + (i - self.first) * self.row_h
+        local cx = x + self.pad
+        paintText(bb, b.title, self.bold_face, cx, ry, title_w)
+        -- How far you got: the furthest reference page of all its sessions
+        local bx = cx + title_w + Size.padding.default
+        local by = ry + math.floor((self.text_h - bar_h) / 2)
+        bb:paintBorder(bx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
+        if b.progress then
+            local pw = math.floor(b.progress * bar_w)
+            if pw > 0 then bb:paintRect(bx, by, pw, bar_h, Blitbuffer.COLOR_BLACK) end
+            paintText(bb, string.format("%d%%", math.floor(b.progress * 100 + 0.5)), self.face,
+                      bx + bar_w + Size.padding.default, ry)
+        end
+        -- Second line: author, last read, sessions, time, wpm
+        local parts = {}
+        if b.authors ~= "" then table.insert(parts, b.authors) end
+        table.insert(parts, os.date("%d/%m/%y", b.last_time))
+        table.insert(parts, string.format("%d %s", b.sessions, b.sessions == 1 and "session" or "sessions"))
+        table.insert(parts, shortDuration(b.secs))
+        if b.wpm > 0 then table.insert(parts, string.format("%d wpm", b.wpm)) end
+        paintText(bb, table.concat(parts, " · "), self.small_face, cx,
+                  ry + self.text_h + Size.padding.default, W)
+        if i < last then
+            bb:paintRect(cx, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    local nb_screens = math.ceil(#self.items / self.rows_per_screen)
+    if nb_screens > 1 then
+        local str = string.format("%d/%d", math.floor((self.first - 1) / self.rows_per_screen) + 1, nb_screens)
+        paintText(bb, str, self.small_face, x + self.width - self.pad - textWidth(str, self.small_face),
+                  y + self.height - self.small_h - Size.padding.small)
+    end
+end
+
+-- ===== Calendar: six month calendars, each day shaded by the time read =====
+
+local LibraryCalendar = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the LibrarySessionMap
+}
+
+-- Time read in a day -> level 0 (nothing) .. 4 (1 h or more)
+local function dayLevel(secs)
+    if not secs or secs < 60 then return 0 end
+    if secs < 15 * 60 then return 1 end
+    if secs < 30 * 60 then return 2 end
+    if secs < 60 * 60 then return 3 end
+    return 4
+end
+
+local LEVEL_COLORS = { 0xD8, 0xA8, 0x68, 0x00 }
+local MONTHS_PER_SCREEN = 6
+local FULL_MONTH_NAMES = { "January", "February", "March", "April", "May", "June", "July",
+                           "August", "September", "October", "November", "December" }
+
+function LibraryCalendar:init()
+    local data = self.parent.data
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 14)
+    self.title_face = Font:getFace("smallinfofont", 16)
+    self.num_face = Font:getFace("smallinfofont", 12)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.title_h = TextWidget.getTextHeight("0", self.title_face)
+    self.num_h = TextWidget.getTextHeight("0", self.num_face)
+    self.pad = Size.padding.large
+    self.gap = Screen:scaleBySize(3)
+    self.block_gap = Screen:scaleBySize(16)
+    -- 2 columns x 3 rows of months in portrait, 3 x 2 in landscape
+    self.cols = self.width < Screen:getHeight() and 2 or 3
+    self.rows = MONTHS_PER_SCREEN / self.cols
+    -- Room for the legend and 3 lines of text below the months
+    local text_room = 4 * (self.text_h + Size.padding.default) + 2 * Size.padding.default
+    local W = self.width - 2 * self.pad
+    self.block_w = math.floor((W - (self.cols - 1) * self.block_gap) / self.cols)
+    self.block_h = math.floor((self.height - text_room - (self.rows - 1) * self.block_gap) / self.rows)
+    local head_h = self.title_h + self.num_h + 2 * Size.padding.default
+    self.cell = math.max(Screen:scaleBySize(10), math.min(
+        math.floor((self.block_w + self.gap) / 7) - self.gap,
+        math.floor((self.block_h - head_h + self.gap) / 6) - self.gap))
+    self.now_key = monthKey(os.date("*t", os.time()))
+    self.first_key = monthKey(os.date("*t", data.sessions[1].start_time))
+    self.offset = 0 -- in screens back from the current month
+    -- Streaks, best day and average day (over all the data)
+    local today = midnight(os.time())
+    local days = {}
+    local total = 0
+    for day, secs in pairs(data.day_secs) do
+        if secs >= 60 then table.insert(days, day) end
+        total = total + secs
+    end
+    table.sort(days)
+    self.days_read = #days
+    local longest, run, prev = 0, 0, nil
+    for _, day in ipairs(days) do
+        if prev and dayIndex(prev, day) == 1 then run = run + 1 else run = 1 end
+        if run > longest then longest = run end
+        prev = day
+    end
+    self.longest = longest
+    -- Current streak: counts until today (or yesterday, when today has nothing yet)
+    local streak = 0
+    local day = today
+    if not (data.day_secs[day] and data.day_secs[day] >= 60) then
+        day = midnight(today - 12 * 3600)
+    end
+    while data.day_secs[day] and data.day_secs[day] >= 60 do
+        streak = streak + 1
+        day = midnight(day - 12 * 3600)
+    end
+    self.streak = streak
+    self.best_day, self.best_secs = nil, 0
+    for d, secs in pairs(data.day_secs) do
+        if secs > self.best_secs then self.best_day, self.best_secs = d, secs end
+    end
+    self.avg_day = self.days_read > 0 and total / self.days_read or 0
+end
+
+function LibraryCalendar:scrollScreen(dir)
+    -- dir 1 (swipe up): earlier months; past the oldest, back to the most recent
+    local new = self.offset + dir
+    if new < 0 then return end
+    if self.now_key - new * MONTHS_PER_SCREEN < self.first_key then new = 0 end
+    self.offset = new
+end
+
+-- One month at (mx, my); returns the days read and the time read in it
+function LibraryCalendar:paintMonth(bb, mx, my, key, today)
+    local data = self.parent.data
+    local year, month = math.floor(key / 12), key % 12 + 1
+    local cell, gap = self.cell, self.gap
+    local grid_w = 7 * cell + 6 * gap
+    -- Title, and the time read in the month on the right
+    paintText(bb, string.format("%s %d", FULL_MONTH_NAMES[month], year), self.title_face, mx, my)
+    -- Weekday letters
+    local hy = my + self.title_h + Size.padding.default
+    local letters = { "M", "T", "W", "T", "F", "S", "S" }
+    for c = 0, 6 do
+        local lw = textWidth(letters[c + 1], self.num_face)
+        paintText(bb, letters[c + 1], self.num_face, mx + c * (cell + gap) + math.floor((cell - lw) / 2), hy)
+    end
+    local gy = hy + self.num_h + Size.padding.default
+    local first = os.time{ year = year, month = month, day = 1, hour = 0 }
+    local lead = (os.date("*t", first).wday + 5) % 7 -- Monday = 0
+    local nb_days = os.date("*t", os.time{ year = year, month = month + 1, day = 0, hour = 12 }).day
+    local days_read, secs_read = 0, 0
+    for d = 1, nb_days do
+        local idx = lead + d - 1
+        local cx = mx + (idx % 7) * (cell + gap)
+        local cy = gy + math.floor(idx / 7) * (cell + gap)
+        local day = os.time{ year = year, month = month, day = d, hour = 0 }
+        local str = tostring(d)
+        local nx = cx + math.floor((cell - textWidth(str, self.num_face)) / 2)
+        local ny = cy + math.floor((cell - self.num_h) / 2)
+        if day > today then
+            -- Days to come: only the number, in grey
+            local w = TextWidget:new{ text = str, face = self.num_face, padding = 0, fgcolor = Blitbuffer.COLOR_GRAY }
+            w:paintTo(bb, nx, ny)
+            w:free()
+        else
+            local secs = data.day_secs[day]
+            local level = dayLevel(secs)
+            if level > 0 then
+                bb:paintRect(cx, cy, cell, cell, Blitbuffer.Color8(LEVEL_COLORS[level]))
+                days_read = days_read + 1
+                secs_read = secs_read + secs
+            end
+            local fg = level >= 3 and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
+            local w = TextWidget:new{ text = str, face = self.num_face, padding = 0, fgcolor = fg }
+            w:paintTo(bb, nx, ny)
+            w:free()
+            if day == today then
+                bb:paintBorder(cx, cy, cell, cell, Size.border.thick, Blitbuffer.COLOR_BLACK)
+            end
+        end
+    end
+    if secs_read > 0 then
+        local str = shortDuration(secs_read)
+        paintText(bb, str, self.face, mx + grid_w - textWidth(str, self.face),
+                  my + self.title_h - self.text_h)
+    end
+    return days_read, secs_read
+end
+
+function LibraryCalendar:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local face, th = self.face, self.text_h
+    local today = midnight(os.time())
+    local newest = self.now_key - self.offset * MONTHS_PER_SCREEN
+    local oldest = newest - MONTHS_PER_SCREEN + 1
+    local grid_w = 7 * self.cell + 6 * self.gap
+    -- Center the months across the width
+    local used_w = self.cols * grid_w + (self.cols - 1) * self.block_gap
+    local x0 = x + math.floor((self.width - used_w) / 2)
+    local days_read, secs_read = 0, 0
+    for i = 0, MONTHS_PER_SCREEN - 1 do
+        local key = oldest + i
+        local mx = x0 + (i % self.cols) * (grid_w + self.block_gap)
+        local my = y + Size.padding.small + math.floor(i / self.cols) * (self.block_h + self.block_gap)
+        local d, s = self:paintMonth(bb, mx, my, key, today)
+        days_read, secs_read = days_read + d, secs_read + s
+    end
+    -- Legend
+    local ly = y + Size.padding.small + self.rows * (self.block_h + self.block_gap) - self.block_gap + Size.padding.default
+    local lx = x + self.pad
+    local sq = math.min(self.cell, th)
+    local labels = { "< 15 min", "< 30 min", "< 1 h", "1 h +" }
+    for level = 1, 4 do
+        bb:paintRect(lx, ly + math.floor((th - sq) / 2), sq, sq, Blitbuffer.Color8(LEVEL_COLORS[level]))
+        lx = lx + sq + Size.padding.small
+        lx = lx + paintText(bb, labels[level], face, lx, ly) + Size.padding.large
+    end
+    -- Text
+    local lines = {
+        string.format("%s – %s %d: %d days read, %s", MONTH_NAMES[oldest % 12 + 1],
+            MONTH_NAMES[newest % 12 + 1], math.floor(newest / 12), days_read, longDuration(secs_read)),
+        string.format("Streak: %d %s · longest: %d days · %d days read in all",
+            self.streak, self.streak == 1 and "day" or "days", self.longest, self.days_read),
+    }
+    if self.best_day then
+        table.insert(lines, string.format("Best day: %s (%s) · average day: %s",
+            os.date("%d/%m/%y", self.best_day), shortDuration(self.best_secs), shortDuration(self.avg_day)))
+    end
+    for i, line in ipairs(lines) do
+        paintText(bb, line, face, x + self.pad, ly + i * (th + Size.padding.default), self.width - 2 * self.pad)
+    end
+end
+
+-- ===== Sessions: every session of every book, the most recent first =====
+
+local LibrarySessions = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the LibrarySessionMap
+}
+
+function LibrarySessions:init()
+    local data = self.parent.data
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 15)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.row_h = math.floor(self.text_h * 1.7)
+    self.pad = Size.padding.large
+    self.sp = Size.padding.default
+    self.items = {}
+    for i = #data.sessions, 1, -1 do
+        table.insert(self.items, data.sessions[i])
+    end
+    -- Columns: date | book | pages | duration | wpm bar | wpm
+    local W = self.width - 2 * self.pad
+    self.date_w = textWidth("00/00 00:00", self.face)
+    self.pages_w = textWidth("000 p", self.face)
+    self.dur_w = textWidth("0h00 min", self.face)
+    self.num_w = textWidth("000", self.face)
+    local rest = W - self.date_w - self.pages_w - self.dur_w - self.num_w - 5 * self.sp
+    self.title_w = math.floor(rest * 0.62)
+    self.bar_w = rest - self.title_w
+    self.rows_per_screen = math.max(1, math.floor((self.height - Size.padding.small) / self.row_h))
+    self.first = 1
+end
+
+LibrarySessions.scrollScreen = LibraryBooks.scrollScreen
+
+function LibrarySessions:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local max_wpm = self.parent.data.max_wpm
+    local bar_h = math.floor(self.text_h * 0.7)
+    local last = math.min(#self.items, self.first + self.rows_per_screen - 1)
+    for i = self.first, last do
+        local s = self.items[i]
+        local ry = y + Size.padding.small + (i - self.first) * self.row_h
+        local ty = ry + math.floor((self.row_h - self.text_h) / 2)
+        local by = ry + math.floor((self.row_h - bar_h) / 2)
+        local cx = x + self.pad
+        paintText(bb, os.date("%d/%m %H:%M", s.start_time), self.face, cx, ty)
+        cx = cx + self.date_w + self.sp
+        paintText(bb, s.book.title, self.face, cx, ty, self.title_w)
+        cx = cx + self.title_w + self.sp
+        paintText(bb, s.pages > 0 and string.format("%d p", s.pages) or "–", self.face, cx, ty)
+        cx = cx + self.pages_w + self.sp
+        paintText(bb, shortDuration(s.duration), self.face, cx, ty)
+        cx = cx + self.dur_w + self.sp
+        local ww = math.floor((s.wpm or 0) * self.bar_w / max_wpm)
+        if ww > 0 then
+            bb:paintRect(cx, by, ww, bar_h, Blitbuffer.COLOR_DARK_GRAY)
+        end
+        cx = cx + self.bar_w + self.sp
+        paintText(bb, tostring(s.wpm or 0), self.face, cx, ty)
+        -- Thin line between days
+        local nxt = self.items[i + 1]
+        if nxt and i < last and os.date("%Y%m%d", s.start_time) ~= os.date("%Y%m%d", nxt.start_time) then
+            bb:paintRect(x + self.pad, ry + self.row_h - 1, self.width - 2 * self.pad, 1, Blitbuffer.COLOR_GRAY)
+        end
+    end
+    local nb_screens = math.ceil(#self.items / self.rows_per_screen)
+    if nb_screens > 1 then
+        local str = string.format("%d/%d", math.floor((self.first - 1) / self.rows_per_screen) + 1, nb_screens)
+        paintText(bb, str, self.face, x + self.width - self.pad - textWidth(str, self.face),
+                  y + self.height - self.text_h - Size.padding.small)
+    end
+end
+
+-- ===== Bars over time (months and weeks), shared by the Months and Speed views =====
+
+-- buckets: list (oldest first) of { label = , acc = , key = }
+local function paintBars(self, bb, x, y, buckets, value_of, max_value, tone_of, under_label, avg_value)
+    local face, th = self.face, self.text_h
+    local cx0 = x + self.pad
+    local cw = self.width - 2 * self.pad
+    local cy0 = y + th + Size.padding.default
+    local ch = self.height - 7 * th - 6 * Size.padding.default
+    local base = cy0 + ch
+    local n = math.max(1, #buckets)
+    local slot = cw / n
+    local gap = slot >= 6 and Screen:scaleBySize(3) or 0
+    local label_every = math.max(1, math.ceil(textWidth("Mmm", face) * 1.3 / slot))
+    for i, bk in ipairs(buckets) do
+        local bx = cx0 + math.floor((i - 1) * slot)
+        local bw = math.max(1, math.floor(i * slot) - math.floor((i - 1) * slot) - gap)
+        local v = value_of(bk)
+        if v and v > 0 and max_value > 0 then
+            local bh = math.max(2, math.floor(v * ch / max_value))
+            bb:paintRect(bx, base - bh, bw, bh, tone_of(bk))
+            bb:paintRect(bx, base - bh, bw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+            if under_label and slot >= textWidth("00h", face) + 2 then
+                local str = under_label(bk)
+                paintText(bb, str, face, bx + math.floor((bw - textWidth(str, face)) / 2), base - bh - th - 2)
+            end
+        end
+        if (n - i) % label_every == 0 and bk.label then
+            local lw = textWidth(bk.label, face)
+            paintText(bb, bk.label, face, math.max(cx0, math.min(bx + math.floor((bw - lw) / 2), cx0 + cw - lw)),
+                      base + Size.line.thick + Size.padding.small)
+        end
+    end
+    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+    if avg_value and max_value > 0 then
+        local ay = base - math.floor(avg_value * ch / max_value)
+        dashedLine(bb, cx0, ay, cx0 + cw, ay, Size.line.medium, Blitbuffer.COLOR_BLACK)
+    end
+    return base + th + 2 * Size.padding.default
+end
+
+-- ===== Months: time read (height) and wpm (tone) per month =====
+
+local LibraryMonths = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the LibrarySessionMap
+}
+
+
+function LibraryMonths:init()
+    local data = self.parent.data
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 14)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.pad = Size.padding.large
+    self.months = {} -- [key] = acc
+    for _, s in ipairs(data.sessions) do
+        local key = monthKey(os.date("*t", s.start_time))
+        local acc = self.months[key]
+        if not acc then
+            acc = newAcc()
+            acc.books = {}
+            self.months[key] = acc
+        end
+        accAdd(acc, s)
+        acc.pages = acc.pages + s.pages
+        acc.sessions = acc.sessions + 1
+        acc.books[s.id_book] = true
+    end
+    self.first_key = monthKey(os.date("*t", data.sessions[1].start_time))
+    self.last_key = monthKey(os.date("*t", os.time()))
+    self.nb = 12
+    self.offset = 0
+    self.max_secs, self.best_key = 1, nil
+    self.min_wpm, self.max_wpm = nil, 0
+    for key, acc in pairs(self.months) do
+        acc.wpm = accWpm(acc)
+        if acc.secs > self.max_secs then self.max_secs = acc.secs; self.best_key = key end
+        if acc.wpm > 0 and acc.secs >= 1800 then
+            if acc.wpm > self.max_wpm then self.max_wpm = acc.wpm end
+            if not self.min_wpm or acc.wpm < self.min_wpm then self.min_wpm = acc.wpm end
+        end
+    end
+    self.min_wpm = self.min_wpm or 0
+end
+
+function LibraryMonths:scrollScreen(dir)
+    local new = self.offset + dir
+    if new < 0 then return end
+    if self.last_key - new * self.nb < self.first_key then new = 0 end -- past the oldest: newest again
+    self.offset = new
+end
+
+local function keyLabel(key)
+    local month = key % 12 + 1
+    if month == 1 then
+        return string.format("%s %02d", MONTH_NAMES[1], math.floor(key / 12) % 100)
+    end
+    return MONTH_NAMES[month]
+end
+
+function LibraryMonths:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local newest = self.last_key - self.offset * self.nb
+    local buckets = {}
+    for key = newest - self.nb + 1, newest do
+        table.insert(buckets, { key = key, acc = self.months[key], label = keyLabel(key) })
+    end
+    local ty = paintBars(self, bb, x, y, buckets,
+        function(bk) return bk.acc and bk.acc.secs end, self.max_secs,
+        function(bk) return toneColor(bk.acc.wpm, self.min_wpm, self.max_wpm) end,
+        function(bk) return string.format("%dh", math.floor(bk.acc.secs / 3600 + 0.5)) end)
+    local face, th = self.face, self.text_h
+    local function monthLine(key, name)
+        local acc = self.months[key]
+        if not acc then return string.format("%s: nothing read", name) end
+        local nb_books = 0
+        for _ in pairs(acc.books) do nb_books = nb_books + 1 end
+        return string.format("%s: %s · %d pages · %d wpm · %d %s", name, longDuration(acc.secs), acc.pages,
+            acc.wpm, nb_books, nb_books == 1 and "book" or "books")
+    end
+    local lines = {
+        monthLine(self.last_key, "This month"),
+        monthLine(self.last_key - 1, "Last month"),
+    }
+    if self.best_key then
+        table.insert(lines, string.format("Most read month: %s %d (%s)", MONTH_NAMES[self.best_key % 12 + 1],
+            math.floor(self.best_key / 12), shortDuration(self.months[self.best_key].secs)))
+    end
+    table.insert(lines, "Height: time read · tone: wpm (dark = faster)")
+    for i, line in ipairs(lines) do
+        paintText(bb, line, face, x + self.pad, ty + (i - 1) * (th + Size.padding.small), self.width - 2 * self.pad)
+    end
+end
+
+-- ===== Speed: wpm per week =====
+
+local LibrarySpeed = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the LibrarySessionMap
+}
+
+function LibrarySpeed:init()
+    local data = self.parent.data
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 14)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.pad = Size.padding.large
+    self.weeks = {} -- [week start] = acc
+    for _, s in ipairs(data.sessions) do
+        local w = weekStart(s.start_time)
+        local acc = self.weeks[w]
+        if not acc then
+            acc = newAcc()
+            self.weeks[w] = acc
+        end
+        accAdd(acc, s)
+    end
+    self.max_wpm, self.best_week = 0, nil
+    self.min_wpm, self.worst_week = nil, nil
+    for w, acc in pairs(self.weeks) do
+        acc.wpm = acc.secs >= 600 and accWpm(acc) or 0 -- at least 10 minutes in the week
+        if acc.wpm > self.max_wpm then self.max_wpm = acc.wpm; self.best_week = w end
+        if acc.wpm > 0 and (not self.min_wpm or acc.wpm < self.min_wpm) then
+            self.min_wpm = acc.wpm; self.worst_week = w
+        end
+    end
+    self.min_wpm = self.min_wpm or 0
+    self.top = math.max(100, math.ceil(self.max_wpm / 100) * 100)
+    self.nb = math.max(8, math.min(26, math.floor((self.width - 2 * self.pad) / Screen:scaleBySize(22))))
+    self.this_week = weekStart(os.time())
+    self.first_week = weekStart(data.sessions[1].start_time)
+    self.offset = 0
+end
+
+function LibrarySpeed:scrollScreen(dir)
+    local new = self.offset + dir
+    if new < 0 then return end
+    if self.this_week - new * self.nb * 7 * 86400 < self.first_week then new = 0 end
+    self.offset = new
+end
+
+-- Monday of the week i weeks before the week of `week` (calendar safe)
+local function weeksBefore(week, i)
+    local t = os.date("*t", week)
+    return os.time{ year = t.year, month = t.month, day = t.day - 7 * i, hour = 0 }
+end
+
+function LibrarySpeed:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local data = self.parent.data
+    local newest = weeksBefore(self.this_week, self.offset * self.nb)
+    local buckets = {}
+    local prev_month
+    for i = self.nb - 1, 0, -1 do
+        local w = weeksBefore(newest, i)
+        local m = os.date("*t", w).month
+        local label
+        if m ~= prev_month then label = MONTH_NAMES[m] end
+        prev_month = m
+        table.insert(buckets, { key = w, acc = self.weeks[w], label = label })
+    end
+    local ty = paintBars(self, bb, x, y, buckets,
+        function(bk) return bk.acc and bk.acc.wpm end, self.top,
+        function(bk) return toneColor(bk.acc.wpm, self.min_wpm, self.max_wpm) end,
+        function(bk) return tostring(bk.acc.wpm) end,
+        data.total.wpm)
+    local face, th = self.face, self.text_h
+    local lines = {
+        string.format("Average: %d wpm (dashed line) · scale up to %d wpm", data.total.wpm, self.top),
+    }
+    local this = self.weeks[self.this_week]
+    if this and this.wpm > 0 then
+        table.insert(lines, string.format("This week: %d wpm in %s", this.wpm, shortDuration(this.secs)))
+    end
+    if self.best_week then
+        table.insert(lines, string.format("Fastest week: %s (%d wpm) · slowest: %s (%d wpm)",
+            os.date("%d/%m/%y", self.best_week), self.max_wpm,
+            os.date("%d/%m/%y", self.worst_week), self.min_wpm))
+    end
+    table.insert(lines, "One bar per week (from 10 min read) · tone: wpm (dark = faster)")
+    for i, line in ipairs(lines) do
+        paintText(bb, line, face, x + self.pad, ty + (i - 1) * (th + Size.padding.small), self.width - 2 * self.pad)
+    end
+end
+
+-- ===== Hours: time read at each hour of the day, in all the books =====
+
+local LibraryHours = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the LibrarySessionMap
+}
+
+function LibraryHours:init()
+    local data = self.parent.data
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 14)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.pad = Size.padding.large
+    self.hours = {}
+    for h = 0, 23 do self.hours[h] = newAcc() end
+    -- Each session split by the hours it covers
+    for _, s in ipairs(data.sessions) do
+        local t, left = s.start_time, s.duration
+        while left > 0 do
+            local lt = os.date("*t", t)
+            local chunk = math.min(left, 3600 - (lt.min * 60 + lt.sec))
+            if chunk <= 0 then chunk = math.min(left, 3600) end
+            accAdd(self.hours[lt.hour], s, s.duration > 0 and chunk / s.duration or 1)
+            t, left = t + chunk, left - chunk
+        end
+    end
+    self.max_secs, self.min_wpm, self.max_wpm = 0, nil, 0
+    for h = 0, 23 do
+        local acc = self.hours[h]
+        acc.wpm = accWpm(acc)
+        if acc.secs > self.max_secs then self.max_secs = acc.secs; self.most = h end
+        if acc.secs >= 300 and acc.wpm > 0 then -- at least 5 minutes to count for speed
+            if acc.wpm > self.max_wpm then self.max_wpm = acc.wpm; self.fastest = h end
+            if not self.min_wpm or acc.wpm < self.min_wpm then self.min_wpm = acc.wpm; self.slowest = h end
+        end
+    end
+    self.min_wpm = self.min_wpm or 0
+end
+
+function LibraryHours:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local face, th = self.face, self.text_h
+    local cx0 = x + self.pad
+    local cw = self.width - 2 * self.pad
+    local cy0 = y + th
+    local ch = self.height - 6 * th - 4 * Size.padding.default
+    local base = cy0 + ch
+    local slot = cw / 24
+    local gap = slot >= 6 and Screen:scaleBySize(2) or 0
+    for h = 0, 23 do
+        local acc = self.hours[h]
+        local bx = cx0 + math.floor(h * slot)
+        local bw = math.max(1, math.floor((h + 1) * slot) - math.floor(h * slot) - gap)
+        if acc.secs > 0 and self.max_secs > 0 then
+            local bh = math.max(2, math.floor(acc.secs * ch / self.max_secs))
+            bb:paintRect(bx, base - bh, bw, bh, toneColor(acc.wpm, self.min_wpm, self.max_wpm))
+            bb:paintRect(bx, base - bh, bw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+        end
+        if h % 3 == 0 then
+            local str = tostring(h)
+            paintText(bb, str, face, bx + math.floor((bw - textWidth(str, face)) / 2),
+                      base + Size.line.thick + Size.padding.small)
+        end
+    end
+    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+    local ty = base + th + 2 * Size.padding.default
+    local lines = {}
+    if self.most then
+        table.insert(lines, string.format("You read the most at %d h (%s in total)", self.most,
+            shortDuration(self.hours[self.most].secs)))
+    end
+    if self.fastest then
+        table.insert(lines, string.format("Fastest at %d h: %d wpm · slowest at %d h: %d wpm",
+            self.fastest, self.max_wpm, self.slowest, self.min_wpm))
+    end
+    table.insert(lines, "Height: time read · tone: wpm (dark = faster)")
+    for i, line in ipairs(lines) do
+        paintText(bb, line, face, x + self.pad, ty + (i - 1) * (th + Size.padding.small), self.width - 2 * self.pad)
+    end
+end
+
+-- ===== Fonts: speed, time and pages with each font, in all the books =====
+
+local LibraryFonts = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the LibrarySessionMap
+}
+
+function LibraryFonts:init()
+    local data = self.parent.data
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 15)
+    self.small_face = Font:getFace("smallinfofont", 12)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.pad = Size.padding.large
+    local by_font, order = {}, {}
+    for _, s in ipairs(data.sessions) do
+        local name = (s.font_name and s.font_name ~= "") and s.font_name or "—"
+        local acc = by_font[name]
+        if not acc then
+            acc = newAcc()
+            acc.name = name
+            acc.leg_sum, acc.leg_n = 0, 0
+            acc.books = {}
+            by_font[name] = acc
+            table.insert(order, acc)
+        end
+        accAdd(acc, s)
+        acc.pages = acc.pages + s.pages
+        acc.sessions = acc.sessions + 1
+        acc.books[s.id_book] = true
+        if s.legibility then
+            acc.leg_sum = acc.leg_sum + s.legibility
+            acc.leg_n = acc.leg_n + 1
+        end
+    end
+    self.max_wpm = 1
+    for _, acc in ipairs(order) do
+        acc.wpm = accWpm(acc)
+        acc.nb_books = 0
+        for _ in pairs(acc.books) do acc.nb_books = acc.nb_books + 1 end
+        if acc.wpm > self.max_wpm then self.max_wpm = acc.wpm end
+    end
+    table.sort(order, function(a, b) return a.wpm > b.wpm end)
+    self.rows = order
+    self.row_h = math.floor(self.text_h * 2.6)
+    self.rows_per_screen = math.max(1, math.floor((self.height - self.text_h) / self.row_h))
+    self.first = 1
+end
+
+function LibraryFonts:scrollScreen(dir)
+    local new = self.first + dir * self.rows_per_screen
+    if new > #self.rows then new = 1 end
+    if new < 1 then return end
+    self.first = new
+end
+
+function LibraryFonts:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local face, th = self.face, self.text_h
+    local W = self.width - 2 * self.pad
+    local name_w = math.floor(W * 0.32)
+    local num_w = textWidth("000 wpm", face)
+    local bar_w = W - name_w - num_w - 2 * Size.padding.default
+    local bar_h = math.floor(th * 0.7)
+    local last = math.min(#self.rows, self.first + self.rows_per_screen - 1)
+    for i = self.first, last do
+        local acc = self.rows[i]
+        local ry = y + Size.padding.small + (i - self.first) * self.row_h
+        local cx = x + self.pad
+        paintText(bb, acc.name, face, cx, ry, name_w - Size.padding.small)
+        cx = cx + name_w
+        local ww = math.floor(acc.wpm * bar_w / self.max_wpm)
+        local by = ry + math.floor((th - bar_h) / 2)
+        bb:paintBorder(cx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
+        if ww > 0 then
+            bb:paintRect(cx, by, ww, bar_h, i == 1 and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY)
+        end
+        cx = cx + bar_w + Size.padding.default
+        paintText(bb, string.format("%d wpm", acc.wpm), face, cx, ry)
+        local details = string.format("%s · %d pages · %d %s · %d %s", shortDuration(acc.secs), acc.pages,
+            acc.sessions, acc.sessions == 1 and "session" or "sessions",
+            acc.nb_books, acc.nb_books == 1 and "book" or "books")
+        if acc.leg_n > 0 then
+            details = details .. string.format(" · legibility %d", math.floor(acc.leg_sum / acc.leg_n + 0.5))
+        end
+        paintText(bb, details, self.small_face, x + self.pad + name_w, ry + th + Size.padding.small, bar_w + num_w)
+        if i < last then
+            bb:paintRect(x + self.pad, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+end
+
+-- ===== Widget =====
+
+local VIEWS = { "books", "calendar", "sessions", "months", "speed", "hours", "fonts" }
+local VIEW_TITLES = {
+    books = "Books",
+    calendar = "Calendar",
+    sessions = "Sessions",
+    months = "Months",
+    speed = "Speed",
+    hours = "Time of day",
+    fonts = "Fonts",
+}
+local VIEW_CLASSES = {
+    books = LibraryBooks,
+    calendar = LibraryCalendar,
+    sessions = LibrarySessions,
+    months = LibraryMonths,
+    speed = LibrarySpeed,
+    hours = LibraryHours,
+    fonts = LibraryFonts,
+}
+
+local function nextIn(list, current)
+    for i, v in ipairs(list) do
+        if v == current then return list[i % #list + 1] end
+    end
+    return list[1]
+end
+
+local function prevIn(list, current)
+    for i, v in ipairs(list) do
+        if v == current then return list[(i - 2) % #list + 1] end
+    end
+    return list[1]
+end
+
+local LibrarySessionMap = InputContainer:extend{
+    data = nil,
+}
+
+function LibrarySessionMap:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+    self.covers_fullscreen = true
+    if Device:isTouchDevice() then
+        local range = self.dimen
+        self.ges_events = {
+            Tap = { GestureRange:new{ ges = "tap", range = range } },
+            Swipe = { GestureRange:new{ ges = "swipe", range = range } },
+            MultiSwipe = { GestureRange:new{ ges = "multiswipe", range = range } },
+            TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = range } },
+        }
+    end
+    if Device:hasKeys() then
+        self.key_events = {
+            Close = { { Device.input.group.Back } },
+            ScrollPageUp = { { Device.input.group.PgBack } },
+            ScrollPageDown = { { Device.input.group.PgFwd } },
+        }
+    end
+    self.title_bar = TitleBar:new{
+        fullscreen = true,
+        title = VIEW_TITLES.books,
+        subtitle = "All books",
+        left_icon = "appbar.menu",
+        left_icon_tap_callback = function() self:setView(nextIn(VIEWS, self.view_mode)) end,
+        close_callback = function() self:onClose() end,
+        show_parent = self,
+    }
+    self.summary = TextBoxWidget:new{
+        text = self:getSummaryText(),
+        width = self.dimen.w - 2 * Size.padding.large,
+        face = Font:getFace("smallinfofont"),
+    }
+    self.summary_frame = FrameContainer:new{
+        padding = Size.padding.small,
+        padding_left = Size.padding.large,
+        padding_right = Size.padding.large,
+        margin = 0,
+        bordersize = 0,
+        self.summary,
+    }
+    self.content_top = self.title_bar:getHeight() + self.summary_frame:getSize().h
+    self.content_height = self.dimen.h - self.content_top - Size.margin.small
+    self.views = {} -- built when first shown, then kept (they remember their screen)
+    self.view_mode = "books"
+    self:refreshView()
+end
+
+function LibrarySessionMap:getSummaryText()
+    local data = self.data
+    local t = data.total
+    return string.format("%d books · %d sessions · %s · %d pages · %d wpm · since %s",
+        #data.book_list, #data.sessions, longDuration(t.secs), t.pages, t.wpm,
+        os.date("%d/%m/%Y", data.sessions[1].start_time))
+end
+
+function LibrarySessionMap:refreshView()
+    if not VIEW_TITLES[self.view_mode] then self.view_mode = "books" end
+    self.title_bar:setTitle(VIEW_TITLES[self.view_mode], true)
+    local view = self.views[self.view_mode]
+    if not view then
+        view = VIEW_CLASSES[self.view_mode]:new{
+            width = self.dimen.w,
+            height = self.content_height,
+            parent = self,
+        }
+        self.views[self.view_mode] = view
+    end
+    self.view_widget = view
+    self[1] = FrameContainer:new{
+        width = self.dimen.w,
+        height = self.dimen.h,
+        padding = 0,
+        margin = 0,
+        bordersize = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        VerticalGroup:new{
+            align = "left",
+            self.title_bar,
+            self.summary_frame,
+            view,
+        },
+    }
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+end
+
+function LibrarySessionMap:setView(mode)
+    self.view_mode = mode
+    self:refreshView()
+end
+
+function LibrarySessionMap:showBookDetails(b)
+    local lines = { b.title }
+    if b.authors ~= "" then table.insert(lines, b.authors) end
+    table.insert(lines, "")
+    if b.progress then
+        table.insert(lines, string.format("Furthest point: %d%%", math.floor(b.progress * 100 + 0.5)))
+    end
+    table.insert(lines, string.format("%d %s · %s · %d pages", b.sessions, b.sessions == 1 and "session" or "sessions",
+        longDuration(b.secs), b.pages))
+    if b.wpm > 0 then
+        local speed = string.format("Speed: %d wpm", b.wpm)
+        if b.min_wpm and b.max_wpm > b.min_wpm then
+            speed = speed .. string.format(" (sessions from %d to %d)", b.min_wpm, b.max_wpm)
+        end
+        table.insert(lines, speed)
+    end
+    table.insert(lines, string.format("First read: %s", os.date("%d/%m/%Y", b.first_time)))
+    table.insert(lines, string.format("Last read: %s", os.date("%d/%m/%Y %H:%M", b.last_time)))
+    local font, font_secs = nil, 0
+    for name, secs in pairs(b.fonts) do
+        if secs > font_secs then font, font_secs = name, secs end
+    end
+    if font then table.insert(lines, "Font: " .. font) end
+    UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n"), show_icon = false })
+end
+
+function LibrarySessionMap:onTap(_, ges)
+    -- Taps never change the view; on a book, its details
+    if self.view_mode == "books" and self.view_widget and ges.pos.y >= self.content_top then
+        local b = self.view_widget:getBookAt(ges.pos.x, ges.pos.y)
+        if b then self:showBookDetails(b) end
+    end
+    return true
+end
+
+function LibrarySessionMap:onSwipe(_, ges)
+    local direction = ges.direction
+    -- One finger: left / right = next / previous view, up = next page of the view, down = close.
+    -- Two fingers left / right turn the pages of the view.
+    if direction == "west" then
+        self:setView(nextIn(VIEWS, self.view_mode))
+    elseif direction == "east" then
+        self:setView(prevIn(VIEWS, self.view_mode))
+    elseif direction == "north" then
+        return self:onScrollPageDown()
+    elseif direction == "south" then
+        return self:onClose()
+    end
+    return true
+end
+
+-- Two fingers left / right: next / previous page of the view. Up / down: nothing here
+-- (and nothing below gets them)
+function LibrarySessionMap:onTwoFingerSwipe(_, ges)
+    local direction = ges and ges.direction
+    if direction == "west" then
+        return self:onScrollPageDown()
+    elseif direction == "east" then
+        return self:onScrollPageUp()
+    end
+    return true
+end
+
+function LibrarySessionMap:scrollView(dir)
+    local view = self.view_widget
+    if view and view.scrollScreen then
+        view:scrollScreen(dir)
+        UIManager:setDirty(self, function() return "ui", self.dimen end)
+    end
+    return true
+end
+
+function LibrarySessionMap:onScrollPageDown()
+    return self:scrollView(1)
+end
+
+function LibrarySessionMap:onScrollPageUp()
+    return self:scrollView(-1)
+end
+
+function LibrarySessionMap:onMultiSwipe()
+    return self:onClose()
+end
+
+function LibrarySessionMap:onClose()
+    UIManager:close(self)
+    UIManager:setDirty(nil, "full")
+    return true
+end
+
+function LibrarySessionMap.show()
+    local data, err = loadData()
+    if not data then
+        UIManager:show(InfoMessage:new{ text = err })
+        return
+    end
+    UIManager:show(LibrarySessionMap:new{ data = data })
+end
+
+-- ===== Entry point =====
+
+return function(PageTextInfo)
+    function PageTextInfo:onShowLibrarySessionMap()
+        local ok, err = xpcall(LibrarySessionMap.show, debug and debug.traceback or tostring)
+        if not ok then
+            logger.warn("LibrarySessionMap error:", err)
+            UIManager:show(InfoMessage:new{ text = "Library session map error:\n" .. tostring(err):sub(1, 600) })
+        end
+        return true
+    end
+end

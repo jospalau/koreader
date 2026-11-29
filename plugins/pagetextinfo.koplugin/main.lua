@@ -576,7 +576,7 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onMultiSwipe(nil, ges) end,
         },
         {
-            -- Two fingers swipe (up / down). Up: nothing for the moment. Down: Reading History Popup Table Plus.
+            -- Two fingers swipe (up / down). Up: frontlight cycle. Down: session map (first view: Reading History Popup Table Plus).
             id = "pagetextinfo_two_finger_swipe",
             ges = "two_finger_swipe",
             overrides = {
@@ -1516,10 +1516,9 @@ function PageTextInfo:onTwoFingerSwipe(arg, ges)
         self:cycleFrontlight()
         return true
     elseif direction == "south" then
-        -- Two fingers down: show the Reading History Popup Table Plus window (data from wpm_stat_data)
-        -- The module name is the file name of the window source (without .lua)
-        pcall(require, "reading_history_popup_table_plus")
-        UIManager:broadcastEvent(Event:new("ShowReadingHistoryPopupTablePlusV1"))
+        -- Two fingers down: session map (session_book_map.lua). Its first view is the Reading History
+        -- Popup Table Plus, then the other views (sessions, pages and wpm from wpm_stat_data)
+        self:onShowSessionBookMap()
         return true
     end
     -- Other directions are not ours
@@ -2047,7 +2046,7 @@ function PageTextInfo:onToggleDotsAndBackground()
     return true
 end
 
--- Handle multiswipes: only "north east" is used, everything else is ignored
+-- Handle multiswipes: the ones below are ours, everything else is ignored
 function PageTextInfo:onMultiSwipe(arg, ges)
     if ges and ges.multiswipe_directions == "north east" then
         -- Open the fonts menu (change this to whatever action you want)
@@ -2067,6 +2066,10 @@ function PageTextInfo:onMultiSwipe(arg, ges)
     if ges and ges.multiswipe_directions == "west north" then
         -- Bottom margin only, the same as the margin adjustment gives (picture, preset, narrow preset "hidden")
         self:onAdjustBottomMargin()
+        return true
+    end
+    if ges and (ges.multiswipe_directions == "north south north" or ges.multiswipe_directions == "south north south") then
+        -- Free for the moment: they do nothing (and nothing else gets them)
         return true
     end
     if ges and ges.multiswipe_directions == "north south" then
@@ -2432,6 +2435,8 @@ require("font_selection_menu")(PageTextInfo)
 require("actions_menu")(PageTextInfo)
 require("top_reading_sessions")(PageTextInfo)
 require("highlight_translate_vocabulary_words")(PageTextInfo)
+require("session_book_map")(PageTextInfo)
+require("library_session_map")(PageTextInfo)
 
 function PageTextInfo:readSettingsFile()
     self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/pagetextinfo.lua")
