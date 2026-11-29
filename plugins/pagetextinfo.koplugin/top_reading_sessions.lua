@@ -1416,9 +1416,25 @@ end
 local function getSessionInfo()
     local ui = getReaderUI()
     local topbar = ui and ui.view and ui.view.topbar
-    if not topbar or not topbar.start_session_time then return nil end
-    local session = math.max(0, os.time() - topbar.start_session_time)
-    return session, session + (topbar.initial_total_time_book or 0)
+    if topbar and topbar.start_session_time then
+        local session = math.max(0, os.time() - topbar.start_session_time)
+        return session, session + (topbar.initial_total_time_book or 0)
+    end
+    -- No top bar (pdf and the other formats that are not epub): the session of the statistics plugin, and the time
+    -- of the book from its saved sessions plus this one
+    local stats = ui and ui.statistics
+    local start = stats and tonumber(stats.start_current_period)
+    if not start or start <= 0 then return nil end
+    local session = math.max(0, os.time() - start)
+    local id_book = tonumber(stats.id_curr_book)
+    local saved = 0
+    if id_book then
+        local rows = queryAll(string.format(
+            "SELECT COALESCE(SUM(duration), 0) FROM wpm_stat_data WHERE id_book = %d", id_book),
+            function(row) return tonumber(row[1]) or 0 end)
+        saved = rows and rows[1] or 0
+    end
+    return session, session + saved
 end
 
 -- ── Cards ────────────────────────────────────────────────────────────────────
@@ -2391,11 +2407,22 @@ local function buildBookCard(w_width, session, book)
         local topbar = ui and ui.view and ui.view.topbar
         local title = topbar and topbar.title or ""
         local file, words, pub
+        local series = topbar and topbar.series or ""
         if title ~= "" then
             file = ui.document and ui.document.file
             words = tonumber(topbar.total_words) or 0
             pub = tostring(topbar.pub_date or "")
-        else
+        elseif ui and ui.document then
+            -- No top bar (pdf and the other formats that are not epub): the metadata of the book. No words (only
+            -- crengine counts them); the year comes from calibre.lua below
+            local props = ui.doc_props or {}
+            file = ui.document.file
+            title = props.display_title or props.title or (file and file:match("([^/]+)$")) or ""
+            series = props.series or ""
+            if series ~= "" and props.series_index then series = series .. " #" .. tostring(props.series_index) end
+            words, pub = 0, ""
+        end
+        if title == "" then
             -- not reading (file manager): no book, no numbers
             return TextWidget:new{
                 text = _("Not reading"), face = getFace(FONT_BIG),
@@ -2431,7 +2458,7 @@ local function buildBookCard(w_width, session, book)
             text = cleanTopBarText(title), face = getFace(FONT_BIG - 2), bold = true,
             fgcolor = COLOR_TEXT, max_width = inner_w, ellipsis = true,
         }
-        local series = cleanTopBarText(topbar.series)
+        series = cleanTopBarText(series)
         if series ~= "" then
             vg[#vg + 1] = VerticalSpan:new{ width = SPACE.s }
             vg[#vg + 1] = TextWidget:new{

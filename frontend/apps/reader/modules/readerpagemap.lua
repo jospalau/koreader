@@ -594,7 +594,7 @@ Since stable page numbers can start anywhere on the screen, you can choose to di
                     self.page_labels_cache = nil
                     self.use_page_labels = not self.use_page_labels
                     self.ui.doc_settings:saveSetting("pagemap_use_page_labels", self.use_page_labels)
-                    self.ui.view.topbar:toggleBar()
+                    if self.ui.view.topbar then self.ui.view.topbar:toggleBar() end
 
                     UIManager:broadcastEvent(Event:new("UsePageLabelsUpdated"))
                     UIManager:setDirty(self.view.dialog, "partial")

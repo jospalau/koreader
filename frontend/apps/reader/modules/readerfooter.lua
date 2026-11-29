@@ -866,10 +866,12 @@ function ReaderFooter:unscheduleFooterAutoRefresh()
 end
 
 function ReaderFooter:shouldBeRepainted()
-    if self.ui and self.ui.document.file ~= "epub" then return true end
     -- Since self.autoRefreshFooter() repaints also the topbar
     -- Repaint also when topbar is active even if footer is not visible
-    if not self.view.footer_visible and not self.view.topbar.settings:isTrue("show_top_bar") then
+    -- (the topbar only exists for epub; for the other formats this is the stock check)
+    local topbar = self.view.topbar
+    local topbar_on = topbar and topbar.settings:isTrue("show_top_bar")
+    if not self.view.footer_visible and not topbar_on then
         return false
     end
 
@@ -1115,9 +1117,11 @@ function ReaderFooter:addToMainMenu(menu_items)
         text = _("Status bar"),
             enabled_func = function()
                 -- The font module is not loaded for pdfs in readerui.lua
-                if self.ui.font then
+                if self.ui.font and self.ui.view.topbar then
                     return self.ui.view.topbar.status_bar
                 end
+                -- No top bar (pdf, fb2, mobi...): the status bar menu is always usable
+                return true
             end,
         sub_item_table = sub_items,
     }
@@ -2689,7 +2693,7 @@ function ReaderFooter:TapFooter(ges)
 
     -- That means, we can still double tap the footer to toggle it
 
-    self.ui.view.topbar:toggleBar()
+    if self.ui.view.topbar then self.ui.view.topbar:toggleBar() end
     UIManager:setDirty(self.view.dialog, function()
         return self.view.currently_scrolling and "fast" or "ui"
     end)
@@ -2723,7 +2727,7 @@ function ReaderFooter:DoubleTapFooter(ges)
         self.ui.pagetextinfo:toggleHighlightAllWordsVocabulary(self.ui.gestures.ignore_hold_corners)
     end
 
-    self.ui.view.topbar:toggleBar()
+    if self.ui.view.topbar then self.ui.view.topbar:toggleBar() end
     UIManager:setDirty(self.view.dialog, function()
         return self.view.currently_scrolling and "fast" or "ui"
     end)
@@ -2786,7 +2790,7 @@ end
 function ReaderFooter:onToggleFooterMode()
     if self.ui and self.ui.bookends and self.ui.bookends.enabled then return end
     if self.has_no_mode and self.settings.disable_progress_bar then return end
-    if util.getFileNameSuffix(self.ui.document.file) == "epub"
+    if util.getFileNameSuffix(self.ui.document.file) == "epub" and self.ui.view.topbar
         and (self.settings.all_at_once or self.has_no_mode) then
        if self.mode >= 1 then
             --self.ui.view[4]:showTopBar()
@@ -2842,22 +2846,28 @@ function ReaderFooter:onToggleFooterMode()
 end
 
 function ReaderFooter:refresh(automatic)
-    if util.getFileNameSuffix(self.ui.document.file) ~= "epub" then return end
+    local topbar = self.ui.view.topbar
+    if util.getFileNameSuffix(self.ui.document.file) ~= "epub" or not topbar then
+        -- No top bar: plain footer repaint (stock behaviour), so mode changes are shown
+        self:onUpdateFooter(true, true)
+        self:rescheduleFooterAutoRefreshIfNeeded()
+        return true
+    end
     -- With the following two calls we will have fast or ui (depending if we are scrolling or not) refreshes when toggling the footer mode
     -- We can do the refreshes manually like in the previous commented block but the problem is that if we hide the footer toggling it, turn a page and show it toggling it
     -- it won't be properly formatted. We need to reconfigure the footer configuration manually like we are partially doing in the commented block code calling to self.footer_text:setText(text)
     -- There is a function updateFooterText() which will be doing it as a result of calling self:onUpdateFooter(true)
     -- This function will perform afterwards the other refresh needed
     self:onUpdateFooter(false)
-    if not automatic or self.view.topbar.settings:isTrue("show_top_bar") then
+    if not automatic or topbar.settings:isTrue("show_top_bar") then
         UIManager:setDirty(self.view.dialog, function()
             return self.view.currently_scrolling and "fast" or "ui",
-            Geom:new{ w = Screen:getWidth(), h = self.ui.view.topbar:getHeight(), y = 0}
+            Geom:new{ w = Screen:getWidth(), h = topbar:getHeight(), y = 0}
         end)
     end
     local footer_height = self:getHeight2()
-    local bottom_height = self.ui.view.topbar:getBottomHeight() > footer_height
-    and self.ui.view.topbar:getBottomHeight()
+    local bottom_height = topbar:getBottomHeight() > footer_height
+    and topbar:getBottomHeight()
     or footer_height
     UIManager:setDirty(self.view.dialog, function()
        return self.view.currently_scrolling and "fast" or "ui",

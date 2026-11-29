@@ -1355,7 +1355,7 @@ function ReaderStatistics:insertDBSessionStats()
     local args = {
         id_book, self.start_current_period, duration_raw, self._total_pages, wpm_session, self.devices[device],
         -- font of the configuration read the longest (the same one as xh_mm, cpl, lf); the one now set otherwise
-        typo.font or self.ui.document._document:getFontFace(), math.floor(self._total_words), math.floor(self._total_read_time),
+        typo.font or (self.ui.rolling and self.ui.document._document and self.ui.document._document:getFontFace()) or "", math.floor(self._total_words), math.floor(self._total_read_time),
         book_words, ref_total, ref_pages,
     }
     local n_args = 12
@@ -3604,7 +3604,7 @@ function ReaderStatistics:onPageUpdate(pageno)
 
     self:trackSessionRef()
 
-    if self:checkNewDay() then
+    if self:checkNewDay() and self.ui.view.topbar then
         self.ui.view.topbar:resetSession()
     end
 

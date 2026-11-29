@@ -185,7 +185,7 @@ if Device:hasFrontlight() then
     function DeviceListener:onToggleFrontlight()
         local powerd = Device:getPowerDevice()
         local new_text
-        local topbar = self.ui.view.topbar
+        local topbar = self.ui and self.ui.view and self.ui.view.topbar
         if powerd:isFrontlightOn() then
             new_text = _("Frontlight disabled.")
         else
@@ -194,11 +194,12 @@ if Device:hasFrontlight() then
         -- We defer displaying the Notification to PowerD, as the toggle may be a ramp, and we both want to make sure the refresh fencing won't affect it, and that we only display the Notification at the end...
         local notif_source = Notification.notify_source
 
+        -- With the top bar the state is shown there, so no notification; without it (not epub, file manager) we notify
+        local notif_cb
         if topbar then
-            local notif_cb = function()
-            end
+            notif_cb = function() end
         else
-            local notif_cb = function()
+            notif_cb = function()
                 Notification:notify(new_text, notif_source)
             end
         end
@@ -492,7 +493,7 @@ end
 function DeviceListener:onFullRefresh()
     if self.ui and self.ui.view then
         self.ui:handleEvent(Event:new("UpdateFooter", self.ui.view.footer_visible))
-        self.ui.view.topbar:toggleBar()
+        if self.ui.view.topbar then self.ui.view.topbar:toggleBar() end
     end
     if not require("apps/reader/readerui").instance then
         require("apps/filemanager/filemanager").instance.file_chooser:refreshPath()

@@ -1532,7 +1532,8 @@ function PageTextInfo:toggleHighlightAllWordsVocabulary(toggle)
         self:updateWordsVocabulary()
         self:updateNotes()
     end
-    self.view.topbar:toggleBar()
+    local tb = self.view and self.view.topbar
+    if tb then tb:toggleBar() end
     UIManager:setDirty(self.view.dialog, "ui")
     return true
 end
@@ -1802,9 +1803,9 @@ function PageTextInfo:toggleFullScreenRuledLines()
     local is_pdf = self.document and util.getFileNameSuffix(self.document.file) == "pdf"
     if is_pdf then return end
     if self.view.footer_visible then return end
-    if self.view.topbar.settings:isTrue("show_top_bar")
-    or (self.ui.bookends and self.ui.bookends.enabled) then
-        self.view.topbar:quickToggleOnOff(true)
+    local tb = self.view.topbar
+    if self.ui.bookends and ((tb and tb.settings:isTrue("show_top_bar")) or self.ui.bookends.enabled) then
+        if tb then tb:quickToggleOnOff(true) end
         -- local footer = self.ui.view.footer
         -- footer:applyFooterMode(footer.mode_list.off)
         -- self.ui.bookends.stock_bar_disabled = true

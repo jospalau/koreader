@@ -259,7 +259,7 @@ function ReadingHoursWindow:init()
         end
 
         local title_text = TextWidget:new{
-            text = ui.view.topbar.title,
+            text = (ui.view.topbar and ui.view.topbar.title) or (ui.document and ui.document.file and ui.document.file:match("([^/]+)$")) or "",
             face = Font:getFace("cfont", 18),
             bold = true,
         }

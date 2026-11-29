@@ -1287,11 +1287,13 @@ function ReaderView:onToggleHorizontalVertical()
     if rotation == 0 then -- PORTRAIT
         UIManager:broadcastEvent(Event:new("SetRotationMode", 1))
         UIManager:broadcastEvent(Event:new("GenerateCover", 1))
-        self.ui.rolling:onSetVisiblePages(2)
+        -- Only crengine has ui.rolling (not pdf, djvu, cbz)
+        if self.ui.rolling then self.ui.rolling:onSetVisiblePages(2) end
     elseif rotation == 1 then -- LANDSCAPE
         UIManager:broadcastEvent(Event:new("SetRotationMode", 0))
         UIManager:broadcastEvent(Event:new("GenerateCover", 0))
-        self.ui.rolling:onSetVisiblePages(1)
+        -- Only crengine has ui.rolling (not pdf, djvu, cbz)
+        if self.ui.rolling then self.ui.rolling:onSetVisiblePages(1) end
     end
     UIManager:setDirty(nil, "full")
     return
@@ -1867,8 +1869,15 @@ function ReaderView:getCurrentPageLineWordCounts()
             end
         end
     else
-        local page_boxes = self.document:getTextBoxes(self.ui:getCurrentPage())
-        if page_boxes and page_boxes[1][1].word then
+        -- pdf, djvu, cbz: while the document opens the page is still 0 (mupdf raises on it), and a scanned page
+        -- has no text: then there are no lines nor words
+        local page = self.ui:getCurrentPage()
+        local page_boxes
+        if page and page >= 1 then
+            local ok, boxes = pcall(self.document.getTextBoxes, self.document, page)
+            page_boxes = ok and boxes or nil
+        end
+        if page_boxes and page_boxes[1] and page_boxes[1][1] and page_boxes[1][1].word then
             lines_nb = #page_boxes
             for _, line in ipairs(page_boxes) do
                 if #line == 1 and line[1].word == "" then -- empty line

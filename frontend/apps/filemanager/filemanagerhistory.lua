@@ -585,7 +585,7 @@ function FileManagerHistory:onMultiSwipe(arg, ges_ev)
             _G.history_status_changed = false
         end
         self:onClose()
-        if require("apps/reader/readerui").instance then
+        if require("apps/reader/readerui").instance and self.ui.view and self.ui.view.topbar then
             self.ui.view.topbar:toggleBar()
             UIManager:setDirty(self.ui.view.topbar, "ui")
         -- else

@@ -121,12 +121,18 @@ function ShowOtherBooksAuthorWindow:init()
         local read_book = ""
         local ui = require("apps/reader/readerui").instance
         local user_duration_format = "modern"
-        read_book = ui.view.topbar.initial_total_time_book + (os.time() - ui.view.topbar.start_session_time)
-
-        local percentage_read = ui.view.footer.pageno / ui.view.footer.pages
-        local Math = require("optmath")
-        local words_read = Math.round(ui.view.topbar.total_words * percentage_read)
-        local wpm =  math.floor(words_read / (read_book/60))
+        -- Without the top bar (no book open, or not an epub) there is no session time / words
+        local topbar = ui and ui.view and ui.view.topbar
+        local wpm = 0
+        if topbar then
+            read_book = topbar.initial_total_time_book + (os.time() - topbar.start_session_time)
+            local percentage_read = ui.view.footer.pageno / ui.view.footer.pages
+            local Math = require("optmath")
+            local words_read = Math.round(topbar.total_words * percentage_read)
+            wpm = read_book > 0 and math.floor(words_read / (read_book/60)) or 0
+        else
+            read_book = 0
+        end
         read_book = read_book > 86400 and math.floor(read_book/60/60/24 * 100)/100 .. "d" or datetime.secondsToClockDuration(user_duration_format, read_book, false)
 
         current_author = current_author and current_author:gsub("^%s*(.-),%s*(.+)%s*$", "%2 %1") or current_author

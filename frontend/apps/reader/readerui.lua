@@ -472,8 +472,10 @@ function ReaderUI:init()
 
     -- koreader plugins
     for _, plugin_module in ipairs(PluginLoader:loadPlugins()) do
-        if plugin_module.name == "statistics" and util.getFileNameSuffix(self.document.file) == "pdf" then goto continue end
-        if plugin_module.name == "readingruler" and util.getFileNameSuffix(self.document.file) == "pdf" then goto continue end
+        -- The reading ruler is skipped for every page based document (pdf/PDF, djvu, cbz, xps...).
+        -- Statistics load for every document: in page based ones there are no words (WPM 0) nor reference pages.
+        if plugin_module.name == "readingruler"
+            and self.document.info and self.document.info.has_pages then goto continue end
         local ok, plugin_or_err = PluginLoader:createPluginInstance(
             plugin_module,
             {
@@ -862,7 +864,7 @@ function ReaderUI:doShowReader(file, provider, seamless)
     local document = DocumentRegistry:openDocument(file, provider)
     if not document then
         UIManager:show(InfoMessage:new{
-            text = _(debug.traceback(co, err, 1))
+            text = _("No reader engine for this file or invalid file.")
         })
         self:showFileManager(file)
         return
