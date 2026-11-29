@@ -2628,26 +2628,61 @@ function SessionBookMap:prepareData()
     local nb_pages = self.ui.document:getPageCount()
     self.nb_pages = nb_pages
     self.current_pages = {}
-    local function addLayoutPage(page, total)
-        if page and total and total > 0 then
-            local first, last = layoutToRef(page, total, ref_total)
+    local stats = self.ui.statistics
+
+    -- Stable (reference) pages of the reader now, the same ones the saved sessions use (ref_start, ref_end), put on
+    -- the reference total in use if the reader has another one now; nil when the session has no reference pages
+    local function stableRef(ref)
+        ref = tonumber(ref)
+        if not ref then return nil end
+        local now_total
+        pcall(function() now_total = tonumber(self.ui.pagemap:getLastPageLabel(true)) end)
+        if now_total and now_total > 0 and now_total ~= ref_total then
+            ref = math.floor((ref - 1) * ref_total / now_total) + 1
+        end
+        return math.max(1, math.min(ref_total, math.floor(ref)))
+    end
+    local cur_stable
+    if stats and stats.getCurrentRefPage then
+        local ok, r = pcall(stats.getCurrentRefPage, stats)
+        if ok then cur_stable = stableRef(r) end
+    end
+
+    if cur_stable then
+        -- From the stable page where the session started (the same start insertDBSessionStats saves as ref_start)
+        -- to the one now, and only once a page has really been read in the session: just opened, nothing
+        local read_any = stats and (tonumber(stats._total_pages) or 0) > 0
+        local start = stats and stableRef(stats._session_start_ref or stats._pending_start_ref)
+        if read_any and start then
+            local first, last = math.min(start, cur_stable), math.max(start, cur_stable)
             for p = first, last do self.current_pages[p] = true end
         end
-    end
-    for _, item in ipairs(data.current_db_pages or {}) do
-        addLayoutPage(item[1], item[2])
-    end
-    local stats = self.ui.statistics
-    if stats and type(stats.page_stat) == "table" then
-        for page in pairs(stats.page_stat) do
-            addLayoutPage(tonumber(page), nb_pages)
+        self.cur_ref_page = cur_stable
+    else
+        -- No reference pages: screen pages put on the reference scale (approximate), only the ones really read
+        -- (with time); the pages passed while the book opens have none
+        local function addLayoutPage(page, total)
+            if page and total and total > 0 then
+                local first, last = layoutToRef(page, total, ref_total)
+                for p = first, last do self.current_pages[p] = true end
+            end
         end
+        for _, item in ipairs(data.current_db_pages or {}) do
+            addLayoutPage(item[1], item[2])
+        end
+        if stats and type(stats.page_stat) == "table" then
+            for page, list in pairs(stats.page_stat) do
+                local read = false
+                for _, tuple in ipairs(list) do
+                    if (tonumber(tuple[2]) or 0) > 0 then read = true break end
+                end
+                if read then addLayoutPage(tonumber(page), nb_pages) end
+            end
+        end
+        local cur_page = self.ui:getCurrentPage()
+        self.cur_ref_page = (layoutToRef(cur_page, nb_pages, ref_total))
     end
     self.nb_current = util.tableSize(self.current_pages)
-
-    -- Current position
-    local cur_page = self.ui:getCurrentPage()
-    self.cur_ref_page = (layoutToRef(cur_page, nb_pages, ref_total))
 
     -- TOC, in reference pages
     self.ui.toc:fillToc()
