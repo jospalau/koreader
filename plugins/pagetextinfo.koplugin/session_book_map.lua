@@ -107,6 +107,68 @@ local function layoutToRef(page, nb_pages, ref_total)
     return first, last
 end
 
+-- ===== Chapter cache =====
+-- Outside the reader there is no document, so no TOC. The reader saves the chapters of each book
+-- here (settings/session_map_toc.lua) when the session map is opened and when the book is closed,
+-- and the map opened from the file manager reads them back. Each chapter is kept as a share of the
+-- book (0..1), so it is put on whatever reference total the sessions use.
+-- Entries are keyed by the partial MD5 of the book, and also by "id:<id in statistics.sqlite3>".
+local TocCache = { file = DataStorage:getSettingsDir() .. "/session_map_toc.lua" }
+
+function TocCache.open()
+    if not TocCache.settings then
+        TocCache.settings = require("luasettings"):open(TocCache.file)
+    end
+    return TocCache.settings
+end
+
+function TocCache.get(md5, id_book)
+    local ok, entry = pcall(function()
+        local st = TocCache.open()
+        return (md5 and st:readSetting(md5)) or (id_book and st:readSetting("id:" .. id_book))
+    end)
+    if ok and type(entry) == "table" and type(entry.items) == "table" then return entry end
+end
+
+-- True when this book has no entry yet
+function TocCache.missing(ui)
+    local md5 = ui.doc_settings and ui.doc_settings:readSetting("partial_md5_checksum")
+    local id = ui.statistics and ui.statistics.id_curr_book
+    return TocCache.get(md5, id) == nil
+end
+
+-- Saves the TOC of the open book. `fill`: false to skip it when the TOC was not built yet (closing
+-- the book should stay fast); it is then built only if the book has no entry at all.
+function TocCache.save(ui, fill)
+    if not (ui and ui.document and ui.toc) then return end
+    local ok, err = pcall(function()
+        if not ui.toc.toc then
+            if fill == false and not TocCache.missing(ui) then return end
+            ui.toc:fillToc()
+        end
+        local nb_pages = ui.document:getPageCount()
+        if not nb_pages or nb_pages <= 0 then return end
+        local items = {}
+        for _, item in ipairs(ui.toc.toc or {}) do
+            if item.page and item.depth then
+                table.insert(items, {
+                    title = ui.toc:cleanUpTocTitle(item.title, true),
+                    pos = (item.page - 1) / nb_pages,
+                    depth = item.depth,
+                })
+            end
+        end
+        local entry = { items = items, depth = ui.toc.toc_depth or 0, saved = os.time() }
+        local st = TocCache.open()
+        local md5 = ui.doc_settings and ui.doc_settings:readSetting("partial_md5_checksum")
+        local id = ui.statistics and ui.statistics.id_curr_book
+        if md5 then st:saveSetting(md5, entry) end
+        if id then st:saveSetting("id:" .. id, entry) end
+        st:flush()
+    end)
+    if not ok then logger.warn("SessionBookMap: could not save the chapters:", err) end
+end
+
 -- Reference pages read in a session: ref_start is the page where the session started (it is read
 -- in the session, at least its end), ref_end the page where it finished: ref_start .. ref_end.
 -- A page shared by 2 sessions in a row gets the color of the latest one.
@@ -181,6 +243,13 @@ local function loadData(ui)
                 legibility = tonumber(res[11][i]),
             })
         end
+        -- MD5 of the book (to find its chapters in the cache when it is not open)
+        pcall(function()
+            local st = conn:prepare("SELECT md5 FROM book WHERE id = ?;")
+            local r = st:reset():bind(id_book):resultset("i")
+            st:close()
+            if r and r[1] and r[1][1] then data.md5 = tostring(r[1][1]) end
+        end)
         -- Pages of the session in progress already flushed to page_stat_data
         -- (layout pages, with the number of pages they had when they were read)
         data.current_db_pages = {}
@@ -1176,7 +1245,15 @@ function SessionBookMap:init()
 
     self.summary_frame = summary_frame
 
-    self.max_toc_depth = self.ui.toc and self.ui.toc.toc_depth or 0
+    if self.ui.toc then
+        self.max_toc_depth = self.ui.toc.toc_depth or 0
+    else
+        -- Not open: the deepest level of the saved chapters
+        self.max_toc_depth = 0
+        for _, item in ipairs(self.toc or {}) do
+            if item.depth > self.max_toc_depth then self.max_toc_depth = item.depth end
+        end
+    end
     -- A book that is not open (from the library map): no book map view, it needs the document
     self.views_list = self:getViewsList()
     self.toc_depth = math.min(self.max_toc_depth, 2)
@@ -1210,7 +1287,9 @@ local VIEWS_NO_DOC = { "table", "grid", "list", "speed", "progress", "hours", "f
 
 -- The views of this map: all of them, or all but the book map when the book is not open
 function SessionBookMap:getViewsList()
-    return self.ui.document and VIEWS or VIEWS_NO_DOC
+    -- The book map view only needs the chapters: without the document, it is shown when they were saved
+    if self.ui.document or #(self.toc or {}) > 0 then return VIEWS end
+    return VIEWS_NO_DOC
 end
 local VIEW_TITLES = {
     table = "Reading history",
@@ -2033,7 +2112,9 @@ local ReadingStatsTable = (function()
     end
 
     function ReadingStatsTable:buildContent()
-        if self.stats_plugin then
+        -- save the session in progress once (the content can be rebuilt to fit the screen)
+        if self.stats_plugin and not self._db_saved then
+            self._db_saved = true
             self.stats_plugin:insertDB()
         end
 
@@ -2091,14 +2172,16 @@ local ReadingStatsTable = (function()
         local display_stats = all_stats
 
         local total_rows = #display_stats
-        local total_pages = math.max(1, math.ceil(total_rows / ROWS_PER_PAGE))
-        local has_pagination = total_rows > ROWS_PER_PAGE
+        -- rows per page: at most ROWS_PER_PAGE, fewer when they do not fit on the screen (see below)
+        local rows_per_page = self.rows_per_page or ROWS_PER_PAGE
+        local total_pages = math.max(1, math.ceil(total_rows / rows_per_page))
+        local has_pagination = total_rows > rows_per_page
 
         if _current_page > total_pages then _current_page = total_pages end
         if _current_page < 1 then _current_page = 1 end
 
-        local page_start = (_current_page - 1) * ROWS_PER_PAGE + 1
-        local page_end   = math.min(page_start + ROWS_PER_PAGE - 1, total_rows)
+        local page_start = (_current_page - 1) * rows_per_page + 1
+        local page_end   = math.min(page_start + rows_per_page - 1, total_rows)
         local stats_data = {}
         for i = page_start, page_end do
             table.insert(stats_data, display_stats[i])
@@ -2280,6 +2363,20 @@ local ReadingStatsTable = (function()
 
         self._popup_bottom_y = current_y + bottom_line:getSize().h
 
+        -- Taller than the screen: the summary and the page bar would be cut off at the bottom. Fewer
+        -- rows per page, so everything fits (the pages are then turned with the page bar or with
+        -- two fingers left / right), and build again.
+        local excess = self._popup_bottom_y - self.screen_h
+        if excess > 0 and rows_per_page > 1 and #stats_data > 0 then
+            local row_h = math.max(1, rows_frame:getSize().h / #stats_data)
+            local fewer = math.max(1, math.ceil(excess / row_h))
+            -- the first row shown stays on the new page
+            local first_row = page_start
+            self.rows_per_page = math.max(1, rows_per_page - fewer)
+            _current_page = math.floor((first_row - 1) / self.rows_per_page) + 1
+            return self:buildContent()
+        end
+
         self.popup_frame = FrameContainer:new{
             background = Blitbuffer.COLOR_WHITE,
             bordersize = 0,
@@ -2364,16 +2461,12 @@ function SessionBookMap:showTable(target_page)
         self.history_table:goToPage(target_page)
     end
     self.view_widget = nil
-    self[1] = FrameContainer:new{
-        width = self.dimen.w,
-        height = self.dimen.h,
-        padding = 0,
-        margin = 0,
-        bordersize = 0,
-        background = Blitbuffer.COLOR_WHITE,
-        self.history_table.popup_frame,
-    }
-    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    -- Only as tall as its content, at the top: the page of the book (or the file manager) stays
+    -- visible below it, so this map does not cover the whole screen while the table is shown
+    self.covers_fullscreen = false
+    self[1] = self.history_table.popup_frame
+    -- "all": what is below is repainted too (the page changes the height of the table)
+    UIManager:setDirty("all", "ui", self.dimen)
     return true
 end
 
@@ -2414,6 +2507,8 @@ function SessionBookMap:refreshView()
         })
         self.view_mode = "grid" -- table not available: go on with the grid
     end
+    -- The other views cover the whole screen
+    self.covers_fullscreen = true
     self.title_bar:setTitle(VIEW_TITLES[self.view_mode], true)
     local class = VIEW_CLASSES[self.view_mode]
     if class then
@@ -2511,7 +2606,21 @@ function SessionBookMap:prepareData()
         self.nb_current = 0
         local last = data.sessions[#data.sessions]
         self.cur_ref_page = last and last.last_page or 1
+        -- Chapters: the ones the reader saved for this book (nothing if it was never opened since)
         self.toc = {}
+        local seq = {}
+        for _, item in ipairs(self.cached_toc and self.cached_toc.items or {}) do
+            local pos = tonumber(item.pos)
+            if pos and item.depth then
+                seq[item.depth] = (seq[item.depth] or 0) + 1
+                table.insert(self.toc, {
+                    title = item.title or "",
+                    page = math.max(1, math.min(ref_total, math.floor(pos * ref_total) + 1)),
+                    depth = item.depth,
+                    seq_in_level = seq[item.depth],
+                })
+            end
+        end
         return
     end
 
@@ -2828,6 +2937,9 @@ end
 -- in every view. In the book map, up / down = smaller / bigger page slots. Nothing below gets them.
 function SessionBookMap:onTwoFingerSwipe(_, ges)
     local direction = ges.direction
+    -- A slightly slanted swipe ("northwest", "southeast"...) counts as left / right
+    if direction == "northwest" or direction == "southwest" then direction = "west" end
+    if direction == "northeast" or direction == "southeast" then direction = "east" end
     if direction == "west" then
         return self:onScrollPageDown()
     elseif direction == "east" then
@@ -2896,9 +3008,9 @@ function SessionBookMap:onMultiSwipe()
     return true
 end
 
+-- Closes with a plain "ui" refresh (no black flash), as it was before the table was embedded
 function SessionBookMap:onClose()
-    UIManager:close(self)
-    UIManager:setDirty(self.ui.dialog, "full")
+    UIManager:close(self, "ui", self.dimen)
     return true
 end
 
@@ -2911,10 +3023,17 @@ function SessionBookMap.show(ui, opts)
         UIManager:show(InfoMessage:new{ text = err, timeout = 3 })
         return
     end
+    local cached_toc
+    if ui.document then
+        TocCache.save(ui) -- keep the chapters for when the map is opened from the file manager
+    else
+        cached_toc = TocCache.get(data.md5, ui.statistics and ui.statistics.id_curr_book)
+    end
     UIManager:show(SessionBookMap:new{
         ui = ui,
         data = data,
         session_wpm = opts.session_wpm,
+        cached_toc = cached_toc,
     })
 end
 
@@ -2949,6 +3068,12 @@ return function(PageTextInfo)
             UIManager:show(InfoMessage:new{ text = "Session map error:\n" .. tostring(err):sub(1, 600) })
         end
         return true
+    end
+
+    -- Saves the chapters of the open book for the map of the file manager. Called from onCloseDocument
+    -- in main.lua: cheap when the TOC is already built; otherwise it is built only once per book.
+    function PageTextInfo:saveSessionMapToc()
+        TocCache.save(self.ui, false)
     end
 
     -- Session map of any book, by its id in the statistics database (the book does not need to be open)
