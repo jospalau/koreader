@@ -2075,12 +2075,14 @@ function TopBar:onFrontlightStateChanged()
         -- local Screen = require("device").screen
         -- self:paintTo(Screen.bb, 0, 0)
         -- UIManager:setDirty(self, "ui")
-        UIManager:widgetRepaint(self, 0, 0)
-        UIManager:setDirty(self, function()
+        -- Repaint the whole reader in those areas (page + bar), not the bar alone on top of what was on
+        -- screen: painting only the bar left the old light level under the new one ("2" over "1")
+        -- UIManager:widgetRepaint(self, 0, 0)
+        UIManager:setDirty(self.view.dialog, function()
             return "ui",
             Geom:new{ w = Screen:getWidth(), h = self:getHeight(), y = 0}
         end)
-        UIManager:setDirty(self, function()
+        UIManager:setDirty(self.view.dialog, function()
             return "ui",
             Geom:new{ w = Screen:getWidth(),
             h = self:getBottomHeight(),
