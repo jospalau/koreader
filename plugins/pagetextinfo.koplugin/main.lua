@@ -2606,7 +2606,16 @@ function PageTextInfo:getPictureBottomMargin()
     if custombg.getBottomMode then
         local ok, mode = pcall(custombg.getBottomMode, custombg)
         if ok and mode ~= nil then
-            if not self.bottom_picture_px then pcall(self.buildBottomHero, self, mode) end
+            -- The hero is built here only once per mode: if it cannot be built for this book (no cover, no
+            -- hero), it is not tried again on every call (the top bar indicator asks on every page turn, and a
+            -- failed build each time made the page turn slower). onPageUpdate keeps trying with its own calls,
+            -- and when one works bottom_picture_px is set and this is not needed any more
+            if not self.bottom_picture_px and self._bottom_hero_failed_mode ~= mode then
+                local ok_build, built = pcall(self.buildBottomHero, self, mode)
+                if not (ok_build and built) then
+                    self._bottom_hero_failed_mode = mode
+                end
+            end
             if self.bottom_picture_px then
                 return self:pxToBottomMargin(self.bottom_picture_px) + PageTextInfo.picture_bottom_air
             end

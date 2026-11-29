@@ -2461,12 +2461,14 @@ function TopBar:toggleBar(light_on)
             self.main_progress_bar.bordercolor = Blitbuffer.COLOR_BLACK
             self.main_progress_bar.bordersize = Screen:scaleBySize(1)
         end
-        local time_spent_book = nil
-        if self.ui.statistics and self.ui.statistics.id_curr_book then
-            time_spent_book = self.ui.statistics:getBookStat(self.ui.statistics.id_curr_book)
-        end
-
-        if time_spent_book == nil then
+        -- Before: getBookStat(id_curr_book) here, several SQLite queries on every page turn, and its result was
+        -- only checked against nil (what is shown is the pages left of the chapter, already in "left").
+        -- Now only whether the book is in the statistics, with no query
+        -- local time_spent_book = nil
+        -- if self.ui.statistics and self.ui.statistics.id_curr_book then
+        --     time_spent_book = self.ui.statistics:getBookStat(self.ui.statistics.id_curr_book)
+        -- end
+        if not (self.ui.statistics and self.ui.statistics.id_curr_book) then
             self.main_progress_bar.time_spent_book = ""
         else
             -- self.main_progress_bar.time_spent_book = time_spent_book[4][2]
@@ -2653,7 +2655,17 @@ function TopBar:toggleBar(light_on)
                 self.current_page_text:setText(("%d"):format(self.view.footer.pageno))
             end
 
-            local today_duration, __ = self:getTodayBookStats()
+            -- Before: getTodayBookStats() here, a SQLite query on every page turn. What is saved for today only
+            -- changes between sessions (the session in progress is added below with start_session_time), so it
+            -- is read once per session and day: again after a resume / new session (start_session_time changes)
+            -- or after midnight (the date changes)
+            -- local today_duration, __ = self:getTodayBookStats()
+            local cache_key = os.date("%Y-%m-%d") .. "|" .. tostring(self.start_session_time)
+            if self._today_stats_key ~= cache_key then
+                self._today_stats_duration = self:getTodayBookStats()
+                self._today_stats_key = cache_key
+            end
+            local today_duration = self._today_stats_duration
             today_duration = today_duration + os.time() - self.start_session_time
             local today_duration_number = math.ceil(today_duration / 60)
             local text = (self.daily_time_goal - today_duration_number) .. "m"
