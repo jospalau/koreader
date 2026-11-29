@@ -86,6 +86,22 @@ local Screen = Device.screen
 
 local BookMapRow = BookMapWidget.BookMapRow
 
+-- ===== Debug timing =====
+-- true: print (stdout, so also crash.log) how long each step of opening the map takes:
+-- the data check, the table (save of the session, queries, layout) and the other views (TOC, header...)
+local DEBUG_TIMES = false
+
+local UITime = require("ui/time")
+
+-- Starts a timer; call the returned function with a label to print the ms since the start
+local function debugTimer()
+    if not DEBUG_TIMES then return function() end end
+    local start = UITime.now()
+    return function(label)
+        print(string.format("SessionBookMap: %s %.1f ms", label, UITime.to_ms(UITime.since(start))))
+    end
+end
+
 -- ===== Helpers =====
 
 local function formatDuration(secs)
@@ -1226,7 +1242,34 @@ function SessionBookMap:init()
         }
     end
 
+    -- It always opens on the reading history table, which needs nothing of the other views. Those (the TOC of the
+    -- book, the sessions on the reference pages, the header, the title bar...) are made by ensureMapReady() the
+    -- first time another view is shown, so the first screen does not wait for them.
+    -- Before, all of it was made here, before the table: fillToc() alone is slow the first time on an EPUB
+    self.view_mode = "table"
+    self:refreshView()
+end
+
+-- Everything the views other than the table need. Made once, the first time one of them is shown
+-- (or the views list is needed to swipe to one). Returns false when it could not be made: the error is
+-- shown on the screen (as SessionBookMap.show does) and the map stays on the table
+function SessionBookMap:ensureMapReady()
+    if self.map_ready then return true end
+    local ok, err = xpcall(function() self:buildMapViews() end, debug and debug.traceback or tostring)
+    if not ok then
+        logger.warn("SessionBookMap error:", err)
+        UIManager:show(InfoMessage:new{ text = "Session map error:\n" .. tostring(err):sub(1, 600) })
+        return false
+    end
+    self.map_ready = true
+    return true
+end
+
+function SessionBookMap:buildMapViews()
+    local t = debugTimer()
+
     self:prepareData()
+    t("prepareData (sessions, TOC)")
 
     self.scrollbar_width = ScrollableContainer:getScrollbarWidth()
     self.row_width = self.dimen.w - self.scrollbar_width
@@ -1273,10 +1316,14 @@ function SessionBookMap:init()
     self.views_list = self:getViewsList()
     self.toc_depth = math.min(self.max_toc_depth, 2)
     self.pages_per_row = nil -- fit to the screen on first update()
-    -- "grid": calendar-like grid, one square per reference page. "map": book map rows.
-    -- Always open on the reading history table (the first view)
-    self.view_mode = "table"
-    self:refreshView()
+    t("other views ready (prepareData, header, title bar)")
+
+    -- Keep the chapters for when the map is opened from the file manager (written only when they changed).
+    -- Before it was scheduled when the map was shown, so it built the TOC 1 s after the table appeared;
+    -- now the TOC is already built here. Closing the book saves them too (saveSessionMapToc)
+    if self.ui.document then
+        UIManager:scheduleIn(1, function() TocCache.save(self.ui, nil, true) end)
+    end
 end
 
 function SessionBookMap:buildFrame(content)
@@ -1596,10 +1643,16 @@ local ReadingStatsTable = (function()
     end
 
     -- Stored sessions of the book, oldest first.
-    local function loadSessions(book_id, days)
+    -- shared: an open connection to use (loadData opens one for all the queries of the table); without it
+    -- each function opens and closes its own, as before
+    local function loadSessions(book_id, days, shared)
         if not book_id or not days or days <= 0 then return {} end
-        local ok_open, conn = pcall(getDB)
-        if not ok_open or not conn then return {} end
+        local conn = shared
+        if not conn then
+            local ok_open
+            ok_open, conn = pcall(getDB)
+            if not ok_open or not conn then return {} end
+        end
 
         local sessions = {}
         local ok = pcall(function()
@@ -1654,7 +1707,7 @@ local ReadingStatsTable = (function()
                 })
             end
         end)
-        conn:close()
+        if not shared then conn:close() end
         if not ok then return {} end
         return sessions
     end
@@ -1708,10 +1761,14 @@ local ReadingStatsTable = (function()
         return out
     end
 
-    local function getTotalDaysRead(book_id)
+    local function getTotalDaysRead(book_id, shared)
         if not book_id then return 0 end
-        local ok_open, conn = pcall(getDB)
-        if not ok_open or not conn then return 0 end
+        local conn = shared
+        if not conn then
+            local ok_open
+            ok_open, conn = pcall(getDB)
+            if not ok_open or not conn then return 0 end
+        end
         local value = 0
         pcall(function()
             local result = conn:rowexec(string.format([[
@@ -1721,15 +1778,19 @@ local ReadingStatsTable = (function()
             ]], book_id))
             value = tonumber(result) or 0
         end)
-        conn:close()
+        if not shared then conn:close() end
         return value
     end
 
     -- Sum of the counted reading time (read_secs) of every stored session of the book.
-    local function getActualReadingTotal(book_id)
+    local function getActualReadingTotal(book_id, shared)
         if not book_id then return 0 end
-        local ok_open, conn = pcall(getDB)
-        if not ok_open or not conn then return 0 end
+        local conn = shared
+        if not conn then
+            local ok_open
+            ok_open, conn = pcall(getDB)
+            if not ok_open or not conn then return 0 end
+        end
         local value = 0
         pcall(function()
             local cols = getTableColumns(conn, "wpm_stat_data")
@@ -1741,16 +1802,20 @@ local ReadingStatsTable = (function()
             ]], book_id))
             value = tonumber(result) or 0
         end)
-        conn:close()
+        if not shared then conn:close() end
         return value
     end
 
     -- Time of the session in progress already flushed to the database. Read from page_stat_data
     -- (this book only): the page_stat view expands every row of every book, which is slow.
-    local function getCurrentSessionDuration(book_id, start_current_period)
+    local function getCurrentSessionDuration(book_id, start_current_period, shared)
         if not book_id or not start_current_period then return 0 end
-        local ok_open, conn = pcall(getDB)
-        if not ok_open or not conn then return 0 end
+        local conn = shared
+        if not conn then
+            local ok_open
+            ok_open, conn = pcall(getDB)
+            if not ok_open or not conn then return 0 end
+        end
 
         local current_duration
         pcall(function()
@@ -1760,7 +1825,7 @@ local ReadingStatsTable = (function()
                 WHERE id_book = %d AND start_time >= %d;
             ]], book_id, start_current_period))
         end)
-        conn:close()
+        if not shared then conn:close() end
 
         if current_duration == nil then
             current_duration = 0
@@ -2129,20 +2194,27 @@ local ReadingStatsTable = (function()
     -- Everything the table shows from the database, read once per table: turning the pages of the
     -- table or rebuilding it to fit the screen only lays it out again
     function ReadingStatsTable:loadData()
+        local t = debugTimer()
         -- save the session in progress first, so the database has it
         if self.stats_plugin then
             self.stats_plugin:insertDB()
         end
+        t("table: insertDB (save the session in progress)")
+
+        -- One connection for every query of the table (before: one per query, 4 opens and closes)
+        local ok_open, conn = pcall(getDB)
+        if not ok_open then conn = nil end -- then each query opens its own, as before
 
         local book_id = self.stats_plugin and self.stats_plugin.id_curr_book
-        local session_stats = loadSessions(book_id, 365)
+        local session_stats = loadSessions(book_id, 365, conn)
         local daily_stats = buildDailyStats(session_stats)
 
         -- the session in progress is not stored in wpm_stat_data yet: add it to today and the book totals
         -- (unless a row for it is already there, so it is never counted twice)
         local session_duration = getCurrentSessionDuration(
             book_id,
-            self.stats_plugin and self.stats_plugin.start_current_period
+            self.stats_plugin and self.stats_plugin.start_current_period,
+            conn
         )
         if self.stats_plugin and self.stats_plugin.page_start_time then
             local live_seconds = os.time() - self.stats_plugin.page_start_time
@@ -2179,17 +2251,20 @@ local ReadingStatsTable = (function()
             end
         end
 
-        local actual_book_time = getActualReadingTotal(book_id)
+        local actual_book_time = getActualReadingTotal(book_id, conn)
         if add_session then
             actual_book_time = actual_book_time + session_duration
         end
+        local days_read = getTotalDaysRead(book_id, conn)
+        if conn then pcall(conn.close, conn) end
+        t("table: queries")
 
         self._data = {
             session_stats = session_stats,
             daily_stats = daily_stats,
             session_duration = session_duration,
             actual_book_time = actual_book_time,
-            days_read = getTotalDaysRead(book_id),
+            days_read = days_read,
             book_title = getBookTitle(self.ui),
             book_author = getBookAuthor(self.ui),
         }
@@ -2197,6 +2272,7 @@ local ReadingStatsTable = (function()
 
     function ReadingStatsTable:buildContent()
         if not self._data then self:loadData() end
+        local t = debugTimer()
         local d = self._data
         local session_stats = d.session_stats
         local daily_stats = d.daily_stats
@@ -2409,6 +2485,7 @@ local ReadingStatsTable = (function()
             local first_row = page_start
             self.rows_per_page = math.max(1, rows_per_page - fewer)
             _current_page = math.floor((first_row - 1) / self.rows_per_page) + 1
+            t("table: layout too tall, built again with " .. self.rows_per_page .. " rows")
             return self:buildContent()
         end
 
@@ -2422,6 +2499,7 @@ local ReadingStatsTable = (function()
         }
 
         self[1] = self.popup_frame
+        t("table: layout")
     end
 
     function ReadingStatsTable:onShow()
@@ -2541,6 +2619,17 @@ function SessionBookMap:refreshView()
         })
         self.view_mode = "grid" -- table not available: go on with the grid
     end
+    -- The other views: made the first time one is shown
+    if not self:ensureMapReady() then
+        if self.view_mode ~= "table" and self.history_table then
+            self.view_mode = "table"
+            return self:showTable()
+        end
+        -- neither the table nor the other views: only when opening (the table failed in init()), and the
+        -- xpcall of onShowSessionBookMap shows it
+        error("the session map could not be built", 0)
+    end
+    local t = debugTimer()
     -- The other views cover the whole screen
     self.covers_fullscreen = true
     self.title_bar:setTitle(VIEW_TITLES[self.view_mode], true)
@@ -2557,6 +2646,23 @@ function SessionBookMap:refreshView()
         self.view_widget = nil
         self:buildFrame(self.cropping_widget)
         self:update()
+    end
+    t("view " .. self.view_mode .. " built")
+end
+
+-- Debug timing: the paint of the map. The first one also prints the time from the start of show() until
+-- the paint is over, so what happens between show() and the screen (UIManager, the repaint of what is below
+-- with "all") is measured too
+function SessionBookMap:paintTo(bb, x, y)
+    if not DEBUG_TIMES then return InputContainer.paintTo(self, bb, x, y) end
+    local start = UITime.now()
+    InputContainer.paintTo(self, bb, x, y)
+    print(string.format("SessionBookMap: paint (%s) %.1f ms", self.view_mode,
+        UITime.to_ms(UITime.since(start))))
+    if self._show_start then
+        print(string.format("SessionBookMap: from show() to the end of the first paint %.1f ms",
+            UITime.to_ms(UITime.since(self._show_start))))
+        self._show_start = nil
     end
 end
 
@@ -2581,6 +2687,7 @@ end
 
 -- Menu icon: next view (grid -> list -> speed -> progress -> hours -> fonts -> map -> grid)
 function SessionBookMap:toggleView()
+    if not self:ensureMapReady() then return end -- views_list
     self:setView(nextIn(self.views_list, self.view_mode))
 end
 
@@ -2991,8 +3098,10 @@ function SessionBookMap:onSwipe(_, ges)
     -- One finger: left / right = next / previous view, up = next screen (next table page, next
     -- part of the map...), down = close. Two fingers left / right turn the screens.
     if direction == "west" then
+        if not self:ensureMapReady() then return true end -- views_list
         self:setView(nextIn(self.views_list, self.view_mode))
     elseif direction == "east" then
+        if not self:ensureMapReady() then return true end -- views_list
         self:setView(prevIn(self.views_list, self.view_mode))
     elseif direction == "north" then
         return self:onScrollPageDown()
@@ -3087,25 +3196,27 @@ end
 
 function SessionBookMap.show(ui, opts)
     opts = opts or {}
+    local t = debugTimer()
     local data, err = loadData(ui)
     if not data then
         UIManager:show(InfoMessage:new{ text = err, timeout = 3 })
         return
     end
+    t("data check (loadData)")
     local cached_toc
-    if ui.document then
-        -- Keep the chapters for when the map is opened from the file manager: after the map is on
-        -- screen, so it does not delay it (and written only when they changed)
-        UIManager:scheduleIn(1, function() TocCache.save(ui, nil, true) end)
-    else
+    if not ui.document then
         cached_toc = TocCache.get(data.md5, ui.statistics and ui.statistics.id_curr_book)
     end
-    UIManager:show(SessionBookMap:new{
+    -- (with the book open the chapters are saved by ensureMapReady(), once the TOC is built)
+    local map = SessionBookMap:new{
         ui = ui,
         data = data,
         session_wpm = opts.session_wpm,
         cached_toc = cached_toc,
-    })
+    }
+    t("first screen built (table)")
+    if DEBUG_TIMES then map._show_start = UITime.now() end
+    UIManager:show(map)
 end
 
 -- The session map of a book that is not open (from the library map in the file manager): a small
@@ -3125,14 +3236,17 @@ end
 return function(PageTextInfo)
     function PageTextInfo:onShowSessionBookMap()
         if not (self.ui and self.ui.document) then return false end
+        local t = debugTimer()
         local session_wpm
         if self.getSessionWpm then
             local ok, wpm = pcall(self.getSessionWpm, self)
             session_wpm = ok and wpm or nil
         end
+        t("getSessionWpm (before the map)")
         local ok, err = xpcall(function()
             SessionBookMap.show(self.ui, { session_wpm = session_wpm })
         end, debug and debug.traceback or tostring)
+        t("onShowSessionBookMap total (until shown, before the paint)")
         if not ok then
             -- Show what went wrong on the screen, so it can be fixed without looking at the log
             logger.warn("SessionBookMap error:", err)
