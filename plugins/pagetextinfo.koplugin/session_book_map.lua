@@ -5,7 +5,7 @@ A book map like the KOReader one, but built from wpm_stat_data and its stable re
 (ref_total, ref_start, ref_end), so it does not get out of place when the font, the margins or
 the CSS change the number of pages of the book.
 
-Eight views. Two fingers left / right: next / previous view. The menu icon at the top left also goes to the next one:
+Eight views. Swipe left / right: next / previous view. The menu icon at the top left also goes to the next one:
 table -> grid -> list -> speed -> progress -> hours -> fonts -> map.
 Taps never change the view; a tap outside the table window closes. It always opens on the table.
 
@@ -24,7 +24,8 @@ Map (like the KOReader book map)
 - Every saved session is a block of bars, alternating black / dark grey, so each session can be told
   apart from the next one. The height of the bars is the wpm of the session (the fastest one = full height).
 - Hatched: session in progress. Triangle: current position. Chapters on top.
-- Swipe up or left: scroll down (at the bottom, back to the top); swipe right: scroll up.
+- Swipe up or two fingers left: scroll down (at the bottom, back to the top); two fingers right:
+  scroll up.
 - Two fingers up / down: smaller / bigger page slots. Long press: one more chapter level (after the
   deepest, none).
 
@@ -49,8 +50,11 @@ Fonts
 - One row per font, the fastest first: wpm bar, time, pages, sessions and average legibility.
 
 Grid and map: tap on a page to see the sessions that read it (date, time, pages, wpm, font...).
-One finger, in every view: swipe left or up = next screen (next table page...), swipe right =
-previous screen, swipe down, any multiswipe or the close button = close.
+In every view: swipe up or two fingers left = next screen (next table page...), two fingers right =
+previous screen. Swipe down, any multiswipe or the close button: close.
+
+From the library map (file manager), a tap on a book opens this map for that book, even if it is
+not open: everything but the book map view (it needs the document), with no session in progress.
 
 Usage: copy this file to the pagetextinfo plugin folder and add to main.lua, next to the other modules:
     require("session_book_map")(PageTextInfo)
@@ -1136,7 +1140,9 @@ function SessionBookMap:init()
 
     self.summary_frame = summary_frame
 
-    self.max_toc_depth = self.ui.toc.toc_depth or 0
+    self.max_toc_depth = self.ui.toc and self.ui.toc.toc_depth or 0
+    -- A book that is not open (from the library map): no book map view, it needs the document
+    self.views_list = self:getViewsList()
     self.toc_depth = math.min(self.max_toc_depth, 2)
     self.pages_per_row = nil -- fit to the screen on first update()
     -- "grid": calendar-like grid, one square per reference page. "map": book map rows.
@@ -1164,6 +1170,12 @@ end
 
 -- Views, in the order the menu icon goes through them
 local VIEWS = { "table", "grid", "list", "speed", "progress", "hours", "fonts", "map" }
+local VIEWS_NO_DOC = { "table", "grid", "list", "speed", "progress", "hours", "fonts" }
+
+-- The views of this map: all of them, or all but the book map when the book is not open
+function SessionBookMap:getViewsList()
+    return self.ui.document and VIEWS or VIEWS_NO_DOC
+end
 local VIEW_TITLES = {
     table = "Reading history",
     grid = "Session map",
@@ -2404,7 +2416,7 @@ end
 
 -- Menu icon: next view (grid -> list -> speed -> progress -> hours -> fonts -> map -> grid)
 function SessionBookMap:toggleView()
-    self:setView(nextIn(VIEWS, self.view_mode))
+    self:setView(nextIn(self.views_list, self.view_mode))
 end
 
 function SessionBookMap:prepareData()
@@ -2454,6 +2466,18 @@ function SessionBookMap:prepareData()
         self.avg_wpm = 0
     end
     self.nb_read = util.tableSize(self.read_pages)
+
+    if not self.ui.document then
+        -- A book that is not open (from the library map): no session in progress, no TOC, and the
+        -- position is where the last session ended
+        self.nb_pages = ref_total
+        self.current_pages = {}
+        self.nb_current = 0
+        local last = data.sessions[#data.sessions]
+        self.cur_ref_page = last and last.last_page or 1
+        self.toc = {}
+        return
+    end
 
     -- Session in progress
     local nb_pages = self.ui.document:getPageCount()
@@ -2744,26 +2768,28 @@ end
 
 function SessionBookMap:onSwipe(_, ges)
     local direction = ges.direction
-    -- One finger: left / up = next screen (next table page, next part of the map...), right =
-    -- previous screen, down = close. The views change with two fingers.
-    if direction == "west" or direction == "north" then
-        return self:onScrollPageDown()
+    -- One finger: left / right = next / previous view, up = next screen (next table page, next
+    -- part of the map...), down = close. Two fingers left / right turn the screens.
+    if direction == "west" then
+        self:setView(nextIn(self.views_list, self.view_mode))
     elseif direction == "east" then
-        return self:onScrollPageUp()
+        self:setView(prevIn(self.views_list, self.view_mode))
+    elseif direction == "north" then
+        return self:onScrollPageDown()
     elseif direction == "south" then
         return self:onClose()
     end
     return true
 end
 
--- Two fingers: left / right = next / previous view, in every view. In the book map, up / down =
--- smaller / bigger page slots. Nothing below gets them.
+-- Two fingers: left / right = next / previous screen (next table page, next part of the map...),
+-- in every view. In the book map, up / down = smaller / bigger page slots. Nothing below gets them.
 function SessionBookMap:onTwoFingerSwipe(_, ges)
     local direction = ges.direction
     if direction == "west" then
-        self:setView(nextIn(VIEWS, self.view_mode))
+        return self:onScrollPageDown()
     elseif direction == "east" then
-        self:setView(prevIn(VIEWS, self.view_mode))
+        return self:onScrollPageUp()
     elseif (direction == "north" or direction == "south") and self.view_mode == "map" and not self.view_widget then
         local new = direction == "north" and math.ceil(self.pages_per_row * 1.5)
                                           or math.floor(self.pages_per_row / 1.5)
@@ -2850,12 +2876,20 @@ function SessionBookMap.show(ui, opts)
     })
 end
 
+-- The session map of a book that is not open (from the library map in the file manager): a small
+-- stand-in for the reader UI, with what the session map and the table read from it
+function SessionBookMap.showForBook(id_book, title, authors)
+    local ui = {
+        statistics = { id_curr_book = id_book, insertDB = function() end },
+        doc_props = { display_title = title or "", display_author = authors or "" },
+    }
+    SessionBookMap.show(ui, {})
+end
+
 -- ===== Hook into PageTextInfo =====
 -- Loaded from main.lua with:  require("session_book_map")(PageTextInfo)
 -- It adds PageTextInfo:onShowSessionBookMap(), called from onTwoFingerSwipe in main.lua
 -- with the two fingers swipe down.
-logger.warn("SessionBookMap: module loaded, version 3 (embedded reading history table)")
-
 return function(PageTextInfo)
     function PageTextInfo:onShowSessionBookMap()
         if not (self.ui and self.ui.document) then return false end
@@ -2865,11 +2899,22 @@ return function(PageTextInfo)
             session_wpm = ok and wpm or nil
         end
         local ok, err = xpcall(function()
-            logger.warn("SessionBookMap: opening (version 3)")
             SessionBookMap.show(self.ui, { session_wpm = session_wpm })
         end, debug and debug.traceback or tostring)
         if not ok then
             -- Show what went wrong on the screen, so it can be fixed without looking at the log
+            logger.warn("SessionBookMap error:", err)
+            UIManager:show(InfoMessage:new{ text = "Session map error:\n" .. tostring(err):sub(1, 600) })
+        end
+        return true
+    end
+
+    -- Session map of any book, by its id in the statistics database (the book does not need to be open)
+    function PageTextInfo:onShowSessionBookMapForBook(id_book, title, authors)
+        local ok, err = xpcall(function()
+            SessionBookMap.showForBook(id_book, title, authors)
+        end, debug and debug.traceback or tostring)
+        if not ok then
             logger.warn("SessionBookMap error:", err)
             UIManager:show(InfoMessage:new{ text = "Session map error:\n" .. tostring(err):sub(1, 600) })
         end

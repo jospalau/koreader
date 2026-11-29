@@ -8,7 +8,9 @@ next one: books -> calendar -> sessions -> months -> speed -> hours -> fonts.
 
 Books
 - One entry per book, the most recently read first: title, how far you got (furthest reference page),
-  author, last read, sessions, time and wpm. Tap on a book: its details.
+  author, last read, sessions, time and wpm. Tap on a book: its session map (session_book_map.lua,
+  closing it comes back here) when it has sessions with reference pages, else a details card.
+  Long press on a book: its details card (progress, sessions, time, pages, speed per session...).
 
 Calendar
 - Six month calendars (the last six months), each day shaded by the time read that day (under 15 min,
@@ -234,10 +236,16 @@ local function loadData()
                 book.first_time = s.start_time
                 book.min_wpm, book.max_wpm = nil, 0
                 book.fonts = {}
+                book.session_list = {}
+                book.ref_sessions = 0 -- sessions with reference pages (what the session map needs)
                 data.books[s.id_book] = book
                 table.insert(data.book_list, book)
             end
             s.book = book
+            table.insert(book.session_list, s)
+            if s.ref_total and s.ref_total > 0 and s.ref_start and s.ref_end then
+                book.ref_sessions = book.ref_sessions + 1
+            end
             accAdd(book, s)
             book.sessions = book.sessions + 1
             book.pages = book.pages + s.pages
@@ -1052,6 +1060,210 @@ function LibraryFonts:paintTo(bb, x, y)
     end
 end
 
+-- ===== Book card: the details of one book, in a framed window over the map =====
+
+local BookCard = InputContainer:extend{
+    book = nil,
+}
+
+function BookCard:init()
+    local b = self.book
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    self.pad = Screen:scaleBySize(18)
+    self.width = math.floor(math.min(sw, sh) * 0.92)
+    self.inner_w = self.width - 2 * self.pad
+    self.title_face = Font:getFace("smallinfofont", 22)
+    self.author_face = Font:getFace("smallinfofont", 16)
+    self.value_face = Font:getFace("smallinfofont", 22)
+    self.label_face = Font:getFace("smallinfofont", 12)
+    self.text_face = Font:getFace("smallinfofont", 14)
+    self.label_h = TextWidget.getTextHeight("0", self.label_face)
+    self.value_h = TextWidget.getTextHeight("0", self.value_face)
+    self.text_h = TextWidget.getTextHeight("0", self.text_face)
+    self.title_box = TextBoxWidget:new{
+        text = b.title,
+        face = self.title_face,
+        bold = true,
+        width = self.inner_w,
+        height_adjust = true,
+        height = 3 * TextWidget.getTextHeight("0", self.title_face),
+        height_overflow_show_ellipsis = true,
+    }
+    self.author_h = b.authors ~= "" and TextWidget.getTextHeight("0", self.author_face) or 0
+    -- Speed of each session (the most recent ones that fit, one bar each)
+    self.spark_h = Screen:scaleBySize(70)
+    local min_bar = Screen:scaleBySize(4)
+    local fit = math.max(1, math.floor(self.inner_w / min_bar))
+    self.bars = {}
+    local list = b.session_list or {}
+    for i = math.max(1, #list - fit + 1), #list do
+        table.insert(self.bars, list[i])
+    end
+    -- Sections and their heights
+    local gap = Screen:scaleBySize(14)
+    self.gap = gap
+    self.y_title = self.pad
+    self.y_author = self.y_title + self.title_box:getSize().h + Size.padding.small
+    self.y_progress = self.y_author + self.author_h + gap
+    self.progress_h = Screen:scaleBySize(12)
+    self.y_tiles = self.y_progress + self.progress_h + self.label_h + Size.padding.small + gap
+    self.tiles_h = self.value_h + self.label_h + Size.padding.small
+    self.y_spark = self.y_tiles + self.tiles_h + gap + Size.padding.default
+    self.y_lines = self.y_spark + self.label_h + Size.padding.small + self.spark_h + self.label_h + gap
+    self.lines = self:getLines()
+    self.height = self.y_lines + #self.lines * (self.text_h + Size.padding.default) + self.pad
+    self.dimen = Geom:new{
+        x = math.floor((sw - self.width) / 2),
+        y = math.max(0, math.floor((sh - self.height) / 2)),
+        w = self.width,
+        h = self.height,
+    }
+    if Device:isTouchDevice() then
+        local full = Geom:new{ x = 0, y = 0, w = sw, h = sh }
+        self.ges_events = {
+            TapClose = { GestureRange:new{ ges = "tap", range = full } },
+            SwipeClose = { GestureRange:new{ ges = "swipe", range = full } },
+        }
+    end
+    if Device:hasKeys() then
+        self.key_events = { Close = { { Device.input.group.Back } } }
+    end
+end
+
+function BookCard:getLines()
+    local b = self.book
+    local lines = {}
+    table.insert(lines, string.format("First read %s · last read %s", os.date("%d %b %Y", b.first_time),
+        os.date("%d %b %Y, %H:%M", b.last_time)))
+    local parts = {}
+    local font, font_secs = nil, 0
+    for name, secs in pairs(b.fonts) do
+        if secs > font_secs then font, font_secs = name, secs end
+    end
+    if font then table.insert(parts, "Mostly in " .. font) end
+    if b.min_wpm and b.max_wpm > b.min_wpm then
+        table.insert(parts, string.format("sessions from %d to %d wpm", b.min_wpm, b.max_wpm))
+    end
+    if #parts > 0 then table.insert(lines, table.concat(parts, " · ")) end
+    if b.sessions > 0 then
+        table.insert(lines, string.format("Average session: %s", shortDuration(b.secs / b.sessions)))
+    end
+    if b.ref_sessions == 0 then
+        table.insert(lines, "No reference pages saved for this book, so there is no session map.")
+    end
+    return lines
+end
+
+-- A value over its label, centered in a column
+local function paintTile(self, bb, x, y, w, value, label)
+    local vw = textWidth(value, self.value_face)
+    paintText(bb, value, self.value_face, x + math.floor((w - vw) / 2), y, w)
+    local lw = textWidth(label, self.label_face)
+    local lbl = TextWidget:new{ text = label, face = self.label_face, padding = 0, max_width = w,
+                                fgcolor = Blitbuffer.COLOR_DARK_GRAY }
+    lbl:paintTo(bb, x + math.floor((w - math.min(lw, w)) / 2), y + self.value_h + Size.padding.small)
+    lbl:free()
+end
+
+local function paintMuted(bb, str, face, x, y, max_width)
+    local w = TextWidget:new{ text = str, face = face, padding = 0, max_width = max_width,
+                              fgcolor = Blitbuffer.COLOR_DARK_GRAY }
+    w:paintTo(bb, x, y)
+    w:free()
+end
+
+function BookCard:paintTo(bb, x, y)
+    local b = self.book
+    local d = self.dimen
+    local x0, y0 = d.x, d.y
+    local ix = x0 + self.pad
+    local W = self.inner_w
+    -- Window: white, thick black border, a light shadow on the right and bottom
+    local shadow = Screen:scaleBySize(4)
+    bb:paintRect(x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
+    bb:paintRect(x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
+    bb:paintBorder(x0, y0, d.w, d.h, Size.border.thick, Blitbuffer.COLOR_BLACK)
+    -- Title and author
+    self.title_box:paintTo(bb, ix, y0 + self.y_title)
+    if self.author_h > 0 then
+        paintMuted(bb, b.authors, self.author_face, ix, y0 + self.y_author, W)
+    end
+    -- Progress: bar over the whole width, with the percentage under its end
+    local py = y0 + self.y_progress
+    local ph = self.progress_h
+    bb:paintRect(ix, py, W, ph, Blitbuffer.COLOR_LIGHT_GRAY)
+    local pct = b.progress or 0
+    if pct > 0 then
+        bb:paintRect(ix, py, math.max(2, math.floor(W * pct)), ph, Blitbuffer.COLOR_BLACK)
+    end
+    local ptext = b.progress and string.format("%d%% of the book", math.floor(pct * 100 + 0.5)) or "progress unknown"
+    local ptw = textWidth(ptext, self.label_face)
+    local ptx = math.max(ix, math.min(ix + math.floor(W * pct) - math.floor(ptw / 2), ix + W - ptw))
+    paintMuted(bb, ptext, self.label_face, ptx, py + ph + Size.padding.small)
+    -- Tiles: sessions, time, pages, speed
+    local tiles = {
+        { tostring(b.sessions), b.sessions == 1 and "session" or "sessions" },
+        { shortDuration(b.secs), "time read" },
+        { tostring(b.pages), "pages" },
+        { b.wpm > 0 and tostring(b.wpm) or "–", "wpm" },
+    }
+    local ty = y0 + self.y_tiles
+    local tw = math.floor(W / #tiles)
+    for i, t in ipairs(tiles) do
+        local tx = ix + (i - 1) * tw
+        paintTile(self, bb, tx, ty, tw, t[1], t[2])
+        if i > 1 then
+            bb:paintRect(tx, ty + Size.padding.small, Size.line.thin, self.tiles_h - Size.padding.small,
+                         Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    bb:paintRect(ix, ty + self.tiles_h + math.floor(self.gap / 2), W, Size.line.thin, Blitbuffer.COLOR_LIGHT_GRAY)
+    -- Speed of each session: one bar per session, oldest on the left, dashed line at the average
+    local sy = y0 + self.y_spark
+    paintMuted(bb, #self.bars < #(b.session_list or {}) and
+        string.format("Speed of the last %d sessions", #self.bars) or "Speed of each session",
+        self.label_face, ix, sy)
+    local cy = sy + self.label_h + Size.padding.small
+    local base = cy + self.spark_h
+    local max_wpm = 1
+    for _, s in ipairs(self.bars) do if s.wpm > max_wpm then max_wpm = s.wpm end end
+    local n = math.max(1, #self.bars)
+    local slot = W / n
+    local bgap = slot >= 6 and math.max(1, math.floor(slot / 5)) or 0
+    for i, s in ipairs(self.bars) do
+        if s.wpm > 0 then
+            local bx = ix + math.floor((i - 1) * slot)
+            local bw = math.max(1, math.floor(i * slot) - math.floor((i - 1) * slot) - bgap)
+            local bh = math.max(2, math.floor(s.wpm * self.spark_h / max_wpm))
+            bb:paintRect(bx, base - bh, bw, bh, i == #self.bars and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY)
+        end
+    end
+    bb:paintRect(ix, base, W, Size.line.medium, Blitbuffer.COLOR_BLACK)
+    if b.wpm > 0 then
+        local ay = base - math.floor(math.min(b.wpm, max_wpm) * self.spark_h / max_wpm)
+        dashedLine(bb, ix, ay, ix + W, ay, Size.line.medium, Blitbuffer.COLOR_BLACK)
+    end
+    paintMuted(bb, string.format("max %d wpm · dashed: average %d", max_wpm, b.wpm), self.label_face,
+               ix, base + Size.line.medium + Size.padding.small, W)
+    -- Text lines
+    for i, line in ipairs(self.lines) do
+        paintText(bb, line, self.text_face, ix, y0 + self.y_lines + (i - 1) * (self.text_h + Size.padding.default), W)
+    end
+end
+
+function BookCard:onShow()
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+function BookCard:onClose()
+    UIManager:close(self)
+    UIManager:setDirty(nil, "ui")
+    return true
+end
+BookCard.onTapClose = BookCard.onClose
+BookCard.onSwipeClose = BookCard.onClose
+
 -- ===== Widget =====
 
 local VIEWS = { "books", "calendar", "sessions", "months", "speed", "hours", "fonts" }
@@ -1090,6 +1302,7 @@ end
 
 local LibrarySessionMap = InputContainer:extend{
     data = nil,
+    pti = nil, -- the PageTextInfo plugin (to open the session map of a book)
 }
 
 function LibrarySessionMap:init()
@@ -1102,6 +1315,7 @@ function LibrarySessionMap:init()
             Swipe = { GestureRange:new{ ges = "swipe", range = range } },
             MultiSwipe = { GestureRange:new{ ges = "multiswipe", range = range } },
             TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = range } },
+            Hold = { GestureRange:new{ ges = "hold", range = range } },
         }
     end
     if Device:hasKeys() then
@@ -1184,37 +1398,33 @@ function LibrarySessionMap:setView(mode)
 end
 
 function LibrarySessionMap:showBookDetails(b)
-    local lines = { b.title }
-    if b.authors ~= "" then table.insert(lines, b.authors) end
-    table.insert(lines, "")
-    if b.progress then
-        table.insert(lines, string.format("Furthest point: %d%%", math.floor(b.progress * 100 + 0.5)))
+    UIManager:show(BookCard:new{ book = b })
+end
+
+-- Book under a tap or a long press in the books view (or nil)
+function LibrarySessionMap:getBookAt(ges)
+    if self.view_mode == "books" and self.view_widget and ges.pos.y >= self.content_top then
+        return self.view_widget:getBookAt(ges.pos.x, ges.pos.y)
     end
-    table.insert(lines, string.format("%d %s · %s · %d pages", b.sessions, b.sessions == 1 and "session" or "sessions",
-        longDuration(b.secs), b.pages))
-    if b.wpm > 0 then
-        local speed = string.format("Speed: %d wpm", b.wpm)
-        if b.min_wpm and b.max_wpm > b.min_wpm then
-            speed = speed .. string.format(" (sessions from %d to %d)", b.min_wpm, b.max_wpm)
-        end
-        table.insert(lines, speed)
-    end
-    table.insert(lines, string.format("First read: %s", os.date("%d/%m/%Y", b.first_time)))
-    table.insert(lines, string.format("Last read: %s", os.date("%d/%m/%Y %H:%M", b.last_time)))
-    local font, font_secs = nil, 0
-    for name, secs in pairs(b.fonts) do
-        if secs > font_secs then font, font_secs = name, secs end
-    end
-    if font then table.insert(lines, "Font: " .. font) end
-    UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n"), show_icon = false })
 end
 
 function LibrarySessionMap:onTap(_, ges)
-    -- Taps never change the view; on a book, its details
-    if self.view_mode == "books" and self.view_widget and ges.pos.y >= self.content_top then
-        local b = self.view_widget:getBookAt(ges.pos.x, ges.pos.y)
-        if b then self:showBookDetails(b) end
+    -- Taps never change the view; on a book, its session map (over this one)
+    local b = self:getBookAt(ges)
+    if b then
+        if b.ref_sessions > 0 and self.pti and self.pti.onShowSessionBookMapForBook then
+            self.pti:onShowSessionBookMapForBook(b.id, b.title, b.authors)
+        else
+            self:showBookDetails(b)
+        end
     end
+    return true
+end
+
+function LibrarySessionMap:onHold(_, ges)
+    -- Long press on a book: its details
+    local b = self:getBookAt(ges)
+    if b then self:showBookDetails(b) end
     return true
 end
 
@@ -1273,20 +1483,20 @@ function LibrarySessionMap:onClose()
     return true
 end
 
-function LibrarySessionMap.show()
+function LibrarySessionMap.show(pti)
     local data, err = loadData()
     if not data then
         UIManager:show(InfoMessage:new{ text = err })
         return
     end
-    UIManager:show(LibrarySessionMap:new{ data = data })
+    UIManager:show(LibrarySessionMap:new{ data = data, pti = pti })
 end
 
 -- ===== Entry point =====
 
 return function(PageTextInfo)
     function PageTextInfo:onShowLibrarySessionMap()
-        local ok, err = xpcall(LibrarySessionMap.show, debug and debug.traceback or tostring)
+        local ok, err = xpcall(LibrarySessionMap.show, debug and debug.traceback or tostring, self)
         if not ok then
             logger.warn("LibrarySessionMap error:", err)
             UIManager:show(InfoMessage:new{ text = "Library session map error:\n" .. tostring(err):sub(1, 600) })
