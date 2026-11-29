@@ -14,8 +14,9 @@ Books
 
 Calendar
 - Six month calendars (the last six months), each day shaded by the time read that day (under 15 min,
-  under 30 min, under 1 h, 1 h or more), with the time read in each month. Today has a thick frame.
-- Days read, current and longest streak, best day. Swipe up: the six months before (after the oldest,
+  under 30 min, under 1 h, 1 h or more), with the time read in each month: rounded day squares, days
+  still to come as an outline, today with a dark ring.
+- Tiles: days read and time read in the six months, current and longest streak, best day. Swipe up: the six months before (after the oldest,
   back to the most recent).
 
 Sessions
@@ -398,6 +399,9 @@ function LibraryBooks:paintTo(bb, x, y)
 end
 
 -- ===== Calendar: six month calendars, each day shaded by the time read =====
+-- Same look as the Reading Days view of the reading summary: rounded day squares with a small gap,
+-- one gray per level of reading, days still to come drawn as an outline, today with a dark ring.
+-- Under the months: the legend, a row of tiles (like the header) and one muted line.
 
 local LibraryCalendar = Widget:extend{
     width = nil,
@@ -414,35 +418,85 @@ local function dayLevel(secs)
     return 4
 end
 
-local LEVEL_COLORS = { 0xD8, 0xA8, 0x68, 0x00 }
+-- Fill of each level: 0 = a very light square (a day without reading), 4 = almost black
+local LEVEL_FILL = { [0] = 0xEE, 0xC8, 0x9B, 0x64, 0x1E }
+local COLOR_MUTED = Blitbuffer.Color8(0x6E)
+local COLOR_TRACK = Blitbuffer.Color8(0xE1)
 local MONTHS_PER_SCREEN = 6
 local FULL_MONTH_NAMES = { "January", "February", "March", "April", "May", "June", "July",
                            "August", "September", "October", "November", "December" }
+local LEGEND_LABELS = { "< 15m", "< 30m", "< 1h", "1h +" }
+
+-- A rounded square (plain rectangle where the framebuffer has no rounded one)
+local function roundedRect(bb, x, y, w, h, color, radius)
+    if bb.paintRoundedRect and radius > 0 then
+        bb:paintRoundedRect(x, y, w, h, color, radius)
+    else
+        bb:paintRect(x, y, w, h, color)
+    end
+end
+
+-- Text in a color, returns its width
+local function paintColored(bb, str, face, x, y, color, bold, max_width)
+    local w = TextWidget:new{ text = str, face = face, padding = 0, fgcolor = color, bold = bold,
+                              max_width = max_width }
+    w:paintTo(bb, x, y)
+    local width = w:getWidth()
+    w:free()
+    return width
+end
+
+-- A row of tiles (value in bold over a muted label, thin separators), as in the header
+local function paintTiles(bb, x, y, w, tiles, value_face, label_face, value_h)
+    local n = #tiles
+    local tw = w / n
+    for i, t in ipairs(tiles) do
+        local tx = x + math.floor((i - 1) * tw)
+        local cw = math.floor(i * tw) - math.floor((i - 1) * tw)
+        local vw = math.min(cw, textWidth(t[1], value_face))
+        paintColored(bb, t[1], value_face, tx + math.floor((cw - vw) / 2), y, Blitbuffer.COLOR_BLACK, true, cw)
+        local lw = math.min(cw, textWidth(t[2], label_face))
+        paintColored(bb, t[2], label_face, tx + math.floor((cw - lw) / 2), y + value_h + Size.padding.small,
+                     COLOR_MUTED, false, cw)
+        if i > 1 then
+            bb:paintRect(tx, y + Size.padding.small, Size.line.thin, value_h, COLOR_TRACK)
+        end
+    end
+end
 
 function LibraryCalendar:init()
     local data = self.parent.data
     self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
-    self.face = Font:getFace("smallinfofont", 14)
     self.title_face = Font:getFace("smallinfofont", 16)
+    self.time_face = Font:getFace("smallinfofont", 13)
+    self.letter_face = Font:getFace("smallinfofont", 11)
     self.num_face = Font:getFace("smallinfofont", 12)
-    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.small_face = Font:getFace("smallinfofont", 12)
+    self.value_face = Font:getFace("smallinfofont", 18)
     self.title_h = TextWidget.getTextHeight("0", self.title_face)
+    self.letter_h = TextWidget.getTextHeight("0", self.letter_face)
     self.num_h = TextWidget.getTextHeight("0", self.num_face)
+    self.small_h = TextWidget.getTextHeight("0", self.small_face)
+    self.value_h = TextWidget.getTextHeight("0", self.value_face)
     self.pad = Size.padding.large
-    self.gap = Screen:scaleBySize(3)
-    self.block_gap = Screen:scaleBySize(16)
+    self.block_gap = Screen:scaleBySize(20)
     -- 2 columns x 3 rows of months in portrait, 3 x 2 in landscape
     self.cols = self.width < Screen:getHeight() and 2 or 3
     self.rows = MONTHS_PER_SCREEN / self.cols
-    -- Room for the legend and 3 lines of text below the months
-    local text_room = 4 * (self.text_h + Size.padding.default) + 2 * Size.padding.default
+    -- Room below the months: legend, tiles and one line
+    self.legend_h = self.small_h
+    self.tiles_h = self.value_h + Size.padding.small + self.small_h
+    local below = 2 * Size.padding.large + self.legend_h + Size.padding.large + self.tiles_h
+                  + Size.padding.large + self.small_h + Size.padding.default
     local W = self.width - 2 * self.pad
-    self.block_w = math.floor((W - (self.cols - 1) * self.block_gap) / self.cols)
-    self.block_h = math.floor((self.height - text_room - (self.rows - 1) * self.block_gap) / self.rows)
-    local head_h = self.title_h + self.num_h + 2 * Size.padding.default
-    self.cell = math.max(Screen:scaleBySize(10), math.min(
-        math.floor((self.block_w + self.gap) / 7) - self.gap,
-        math.floor((self.block_h - head_h + self.gap) / 6) - self.gap))
+    local block_w = math.floor((W - (self.cols - 1) * self.block_gap) / self.cols)
+    local block_h = math.floor((self.height - below - (self.rows - 1) * self.block_gap) / self.rows)
+    self.head_h = self.title_h + Size.padding.default + self.letter_h + Size.padding.small
+    -- One step per day (square + gap), 6 weeks at most
+    self.step = math.max(Screen:scaleBySize(12), math.min(math.floor(block_w / 7),
+        math.floor((block_h - self.head_h) / 6), Screen:scaleBySize(56)))
+    self.sq_gap = math.max(2, math.floor(self.step * 0.12))
+    self.block_h = self.head_h + 6 * self.step
     self.now_key = monthKey(os.date("*t", os.time()))
     self.first_key = monthKey(os.date("*t", data.sessions[1].start_time))
     self.offset = 0 -- in screens back from the current month
@@ -493,102 +547,142 @@ end
 function LibraryCalendar:paintMonth(bb, mx, my, key, today)
     local data = self.parent.data
     local year, month = math.floor(key / 12), key % 12 + 1
-    local cell, gap = self.cell, self.gap
-    local grid_w = 7 * cell + 6 * gap
-    -- Title, and the time read in the month on the right
-    paintText(bb, string.format("%s %d", FULL_MONTH_NAMES[month], year), self.title_face, mx, my)
-    -- Weekday letters
-    local hy = my + self.title_h + Size.padding.default
-    local letters = { "M", "T", "W", "T", "F", "S", "S" }
-    for c = 0, 6 do
-        local lw = textWidth(letters[c + 1], self.num_face)
-        paintText(bb, letters[c + 1], self.num_face, mx + c * (cell + gap) + math.floor((cell - lw) / 2), hy)
-    end
-    local gy = hy + self.num_h + Size.padding.default
+    local step, gap = self.step, self.sq_gap
+    local size = step - gap
+    local radius = math.floor(size / 4)
+    local ring = math.max(2, Screen:scaleBySize(2))
+    local grid_w = 7 * step - gap
     local first = os.time{ year = year, month = month, day = 1, hour = 0 }
     local lead = (os.date("*t", first).wday + 5) % 7 -- Monday = 0
     local nb_days = os.date("*t", os.time{ year = year, month = month + 1, day = 0, hour = 12 }).day
+
+    -- Days first (the totals go in the title row)
+    local gy = my + self.head_h
     local days_read, secs_read = 0, 0
     for d = 1, nb_days do
         local idx = lead + d - 1
-        local cx = mx + (idx % 7) * (cell + gap)
-        local cy = gy + math.floor(idx / 7) * (cell + gap)
+        local cx = mx + (idx % 7) * step
+        local cy = gy + math.floor(idx / 7) * step
         local day = os.time{ year = year, month = month, day = d, hour = 0 }
         local str = tostring(d)
-        local nx = cx + math.floor((cell - textWidth(str, self.num_face)) / 2)
-        local ny = cy + math.floor((cell - self.num_h) / 2)
+        local nx = cx + math.floor((size - textWidth(str, self.num_face)) / 2)
+        local ny = cy + math.floor((size - self.num_h) / 2)
         if day > today then
-            -- Days to come: only the number, in grey
-            local w = TextWidget:new{ text = str, face = self.num_face, padding = 0, fgcolor = Blitbuffer.COLOR_GRAY }
-            w:paintTo(bb, nx, ny)
-            w:free()
+            -- A day still to come: only an outline and a light number
+            roundedRect(bb, cx, cy, size, size, COLOR_TRACK, radius)
+            roundedRect(bb, cx + Size.border.thin, cy + Size.border.thin, size - 2 * Size.border.thin,
+                        size - 2 * Size.border.thin, Blitbuffer.COLOR_WHITE, math.max(0, radius - Size.border.thin))
+            paintColored(bb, str, self.num_face, nx, ny, Blitbuffer.Color8(0x96))
         else
             local secs = data.day_secs[day]
             local level = dayLevel(secs)
+            local fill = Blitbuffer.Color8(LEVEL_FILL[level])
             if level > 0 then
-                bb:paintRect(cx, cy, cell, cell, Blitbuffer.Color8(LEVEL_COLORS[level]))
                 days_read = days_read + 1
                 secs_read = secs_read + secs
             end
-            local fg = level >= 3 and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
-            local w = TextWidget:new{ text = str, face = self.num_face, padding = 0, fgcolor = fg }
-            w:paintTo(bb, nx, ny)
-            w:free()
             if day == today then
-                bb:paintBorder(cx, cy, cell, cell, Size.border.thick, Blitbuffer.COLOR_BLACK)
+                -- Today: a dark ring around the color of the day
+                roundedRect(bb, cx, cy, size, size, Blitbuffer.COLOR_BLACK, radius)
+                roundedRect(bb, cx + ring, cy + ring, size - 2 * ring, size - 2 * ring, fill, math.max(0, radius - ring))
+            else
+                roundedRect(bb, cx, cy, size, size, fill, radius)
             end
+            local fg = (level >= 3 and Blitbuffer.COLOR_WHITE) or (level == 0 and COLOR_MUTED) or Blitbuffer.COLOR_BLACK
+            paintColored(bb, str, self.num_face, nx, ny, fg, day == today)
         end
     end
-    if secs_read > 0 then
-        local str = shortDuration(secs_read)
-        paintText(bb, str, self.face, mx + grid_w - textWidth(str, self.face),
-                  my + self.title_h - self.text_h)
+
+    -- Title row: the month on the left, its time on the right (the year only when it is not this year's)
+    local time_str = secs_read > 0 and shortDuration(secs_read) or ""
+    local time_w = time_str ~= "" and textWidth(time_str, self.time_face) or 0
+    local name = FULL_MONTH_NAMES[month]
+    if year ~= math.floor(self.now_key / 12) then name = name .. " " .. year end
+    local name_max = grid_w - time_w - Size.padding.default
+    if textWidth(name, self.title_face) > name_max then
+        name = MONTH_NAMES[month] .. (year ~= math.floor(self.now_key / 12) and (" " .. year) or "")
     end
+    paintColored(bb, name, self.title_face, mx, my, Blitbuffer.COLOR_BLACK, true, name_max)
+    if time_w > 0 then
+        paintColored(bb, time_str, self.time_face, mx + grid_w - time_w,
+                     my + self.title_h - TextWidget.getTextHeight("0", self.time_face), COLOR_MUTED)
+    end
+    -- Weekday letters, muted
+    local hy = my + self.title_h + Size.padding.default
+    local letters = { "M", "T", "W", "T", "F", "S", "S" }
+    for c = 0, 6 do
+        local lw = textWidth(letters[c + 1], self.letter_face)
+        paintColored(bb, letters[c + 1], self.letter_face, mx + c * step + math.floor((size - lw) / 2), hy, COLOR_MUTED)
+    end
+    -- A thin line under the title
+    bb:paintRect(mx, hy - math.floor(Size.padding.default / 2), grid_w, Size.line.thin, COLOR_TRACK)
     return days_read, secs_read
 end
 
 function LibraryCalendar:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
-    local face, th = self.face, self.text_h
     local today = midnight(os.time())
     local newest = self.now_key - self.offset * MONTHS_PER_SCREEN
     local oldest = newest - MONTHS_PER_SCREEN + 1
-    local grid_w = 7 * self.cell + 6 * self.gap
+    local grid_w = 7 * self.step - self.sq_gap
     -- Center the months across the width
     local used_w = self.cols * grid_w + (self.cols - 1) * self.block_gap
     local x0 = x + math.floor((self.width - used_w) / 2)
+    local y0 = y + Size.padding.large
     local days_read, secs_read = 0, 0
     for i = 0, MONTHS_PER_SCREEN - 1 do
         local key = oldest + i
         local mx = x0 + (i % self.cols) * (grid_w + self.block_gap)
-        local my = y + Size.padding.small + math.floor(i / self.cols) * (self.block_h + self.block_gap)
+        local my = y0 + math.floor(i / self.cols) * (self.block_h + self.block_gap)
         local d, s = self:paintMonth(bb, mx, my, key, today)
         days_read, secs_read = days_read + d, secs_read + s
     end
-    -- Legend
-    local ly = y + Size.padding.small + self.rows * (self.block_h + self.block_gap) - self.block_gap + Size.padding.default
-    local lx = x + self.pad
-    local sq = math.min(self.cell, th)
-    local labels = { "< 15 min", "< 30 min", "< 1 h", "1 h +" }
+    local ly = y0 + self.rows * self.block_h + (self.rows - 1) * self.block_gap + Size.padding.large
+
+    -- Legend, centered: [] < 15m  [] < 30m  [] < 1h  [] 1h +
+    local sq = math.floor(self.small_h * 0.85)
+    local sq_r = math.floor(sq / 4)
+    local item_gap = Size.padding.large + Size.padding.default
+    local legend_w = 0
+    for i, label in ipairs(LEGEND_LABELS) do
+        legend_w = legend_w + sq + Size.padding.small + textWidth(label, self.small_face) + (i > 1 and item_gap or 0)
+    end
+    local lx = x + math.floor((self.width - legend_w) / 2)
     for level = 1, 4 do
-        bb:paintRect(lx, ly + math.floor((th - sq) / 2), sq, sq, Blitbuffer.Color8(LEVEL_COLORS[level]))
+        roundedRect(bb, lx, ly + math.floor((self.small_h - sq) / 2), sq, sq, Blitbuffer.Color8(LEVEL_FILL[level]), sq_r)
         lx = lx + sq + Size.padding.small
-        lx = lx + paintText(bb, labels[level], face, lx, ly) + Size.padding.large
+        lx = lx + paintColored(bb, LEGEND_LABELS[level], self.small_face, lx, ly, COLOR_MUTED) + item_gap
     end
-    -- Text
-    local lines = {
-        string.format("%s – %s %d: %d days read, %s", MONTH_NAMES[oldest % 12 + 1],
-            MONTH_NAMES[newest % 12 + 1], math.floor(newest / 12), days_read, longDuration(secs_read)),
-        string.format("Streak: %d %s · longest: %d days · %d days read in all",
-            self.streak, self.streak == 1 and "day" or "days", self.longest, self.days_read),
+
+    -- Tiles: the six months shown, then the streaks and the best day
+    local ty = ly + self.legend_h + Size.padding.large
+    bb:paintRect(x + self.pad, ty, self.width - 2 * self.pad, Size.line.thin, COLOR_TRACK)
+    ty = ty + Size.padding.large
+    local tiles = {
+        { tostring(days_read), days_read == 1 and "day read" or "days read" },
+        { secs_read > 0 and shortDuration(secs_read) or "–", "read" },
+        { string.format("%d d", self.streak), "streak" },
+        { string.format("%d d", self.longest), "longest" },
+        { self.best_day and shortDuration(self.best_secs) or "–",
+          self.best_day and ("best · " .. os.date("%d/%m/%y", self.best_day)) or "best day" },
     }
-    if self.best_day then
-        table.insert(lines, string.format("Best day: %s (%s) · average day: %s",
-            os.date("%d/%m/%y", self.best_day), shortDuration(self.best_secs), shortDuration(self.avg_day)))
+    paintTiles(bb, x + self.pad, ty, self.width - 2 * self.pad, tiles, self.value_face, self.small_face, self.value_h)
+
+    -- One muted line: the range shown and the totals of all the data
+    local range
+    if math.floor(oldest / 12) == math.floor(newest / 12) then
+        range = string.format("%s – %s %d", MONTH_NAMES[oldest % 12 + 1], MONTH_NAMES[newest % 12 + 1],
+                              math.floor(newest / 12))
+    else
+        range = string.format("%s %d – %s %d", MONTH_NAMES[oldest % 12 + 1], math.floor(oldest / 12),
+                              MONTH_NAMES[newest % 12 + 1], math.floor(newest / 12))
     end
-    for i, line in ipairs(lines) do
-        paintText(bb, line, face, x + self.pad, ly + i * (th + Size.padding.default), self.width - 2 * self.pad)
-    end
+    local line = string.format("%s  ·  %d days read in all  ·  average day %s", range, self.days_read,
+                               shortDuration(self.avg_day))
+    local fy = ty + self.tiles_h + Size.padding.large
+    local fw = math.min(self.width - 2 * self.pad, textWidth(line, self.small_face))
+    paintColored(bb, line, self.small_face, x + math.floor((self.width - fw) / 2), fy, COLOR_MUTED, false,
+                 self.width - 2 * self.pad)
 end
 
 -- ===== Sessions: every session of every book, the most recent first =====
