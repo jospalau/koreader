@@ -2047,6 +2047,35 @@ function PageTextInfo:onToggleDotsAndBackground()
 end
 
 -- Handle multiswipes: the ones below are ours, everything else is ignored
+-- Page turn time box on / off (setting "show_page_turn_time", the same one as the menu entry
+-- "Show page turn time"). The new state is shown big over the page, same style and fade as the
+-- double tap on / off (showSessionOverlay)
+function PageTextInfo:toggleShowPageTurnTime()
+    local show = not G_reader_settings:isTrue("show_page_turn_time")
+    if show then
+        G_reader_settings:saveSetting("show_page_turn_time", true)
+        G_reader_settings:flush()
+    else
+        -- switched off: the box goes away now (same as its "×")
+        self:closePageTurnTimeBox()
+    end
+    self:showSessionOverlay({ show and _("Page turn time on") or _("Page turn time off") })
+end
+
+-- Closes the page turn time box drawn by ReaderView (readerview.lua). closeTimingBox() saves
+-- "show_page_turn_time" = false, forgets the box and repaints what was under it. Without it (another
+-- readerview.lua), the flag is switched off and the page is repainted so the box is not drawn again
+function PageTextInfo:closePageTurnTimeBox()
+    local view = self.ui and self.ui.view
+    if view and view.closeTimingBox then
+        view:closeTimingBox()
+    else
+        G_reader_settings:saveSetting("show_page_turn_time", false)
+        G_reader_settings:flush()
+        if view then UIManager:setDirty(view.dialog, "ui") end
+    end
+end
+
 function PageTextInfo:onMultiSwipe(arg, ges)
     if ges and ges.multiswipe_directions == "north east" then
         -- Open the fonts menu (change this to whatever action you want)
@@ -2068,8 +2097,13 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         self:onAdjustBottomMargin()
         return true
     end
-    if ges and (ges.multiswipe_directions == "north south north" or ges.multiswipe_directions == "south north south") then
-        -- Free for the moment: they do nothing (and nothing else gets them)
+    if ges and ges.multiswipe_directions == "north south north" then
+        -- Page turn time on / off, the same as the menu entry "Show page turn time"
+        self:toggleShowPageTurnTime()
+        return true
+    end
+    if ges and ges.multiswipe_directions == "south north south" then
+        -- Free for the moment: it does nothing (and nothing else gets it)
         return true
     end
     if ges and ges.multiswipe_directions == "north south" then
@@ -3852,8 +3886,12 @@ This is to be active only if the option flash buttons and menu items or the opti
                     help_text = _([[Show a notification with the time (in ms) it took to turn the page. The time is also always written to the log.]]),
                     callback = function()
                         local show = not G_reader_settings:isTrue("show_page_turn_time")
-                        G_reader_settings:saveSetting("show_page_turn_time", show)
-                        G_reader_settings:flush()
+                        if show then
+                            G_reader_settings:saveSetting("show_page_turn_time", true)
+                            G_reader_settings:flush()
+                        else
+                            self:closePageTurnTimeBox()
+                        end
 
                         return true
                     end,
