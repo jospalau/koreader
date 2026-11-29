@@ -975,7 +975,6 @@ local function buildSections(stats, fonts, layout, popup)
             local right_w = buildValueLine(fonts.value, fonts.label, layout.col_width, right_data, "")
             table.insert(rows, buildTwoColRow(left_w, right_w, layout))
             table.insert(rows, VerticalSpan:new{ height = Size.padding.small })
-            i = i + 1
         end
 
         table.insert(sections, VerticalSpan:new{ height = Size.padding.large })
@@ -1266,13 +1265,16 @@ function ReadingStatsPopup:onSwipe(arg, ges_ev)
     return false
 end
 
+-- Close with a plain "ui" refresh of the area the popup covered only (no flash). The whole-screen
+-- setDirty(nil, ...) that was here repainted and refreshed everything, which flashed.
 function ReadingStatsPopup:onTapClose()
-    UIManager:close(self)
+    local region = self.popup_frame and self.popup_frame.dimen
+    if region and region.w and region.w > 0 then
+        UIManager:close(self, "ui", region)
+    else
+        UIManager:close(self, "ui")
+    end
     return true
-end
-
-function ReadingStatsPopup:onCloseWidget()
-    UIManager:setDirty(nil, "ui")
 end
 
 local ReaderUI = require("apps/reader/readerui")
