@@ -1924,14 +1924,34 @@ end
 -- Bookends on / off. Turning bookends on also hides the custombg picture (background image, hero or cover text);
 -- turning them off puts it back if it was on before ("picture_before_bookends" setting).
 -- The ruled lines are not touched (double tap bottom left). The topbar is left as it is.
+-- KOReader's status bar on / off. Remembers the mode it had, so turning it on again brings back the same one.
+-- Saved as KOReader's own footer mode, so it stays that way in the next books.
+function PageTextInfo:toggleStockStatusBar()
+    local footer = self.view and self.view.footer
+    if not (footer and footer.mode_list and footer.applyFooterMode) then return false end
+    if self.view.footer_visible then
+        self.settings:saveSetting("last_footer_mode", footer.mode)
+        self.settings:flush()
+        footer:applyFooterMode(footer.mode_list.off)
+    else
+        local mode = self.settings:readSetting("last_footer_mode")
+        if not mode or mode == footer.mode_list.off then mode = footer.mode_list.page_progress or 1 end
+        footer:applyFooterMode(mode)
+    end
+    G_reader_settings:saveSetting("reader_footer_mode", footer.mode)
+    UIManager:setDirty(self.view.dialog, "ui")
+    return true
+end
+
 function PageTextInfo:toggleFullScreenRuledLinesNoTopbar()
     local util = require("util")
     local is_pdf = self.document and util.getFileNameSuffix(self.document.file) == "pdf"
     if is_pdf then return end
-    if self.view.footer_visible then return end
 
     local bookends = self.ui and self.ui.bookends
-    if not bookends then return false end
+    -- Without the bookends plugin this gesture turns KOReader's status bar on / off
+    if not bookends then return self:toggleStockStatusBar() end
+    if self.view.footer_visible then return end
     bookends.enabled = not bookends.enabled
     if bookends.settings then bookends.settings:saveSetting("enabled", bookends.enabled) end
 
