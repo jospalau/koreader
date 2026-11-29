@@ -1064,6 +1064,54 @@ function SessionFonts:paintTo(bb, x, y)
     end
 end
 
+-- ===== Header: the totals of the book as a row of tiles =====
+
+local SessionHeader = Widget:extend{
+    width = nil,
+    tiles = nil, -- { { value, label }, ... }
+}
+
+function SessionHeader:init()
+    self.pad = Size.padding.large
+    self.value_face = Font:getFace("smallinfofont", 20)
+    self.label_face = Font:getFace("smallinfofont", 12)
+    self.value_h = TextWidget.getTextHeight("0", self.value_face)
+    self.label_h = TextWidget.getTextHeight("0", self.label_face)
+    self.height = Size.padding.default + self.value_h + Size.padding.small + self.label_h
+                  + Size.padding.default + Size.line.medium + Size.padding.small
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+end
+
+function SessionHeader:getSize()
+    return { w = self.width, h = self.height }
+end
+
+function SessionHeader:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local W = self.width - 2 * self.pad
+    local n = #self.tiles
+    local tw = W / n
+    local ty = y + Size.padding.default
+    for i, t in ipairs(self.tiles) do
+        local tx = x + self.pad + math.floor((i - 1) * tw)
+        local w = math.floor(i * tw) - math.floor((i - 1) * tw)
+        local value = TextWidget:new{ text = t[1], face = self.value_face, bold = true, padding = 0, max_width = w }
+        value:paintTo(bb, tx + math.floor((w - value:getWidth()) / 2), ty)
+        value:free()
+        local label = TextWidget:new{ text = t[2], face = self.label_face, padding = 0, max_width = w,
+                                      fgcolor = Blitbuffer.COLOR_DARK_GRAY }
+        label:paintTo(bb, tx + math.floor((w - label:getWidth()) / 2), ty + self.value_h + Size.padding.small)
+        label:free()
+        if i > 1 then
+            bb:paintRect(tx, ty + Size.padding.small, Size.line.thin,
+                         self.value_h + self.label_h - Size.padding.small, Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    -- A rule under the tiles, between the header and the view
+    bb:paintRect(x + self.pad, y + self.height - Size.line.medium - Size.padding.small, W, Size.line.medium,
+                 Blitbuffer.COLOR_BLACK)
+end
+
 -- ===== Widget =====
 
 local SessionBookMap = InputContainer:extend{
@@ -1110,19 +1158,7 @@ function SessionBookMap:init()
         show_parent = self,
     }
 
-    self.summary = TextBoxWidget:new{
-        text = self:getSummaryText(),
-        width = self.dimen.w - 2 * Size.padding.large,
-        face = Font:getFace("smallinfofont"),
-    }
-    local summary_frame = FrameContainer:new{
-        padding = Size.padding.small,
-        padding_left = Size.padding.large,
-        padding_right = Size.padding.large,
-        margin = 0,
-        bordersize = 0,
-        self.summary,
-    }
+    local summary_frame = SessionHeader:new{ width = self.dimen.w, tiles = self:getSummaryTiles() }
 
     self.toc_span_face = Font:getFace("infofont", 14)
     self.span_height = TextWidget.getTextHeight("z", self.toc_span_face) + BookMapRow.toc_span_border
@@ -2522,20 +2558,26 @@ function SessionBookMap:prepareData()
     end
 end
 
-function SessionBookMap:getSummaryText()
-    local lines = {}
-    table.insert(lines, string.format("%d sessions · %s · %d wpm on average",
-        #self.data.sessions, formatDuration(self.total_secs), self.avg_wpm))
+-- The tiles of the header: sessions, time, wpm, how much of the book is read, and the session in
+-- progress (or the pages left when there is none)
+function SessionBookMap:getSummaryTiles()
     local pct = math.floor(self.nb_read * 100 / self.ref_total + 0.5)
-    local line2 = string.format("Read %d of %d pages (%d %%)", self.nb_read, self.ref_total, pct)
+    local tiles = {
+        { tostring(#self.data.sessions), #self.data.sessions == 1 and "session" or "sessions" },
+        { shortDuration(self.total_secs), "read" },
+        { self.avg_wpm > 0 and tostring(self.avg_wpm) or "–", "wpm" },
+        { string.format("%d%%", pct), string.format("of %d pages", self.ref_total) },
+    }
     if self.nb_current > 0 then
-        line2 = line2 .. string.format(" · Current session: %d pages", self.nb_current)
+        local label = "this session"
         if self.session_wpm and self.session_wpm > 0 then
-            line2 = line2 .. string.format(", %d wpm", self.session_wpm)
+            label = string.format("now · %d wpm", self.session_wpm)
         end
+        table.insert(tiles, { string.format("%d p", self.nb_current), label })
+    else
+        table.insert(tiles, { tostring(math.max(0, self.ref_total - self.cur_ref_page)), "pages left" })
     end
-    table.insert(lines, line2)
-    return table.concat(lines, "\n")
+    return tiles
 end
 
 function SessionBookMap:update()

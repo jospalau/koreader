@@ -194,14 +194,14 @@ local function loadData()
             return columns[name] and ("w." .. name) or "NULL"
         end
         local stmt = conn:prepare(string.format([[
-            SELECT w.id_book, w.start_time, w.duration, w.wpm, %s, %s, %s, %s, %s, %s, %s,
+            SELECT w.id_book, w.start_time, w.duration, w.wpm, %s, %s, %s, %s, %s, %s, %s, %s,
                    b.title, b.authors
             FROM   wpm_stat_data w
             LEFT JOIN book b ON b.id = w.id_book
             WHERE  w.duration > 0
             ORDER  BY w.start_time;
         ]], col("ref_start"), col("ref_end"), col("ref_total"), col("words"), col("read_secs"),
-            col("font_name"), col("legibility")))
+            col("font_name"), col("legibility"), col("pct_end")))
         local res, nb = stmt:reset():resultset("i")
         stmt:close()
         if not res then nb = 0 end -- no rows: resultset() may return nothing
@@ -218,6 +218,7 @@ local function loadData()
                 read_secs  = tonumber(res[9][i]),
                 font_name  = res[10][i],
                 legibility = tonumber(res[11][i]),
+                pct_end    = tonumber(res[12][i]),
             }
             -- Pages read in the session (reference pages, both ends included), when known
             if s.ref_start and s.ref_end and s.ref_end >= s.ref_start then
@@ -227,8 +228,8 @@ local function loadData()
             end
             local book = data.books[s.id_book]
             if not book then
-                local title = res[12][i]
-                local authors = res[13][i]
+                local title = res[13][i]
+                local authors = res[14][i]
                 book = newAcc()
                 book.id = s.id_book
                 book.title = (title and tostring(title) ~= "") and tostring(title) or ("Book " .. s.id_book)
@@ -250,10 +251,14 @@ local function loadData()
             book.sessions = book.sessions + 1
             book.pages = book.pages + s.pages
             book.last_time = s.start_time + s.duration
+            -- How far you got: the reference page reached, or else the book progress saved (pct_end, in %)
+            local pct
             if s.ref_end and s.ref_total and s.ref_total > 0 then
-                local pct = math.min(1, s.ref_end / s.ref_total)
-                if not book.progress or pct > book.progress then book.progress = pct end
+                pct = math.min(1, s.ref_end / s.ref_total)
+            elseif s.pct_end and s.pct_end > 0 then
+                pct = math.min(1, s.pct_end / 100)
             end
+            if pct and (not book.progress or pct > book.progress) then book.progress = pct end
             if s.wpm > 0 and s.duration >= 300 then -- at least 5 minutes to count for the fastest / slowest
                 if s.wpm > book.max_wpm then book.max_wpm = s.wpm end
                 if not book.min_wpm or s.wpm < book.min_wpm then book.min_wpm = s.wpm end
@@ -361,6 +366,9 @@ function LibraryBooks:paintTo(bb, x, y)
         -- How far you got: the furthest reference page of all its sessions
         local bx = cx + title_w + Size.padding.default
         local by = ry + math.floor((self.text_h - bar_h) / 2)
+        if not b.progress then
+            paintText(bb, "–", self.face, bx + bar_w + Size.padding.default, ry)
+        end
         bb:paintBorder(bx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
         if b.progress then
             local pw = math.floor(b.progress * bar_w)
@@ -1060,6 +1068,63 @@ function LibraryFonts:paintTo(bb, x, y)
     end
 end
 
+-- ===== Header: the totals of the library as a row of tiles =====
+
+local LibraryHeader = Widget:extend{
+    width = nil,
+    data = nil,
+}
+
+function LibraryHeader:init()
+    local data, t = self.data, self.data.total
+    self.pad = Size.padding.large
+    self.value_face = Font:getFace("smallinfofont", 20)
+    self.label_face = Font:getFace("smallinfofont", 12)
+    self.value_h = TextWidget.getTextHeight("0", self.value_face)
+    self.label_h = TextWidget.getTextHeight("0", self.label_face)
+    local since = data.sessions[1].start_time
+    self.tiles = {
+        { tostring(#data.book_list), #data.book_list == 1 and "book" or "books" },
+        { tostring(#data.sessions), "sessions" },
+        { string.format("%d h", math.floor(t.secs / 3600)), "read" },
+        { t.wpm > 0 and tostring(t.wpm) or "–", "wpm" },
+        { string.format("%s %s", MONTH_NAMES[tonumber(os.date("%m", since))], os.date("%Y", since)), "since" },
+    }
+    self.height = Size.padding.default + self.value_h + Size.padding.small + self.label_h
+                  + Size.padding.default + Size.line.medium + Size.padding.small
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+end
+
+function LibraryHeader:getSize()
+    return { w = self.width, h = self.height }
+end
+
+function LibraryHeader:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local W = self.width - 2 * self.pad
+    local n = #self.tiles
+    local tw = W / n
+    local ty = y + Size.padding.default
+    for i, t in ipairs(self.tiles) do
+        local tx = x + self.pad + math.floor((i - 1) * tw)
+        local w = math.floor(i * tw) - math.floor((i - 1) * tw)
+        local value = TextWidget:new{ text = t[1], face = self.value_face, bold = true, padding = 0, max_width = w }
+        value:paintTo(bb, tx + math.floor((w - value:getWidth()) / 2), ty)
+        value:free()
+        local label = TextWidget:new{ text = t[2], face = self.label_face, padding = 0, max_width = w,
+                                      fgcolor = Blitbuffer.COLOR_DARK_GRAY }
+        label:paintTo(bb, tx + math.floor((w - label:getWidth()) / 2), ty + self.value_h + Size.padding.small)
+        label:free()
+        if i > 1 then
+            bb:paintRect(tx, ty + Size.padding.small, Size.line.thin,
+                         self.value_h + self.label_h - Size.padding.small, Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    -- A rule under the tiles, between the header and the view
+    bb:paintRect(x + self.pad, y + self.height - Size.line.medium - Size.padding.small, W, Size.line.medium,
+                 Blitbuffer.COLOR_BLACK)
+end
+
 -- ===== Book card: the details of one book, in a framed window over the map =====
 
 local BookCard = InputContainer:extend{
@@ -1334,32 +1399,12 @@ function LibrarySessionMap:init()
         close_callback = function() self:onClose() end,
         show_parent = self,
     }
-    self.summary = TextBoxWidget:new{
-        text = self:getSummaryText(),
-        width = self.dimen.w - 2 * Size.padding.large,
-        face = Font:getFace("smallinfofont"),
-    }
-    self.summary_frame = FrameContainer:new{
-        padding = Size.padding.small,
-        padding_left = Size.padding.large,
-        padding_right = Size.padding.large,
-        margin = 0,
-        bordersize = 0,
-        self.summary,
-    }
+    self.summary_frame = LibraryHeader:new{ width = self.dimen.w, data = self.data }
     self.content_top = self.title_bar:getHeight() + self.summary_frame:getSize().h
     self.content_height = self.dimen.h - self.content_top - Size.margin.small
     self.views = {} -- built when first shown, then kept (they remember their screen)
     self.view_mode = "books"
     self:refreshView()
-end
-
-function LibrarySessionMap:getSummaryText()
-    local data = self.data
-    local t = data.total
-    return string.format("%d books · %d sessions · %s · %d pages · %d wpm · since %s",
-        #data.book_list, #data.sessions, longDuration(t.secs), t.pages, t.wpm,
-        os.date("%d/%m/%Y", data.sessions[1].start_time))
 end
 
 function LibrarySessionMap:refreshView()
