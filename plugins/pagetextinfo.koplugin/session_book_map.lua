@@ -139,7 +139,7 @@ end
 
 -- Saves the TOC of the open book. `fill`: false to skip it when the TOC was not built yet (closing
 -- the book should stay fast); it is then built only if the book has no entry at all.
-function TocCache.save(ui, fill)
+function TocCache.save(ui, fill, only_if_changed)
     if not (ui and ui.document and ui.toc) then return end
     local ok, err = pcall(function()
         if not ui.toc.toc then
@@ -162,6 +162,21 @@ function TocCache.save(ui, fill)
         local st = TocCache.open()
         local md5 = ui.doc_settings and ui.doc_settings:readSetting("partial_md5_checksum")
         local id = ui.statistics and ui.statistics.id_curr_book
+        if only_if_changed then
+            local old = TocCache.get(md5, id)
+            if old and old.depth == entry.depth and #old.items == #items then
+                local same = true
+                for i, item in ipairs(items) do
+                    local o = old.items[i]
+                    if not o or o.title ~= item.title or o.depth ~= item.depth
+                       or math.abs((tonumber(o.pos) or -1) - item.pos) > 1e-6 then
+                        same = false
+                        break
+                    end
+                end
+                if same then return end
+            end
+        end
         if md5 then st:saveSetting(md5, entry) end
         if id then st:saveSetting("id:" .. id, entry) end
         st:flush()
@@ -1730,22 +1745,21 @@ local ReadingStatsTable = (function()
         return value
     end
 
+    -- Time of the session in progress already flushed to the database. Read from page_stat_data
+    -- (this book only): the page_stat view expands every row of every book, which is slow.
     local function getCurrentSessionDuration(book_id, start_current_period)
         if not book_id or not start_current_period then return 0 end
-        local conn = getDB()
-        if not conn then return 0 end
+        local ok_open, conn = pcall(getDB)
+        if not ok_open or not conn then return 0 end
 
-        local sql_stmt = [[
-            SELECT count(*),
-                   sum(sum_duration)
-            FROM (
-                SELECT sum(duration) AS sum_duration
-                FROM page_stat
-                WHERE start_time >= %d
-                GROUP BY id_book, page
-            );
-        ]]
-        local _, current_duration = conn:rowexec(string.format(sql_stmt, start_current_period))
+        local current_duration
+        pcall(function()
+            current_duration = conn:rowexec(string.format([[
+                SELECT sum(duration)
+                FROM page_stat_data
+                WHERE id_book = %d AND start_time >= %d;
+            ]], book_id, start_current_period))
+        end)
         conn:close()
 
         if current_duration == nil then
@@ -2096,6 +2110,7 @@ local ReadingStatsTable = (function()
         self.layout = buildLayout(screen_w, Size.padding.default, Screen:scaleBySize(4))
         self.dimen = Geom:new{ w = screen_w, h = screen_h }
         self.stats_plugin = self.ui and self.ui.statistics
+        if self.start_page then _current_page = self.start_page end
         self:buildContent()
 
         if Device:isTouchDevice() then
@@ -2111,10 +2126,11 @@ local ReadingStatsTable = (function()
         end
     end
 
-    function ReadingStatsTable:buildContent()
-        -- save the session in progress once (the content can be rebuilt to fit the screen)
-        if self.stats_plugin and not self._db_saved then
-            self._db_saved = true
+    -- Everything the table shows from the database, read once per table: turning the pages of the
+    -- table or rebuilding it to fit the screen only lays it out again
+    function ReadingStatsTable:loadData()
+        -- save the session in progress first, so the database has it
+        if self.stats_plugin then
             self.stats_plugin:insertDB()
         end
 
@@ -2163,11 +2179,34 @@ local ReadingStatsTable = (function()
             end
         end
 
-        local all_stats = daily_stats
+        local actual_book_time = getActualReadingTotal(book_id)
+        if add_session then
+            actual_book_time = actual_book_time + session_duration
+        end
 
-        local book_title = getBookTitle(self.ui)
-        local book_author = getBookAuthor(self.ui)
-        local days_read = getTotalDaysRead(book_id)
+        self._data = {
+            session_stats = session_stats,
+            daily_stats = daily_stats,
+            session_duration = session_duration,
+            actual_book_time = actual_book_time,
+            days_read = getTotalDaysRead(book_id),
+            book_title = getBookTitle(self.ui),
+            book_author = getBookAuthor(self.ui),
+        }
+    end
+
+    function ReadingStatsTable:buildContent()
+        if not self._data then self:loadData() end
+        local d = self._data
+        local session_stats = d.session_stats
+        local daily_stats = d.daily_stats
+        local session_duration = d.session_duration
+        local actual_book_time = d.actual_book_time
+        local days_read = d.days_read
+        local book_title = d.book_title
+        local book_author = d.book_author
+
+        local all_stats = daily_stats
 
         local display_stats = all_stats
 
@@ -2215,10 +2254,6 @@ local ReadingStatsTable = (function()
         end
 
         local total_book_time = sumDuration(daily_stats)
-        local actual_book_time = getActualReadingTotal(book_id)
-        if add_session then
-            actual_book_time = actual_book_time + session_duration
-        end
 
         -- title and author
         local title = VerticalGroup:new{
@@ -2448,14 +2483,13 @@ end)()
 -- Its own popup is not shown: only its content is put here, and its page bar is handled by us.
 function SessionBookMap:showTable(target_page)
     if not self.history_table then
-        local ok2, tbl = xpcall(function() return ReadingStatsTable:new{ ui = self.ui } end,
+        -- Always start on the first page of the table (it remembers the last page used otherwise)
+        local ok2, tbl = xpcall(function() return ReadingStatsTable:new{ ui = self.ui, start_page = 1 } end,
             debug and debug.traceback or tostring)
         if not ok2 or not tbl then
             error(tbl or "ReadingStatsTable:new returned nothing", 0)
         end
         self.history_table = tbl
-        -- Always start on the first page of the table (it remembers the last page used otherwise)
-        pcall(tbl.goToPage, tbl, 1)
     elseif target_page then
         -- goToPage() rebuilds its content (its own refresh is ignored: it is not shown by itself)
         self.history_table:goToPage(target_page)
@@ -3060,7 +3094,9 @@ function SessionBookMap.show(ui, opts)
     end
     local cached_toc
     if ui.document then
-        TocCache.save(ui) -- keep the chapters for when the map is opened from the file manager
+        -- Keep the chapters for when the map is opened from the file manager: after the map is on
+        -- screen, so it does not delay it (and written only when they changed)
+        UIManager:scheduleIn(1, function() TocCache.save(ui, nil, true) end)
     else
         cached_toc = TocCache.get(data.md5, ui.statistics and ui.statistics.id_curr_book)
     end
