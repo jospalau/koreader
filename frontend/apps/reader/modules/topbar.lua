@@ -2035,6 +2035,16 @@ function TopBar:paintLightAndMarginIndicator(bb, x, y)
         self:paintCompactIndicator(bb, text_x, center_y)
         return
     end
+    -- Hanging style: strips (see paintHangingIndicator). Minimal / hidden: they hang from the top edge of the
+    -- screen. Bar enabled: they start where the ● of the classic indicator starts (the title line), a bit lower
+    if self:getIndicatorStyle() == "hanging" then
+        local top = y
+        if TopBar.is_enabled then
+            top = center_y - math.floor((dot.bottom - dot.top) / 2 + 0.5)
+        end
+        self:paintHangingIndicator(bb, text_x, top)
+        return
+    end
     local centers = self:getIndicatorCenters()
     local mark_w = self.margin_mark_text:getSize().w
     local rest_w = self.light_rest_text:getSize().w
@@ -2063,6 +2073,9 @@ end
 function TopBar:getIndicatorWidth()
     if self:getIndicatorStyle() == "compact" then
         return self:getCompactIndicatorWidth()
+    end
+    if self:getIndicatorStyle() == "hanging" then
+        return self:getHangingIndicatorWidth()
     end
     return self.test_light_text:getSize().w + self:getWarmMarkWidth()
 end
@@ -2235,6 +2248,196 @@ function TopBar:paintCompactIndicator(bb, left, center_y)
         local rays = (step >= 2 and 8) or (step == 1 and 4) or 0
         local cx = left + m.page_w + m.gap + math.floor(m.sun_box / 2)
         self:paintCompactSun(bb, cx, center_y, m, rays, self.warm_on)
+    end
+end
+
+-- ==========================================================================
+-- Hanging indicator: strips hanging from the top edge of the screen
+-- ==========================================================================
+--
+--    ▇▇▇   │          chain (margins): one link per preset number (preset 3 = 3 links),
+--          ●            ending in a swallowtail like the ribbon bookmark of a book.
+--    ▇▇▇   ●            solid = margins of the preset, outline only = they are not.
+--                       no preset = only the swallowtail, in outline
+--    ▇▇▇              cord (light), like the pull cord of a lamp, only with the light on:
+--    ▇ ▇                one bead per step (step 2 = 2 beads), a halo around the beads = warm light,
+--                       dashed cord with one hollow bead = another level (slider)
+--
+-- Both hang from the very top of the screen, so they read as strips and not as text. Drawn with
+-- paintRect only (no fonts) and only black pixels, so a custombg picture is kept. Sizes in dp
+TopBar.HANG_RIBBON_W = 9     -- width of the chain
+TopBar.HANG_LINK_H = 3       -- height of one link
+TopBar.HANG_LINK_GAP = 1     -- space between links
+TopBar.HANG_TAIL_H = 6       -- the swallowtail at the end of the chain
+TopBar.HANG_NOTCH = 3        -- depth of the swallowtail cut
+TopBar.HANG_GAP = 4          -- between the chain and the cord
+TopBar.HANG_BULB_R = 3       -- radius of a bead
+TopBar.HANG_CORD_TOP = 4     -- cord above the first bead
+TopBar.HANG_BEAD_GAP = 3     -- cord between beads
+TopBar.HANG_CORD_OTHER = 6   -- dashed cord, another level
+
+function TopBar:getHangingMetrics()
+    -- everything in whole pixels: with a fractional size the cord and the beads could round to
+    -- different columns and the cord would not run through the middle of the beads
+    local function px(v, min) return math.max(min or 0, math.floor(Screen:scaleBySize(v) + 0.5)) end
+    local m = {}
+    m.t = px(1, 1)
+    m.w = px(TopBar.HANG_RIBBON_W)
+    m.link = math.max(3 * m.t, px(TopBar.HANG_LINK_H))
+    m.link_gap = px(TopBar.HANG_LINK_GAP, 1)
+    m.tail = px(TopBar.HANG_TAIL_H)
+    m.notch = px(TopBar.HANG_NOTCH, 2)
+    m.gap = px(TopBar.HANG_GAP)
+    m.r = px(TopBar.HANG_BULB_R, 2)
+    m.halo = m.r + 2 * m.t          -- outer radius of the halo of warm light
+    m.cord_top = px(TopBar.HANG_CORD_TOP)
+    m.bead_gap = px(TopBar.HANG_BEAD_GAP, 1)
+    m.cord_other = px(TopBar.HANG_CORD_OTHER)
+    return m
+end
+
+function TopBar:getHangingIndicatorWidth()
+    local m = self:getHangingMetrics()
+    local w = m.w
+    if self.frontlight and self.frontlight ~= "" then
+        w = w + m.gap + 2 * m.halo + 1
+    end
+    return w
+end
+
+-- One link of the chain: a block, solid or in outline
+function TopBar:paintHangingLink(bb, left, top, m, solid)
+    local black = Blitbuffer.COLOR_BLACK
+    local t, w, h = m.t, m.w, m.link
+    if solid then
+        bb:paintRect(left, top, w, h, black)
+    else
+        bb:paintRect(left, top, w, t, black)
+        bb:paintRect(left, top + h - t, w, t, black)
+        bb:paintRect(left, top, t, h, black)
+        bb:paintRect(left + w - t, top, t, h, black)
+    end
+end
+
+-- The swallowtail at the end of the chain: left and right parts of each row (the cut takes the middle)
+function TopBar:paintHangingTail(bb, left, top, m, solid)
+    local black = Blitbuffer.COLOR_BLACK
+    local t, w, h, notch = m.t, m.w, m.tail, math.min(m.notch, m.tail - 1)
+    local half = math.floor(w / 2)
+    for k = 0, h - 1 do
+        local cut = 0
+        if k >= h - notch then
+            cut = math.floor((k - (h - notch) + 1) * half / notch + 0.5)
+        end
+        local lw = half - cut        -- left part: [0, lw)
+        local rx = w - (half - cut)  -- right part: [rx, w)
+        local row = top + k
+        if solid then
+            if cut == 0 then
+                bb:paintRect(left, row, w, 1, black)
+            elseif lw > 0 then
+                bb:paintRect(left, row, lw, 1, black)
+                bb:paintRect(left + rx, row, w - rx, 1, black)
+            end
+        else
+            if k < t or cut == 0 and k >= h - t then
+                bb:paintRect(left, row, w, 1, black) -- top edge
+            else
+                local side = math.min(t, math.max(lw, 1))
+                bb:paintRect(left, row, side, 1, black)
+                bb:paintRect(left + w - side, row, side, 1, black)
+                if cut > 0 and lw > t then
+                    bb:paintRect(left + lw - t, row, t, 1, black)
+                    bb:paintRect(left + rx, row, t, 1, black)
+                end
+            end
+        end
+    end
+end
+
+-- The chain: one link per preset number, then the swallowtail
+function TopBar:paintHangingChain(bb, left, top, m, match, preset)
+    local n = preset and math.max(0, math.min(preset, 6)) or 0
+    local solid = match and n > 0
+    local y = top
+    for _ = 1, n do
+        self:paintHangingLink(bb, left, y, m, solid)
+        y = y + m.link + m.link_gap
+    end
+    self:paintHangingTail(bb, left, y, m, solid)
+end
+
+-- A ring of radius r and thickness t centered on (cx, cy): 2 r + 1 pixels across
+function TopBar:paintHangingRing(bb, cx, cy, r, t)
+    local black = Blitbuffer.COLOR_BLACK
+    local ri = r - t
+    for dy = -r, r do
+        local hw = math.floor(math.sqrt(r * r - dy * dy) + 0.5)
+        local row = cy + dy
+        if math.abs(dy) > ri then
+            bb:paintRect(cx - hw, row, 2 * hw + 1, 1, black)
+        else
+            local ihw = math.floor(math.sqrt(ri * ri - dy * dy) + 0.5)
+            bb:paintRect(cx - hw, row, hw - ihw, 1, black)
+            bb:paintRect(cx + ihw + 1, row, hw - ihw, 1, black)
+        end
+    end
+end
+
+-- A bead: full disc; with a halo around it when the light is warm; a ring when hollow
+function TopBar:paintHangingBead(bb, cx, cy, m, warm, hollow)
+    if hollow then
+        self:paintHangingRing(bb, cx, cy, m.r, m.t)
+        return
+    end
+    self:paintCompactSun(bb, cx, cy, { r = m.r, t = m.t }, 0, false)
+    if warm then
+        self:paintHangingRing(bb, cx, cy, m.halo, m.t)
+    end
+end
+
+-- The lamp cord: one bead per step, or a dashed cord with a hollow bead for another level.
+-- The cord is an odd number of pixels wide, centered on cx like the beads (2 r + 1 across)
+function TopBar:paintHangingCord(bb, cx, top, m, step, warm)
+    local black = Blitbuffer.COLOR_BLACK
+    local h = math.floor(m.t / 2)
+    local t = 2 * h + 1
+    local x = cx - h
+    local n = math.max(0, math.min(step or 0, 4))
+    if n == 0 then
+        local len = m.cord_other
+        local dash = 2 * t
+        for yy = 0, len - 1, 2 * dash do
+            bb:paintRect(x, top + yy, t, math.min(dash, len - yy), black)
+        end
+        self:paintHangingBead(bb, cx, top + len + m.r, m, false, true)
+        return
+    end
+    local rr = warm and m.halo or m.r       -- the outer radius of what is drawn
+    local pitch = 2 * rr + 1 + m.bead_gap
+    local first = top + m.cord_top + rr
+    -- the cord runs through all the beads
+    bb:paintRect(x, top, t, first - top + (n - 1) * pitch, black)
+    for i = 0, n - 1 do
+        self:paintHangingBead(bb, cx, first + i * pitch, m, warm, false)
+    end
+end
+
+-- left: x of the left edge of the indicator. top: the top of the screen (the strips hang from it)
+function TopBar:paintHangingIndicator(bb, left, top)
+    local m = self:getHangingMetrics()
+    local preset = tonumber(self:getCurrentPresetText())
+    self:paintHangingChain(bb, left, top, m, self:marginsMatchTopBar(), preset)
+    if self.frontlight and self.frontlight ~= "" then
+        -- the step of page text info, read directly: the cord shows it even with "Show frontlight step" off
+        local step = 0
+        local pti = self.ui and self.ui.pagetextinfo
+        if pti and pti.getCurrentFrontlightStep then
+            local ok, s = pcall(pti.getCurrentFrontlightStep, pti)
+            if ok and type(s) == "number" then step = s end
+        end
+        local cx = left + m.w + m.gap + m.halo
+        self:paintHangingCord(bb, cx, top, m, step, self.warm_on)
     end
 end
 
@@ -3609,8 +3812,9 @@ function TopBar:addToMainMenu(menu_items)
             },
             {
                 text_func = function()
-                    local compact = self:getIndicatorStyle() == "compact"
-                    return T(_("Indicator style: %1"), compact and _("compact drawing") or _("classic"))
+                    local style = self:getIndicatorStyle()
+                    local names = { compact = _("compact drawing"), hanging = _("hanging strips") }
+                    return T(_("Indicator style: %1"), names[style] or _("classic"))
                 end,
                 enabled_func = function()
                     return self.settings:nilOrTrue("show_light_margin_indicator")
@@ -3638,6 +3842,20 @@ pips under the page: the margin presets, the long one is the current one
 sun next to it with the light on: 4 rays step 1, 8 rays step 2, half filled disc = warm light]]),
                         callback = function()
                             self.settings:saveSetting("indicator_style", "compact")
+                            self.settings:flush()
+                            self:toggleBar()
+                            UIManager:setDirty("all", "ui")
+                        end,
+                    },
+                    {
+                        text = _("Hanging strips"),
+                        radio = true,
+                        checked_func = function() return self:getIndicatorStyle() == "hanging" end,
+                        help_text = _([[Strips hanging from the top edge of the screen, top left:
+chain (margins): one link per preset number (3 links = preset 3), ending in a swallowtail; solid = margins of the preset, outline only = they are not; only the swallowtail = no preset
+cord (light), like a lamp pull cord, only with the light on: one bead per step (2 beads = step 2), a halo around the beads = warm light, dashed cord with a hollow bead = another level]]),
+                        callback = function()
+                            self.settings:saveSetting("indicator_style", "hanging")
                             self.settings:flush()
                             self:toggleBar()
                             UIManager:setDirty("all", "ui")
