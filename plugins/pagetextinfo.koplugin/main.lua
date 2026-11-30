@@ -4987,7 +4987,7 @@ local HERO_SETT = {
     --   "rule"    = filete encima que se aclara hacia los lados, con un rombo en el centro (separador de libro)
     --   "corners" = solo las cuatro esquinas, como un marco de foto
     --   "box"     = el recuadro de antes (borde + padding)
-    frame_style = "box",
+    frame_style = "rule",
     rule_height = 14,            -- alto de la franja del filete (px sin escalar)
     rule_diamond = 4,            -- medio lado del rombo central (px sin escalar)
     rule_gap = 6,                -- hueco a cada lado del rombo (px sin escalar)
@@ -5638,6 +5638,7 @@ function PageTextInfo:buildBottomHero(mode, opts)
             hero,
         }
         local fsize = frame:getSize()
+        local hero_h = hero:getSize().h
         -- "rule": a band above the hero for the ornament
         local top = style == "rule" and Screen:scaleBySize(HERO_SETT.rule_height) or 0
         local size = { w = fsize.w, h = fsize.h + top }
@@ -5645,6 +5646,22 @@ function PageTextInfo:buildBottomHero(mode, opts)
         local bb = Blitbuffer.new(size.w, size.h, Blitbuffer.TYPE_BB8)
         bb:fill(Blitbuffer.COLOR_WHITE)
         frame:paintTo(bb, 0, top)
+        if not plain then
+            -- Bottom edge of the hero: the card paints things below its own size (the shadow of the cover, its
+            -- soft lower edge), and they land in the bottom padding of the frame, where in the mask they show as a
+            -- noisy line. Everything from the end of the card down to the bottom border is cleared to white
+            -- (transparent), and the bottom border is painted again, solid.
+            local border = style == "box" and Screen:scaleBySize(HERO_SETT.border) or 0
+            local pad = Screen:scaleBySize(HERO_SETT.bottom_padding)
+            local clear_from = top + border + pad + hero_h
+            local clear_h = size.h - border - clear_from
+            if clear_h > 0 then
+                bb:paintRect(border, clear_from, size.w - 2 * border, clear_h, Blitbuffer.COLOR_WHITE)
+            end
+            if border > 0 then
+                bb:paintRect(0, size.h - border, size.w, border, Blitbuffer.COLOR_BLACK)
+            end
+        end
         if keep_card then
             -- the card stays in the cache for the next page: only the progress column is freed
             if side_part then pcall(function() side_part:free() end) end
