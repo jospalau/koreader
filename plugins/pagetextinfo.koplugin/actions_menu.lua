@@ -705,7 +705,10 @@ return function(PageTextInfo)
         local sync_header = string.format("KOReader sync - %s:%s", tostring(rsync_server), tostring(rsync_port))
 
         local actions = {
-            { header = sync_header, label = "Sync code",  callback = function() self:onSynchronizeCode() end },
+            { header = sync_header,
+              -- Tap on the header: rsync server/port settings
+              header_callback = function() self:showRsyncSettings() end,
+              label = "Sync code",  callback = function() self:onSynchronizeCode() end },
             { label = "Sync books", callback = function() self:onSyncBooks() end },
             { label = "Pull conf",  callback = function() self:onPullConfig() end },
             { label = "Push conf",  callback = function() self:onPushConfig() end },
@@ -882,6 +885,56 @@ return function(PageTextInfo)
         }
     end
 
+    -- Rsync settings window: server and port (same settings used by the sync scripts).
+    -- When it is closed, the actions menu is opened again so the header shows the new values.
+    function PageTextInfo:showRsyncSettings()
+        local MultiInputDialog = require("ui/widget/multiinputdialog")
+        local server = G_reader_settings:readSetting("rsync_server") or "192.168.50.252"
+        local port = G_reader_settings:readSetting("rsync_port") or "873"
+        local dialog
+        dialog = MultiInputDialog:new{
+            title = _("Rsync server"),
+            fields = {
+                { description = _("Server"), text = tostring(server), hint = "192.168.50.252" },
+                { description = _("Port"), text = tostring(port), hint = "873", input_type = "number" },
+            },
+            buttons = {
+                {
+                    {
+                        text = _("Cancel"),
+                        id = "close",
+                        callback = function()
+                            UIManager:close(dialog)
+                            self:onShowActionsMenu()
+                        end,
+                    },
+                    {
+                        text = _("Save"),
+                        is_enter_default = true,
+                        callback = function()
+                            local fields = dialog:getFields()
+                            local new_server = util.trim(fields[1] or "")
+                            local new_port = util.trim(fields[2] or "")
+                            -- same defaults as readerrsync.lua
+                            if new_server == "" then new_server = "192.168.50.252" end
+                            local port_num = tonumber(new_port)
+                            if not port_num or port_num < 1 or port_num > 65535 then
+                                new_port = "873"
+                            end
+                            G_reader_settings:saveSetting("rsync_server", new_server)
+                            G_reader_settings:saveSetting("rsync_port", new_port)
+                            G_reader_settings:flush()
+                            UIManager:close(dialog)
+                            self:onShowActionsMenu()
+                        end,
+                    },
+                },
+            },
+        }
+        UIManager:show(dialog)
+        dialog:onShowKeyboard()
+    end
+
     -- Close the menu and repaint the area underneath
     function PageTextInfo:closeActionsMenu()
         local UIManager = require("ui/uimanager")
@@ -1020,6 +1073,7 @@ return function(PageTextInfo)
         local thin = Screen:scaleBySize(1)
         local header_h = math.floor(font_px * 2.0)
         local cells = {}  -- { frame, callback }
+        local headers = {}  -- tappable section headers: { frame, callback }
 
         local dialog = InputContainer:new{
             dimen = Geom:new{ x = 0, y = 0, w = screen.w, h = screen.h },
@@ -1094,7 +1148,7 @@ return function(PageTextInfo)
                     table.insert(grid, row)
                     row = HorizontalGroup:new{}
                 end
-                table.insert(grid, FrameContainer:new{
+                local header_frame = FrameContainer:new{
                     bordersize = thin,
                     color = Blitbuffer.COLOR_BLACK,
                     background = Blitbuffer.COLOR_LIGHT_GRAY,
@@ -1109,7 +1163,11 @@ return function(PageTextInfo)
                             max_width = cell_w * COLUMNS - 2 * Size.padding.small,
                         },
                     },
-                })
+                }
+                table.insert(grid, header_frame)
+                if action.header_callback then
+                    table.insert(headers, { frame = header_frame, callback = action.header_callback })
+                end
             end
 
             if action.full_width and #row > 0 then
@@ -1216,6 +1274,14 @@ return function(PageTextInfo)
                     NetworkMgr:runWhenOnline(check)
                 end
                 return true
+            end
+            -- Tap on a section header with its own action (e.g. "KOReader sync" -> rsync settings)
+            for _, h in ipairs(headers) do
+                if h.frame.dimen and ges.pos:intersectWith(h.frame.dimen) then
+                    self.plugin:closeActionsMenu()
+                    UIManager:nextTick(h.callback)
+                    return true
+                end
             end
             -- Tap on an option: close the menu, then run the action
             for _, cell in ipairs(cells) do

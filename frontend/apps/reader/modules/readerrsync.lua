@@ -53,6 +53,8 @@ function RSync:addToMainMenu(menu_items)
         sub_item_table = {
             {
                 text_func = function()
+                    -- read the setting every time (it can also be changed from the actions menu)
+                    self.server = G_reader_settings:readSetting("rsync_server", "192.168.50.252")
                     return T(_("Server: %1"), self.server)
                 end,
                 keep_menu_open = true,
@@ -61,7 +63,7 @@ function RSync:addToMainMenu(menu_items)
                     local server_dialog
                     server_dialog = InputDialog:new{
                         title = _("Set server"),
-                        input = self.server,
+                        input = G_reader_settings:readSetting("rsync_server", "192.168.50.252"),
                         input_type = "string",
                         input_hint = _("Server (default is 192.168.50.252)"),
                         buttons =  {
@@ -97,6 +99,7 @@ function RSync:addToMainMenu(menu_items)
             },
             {
                 text_func = function()
+                    self.port = G_reader_settings:readSetting("rsync_port", "873")
                     return T(_("Port: %1"), self.port)
                 end,
                 keep_menu_open = true,
@@ -105,7 +108,7 @@ function RSync:addToMainMenu(menu_items)
                     local port_dialog
                     port_dialog = InputDialog:new{
                         title = _("Set custom port"),
-                        input = self.port,
+                        input = tostring(G_reader_settings:readSetting("rsync_port", "873")),
                         input_type = "number",
                         input_hint = _("Port number (default is 873)"),
                         buttons =  {
