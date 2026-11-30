@@ -5635,8 +5635,6 @@ function PageTextInfo:buildBottomHero(mode, opts)
             radius = 0,
             margin = 0,
             padding = style == "plain" and 0 or Screen:scaleBySize(HERO_SETT.bottom_padding),
-            -- anchored to the bottom edge of the screen: no air below the hero (the "box" keeps it inside its border)
-            padding_bottom = style ~= "box" and 0 or nil,
             hero,
         }
         local fsize = frame:getSize()
@@ -5659,8 +5657,8 @@ function PageTextInfo:buildBottomHero(mode, opts)
             paintHeroCorners(bb, size.w, size.h)
         end
         bb:invert()
-        -- both the cover text banner and the hero sit flush with the bottom edge of the screen
-        local gap = 0
+        -- the cover text banner sits flush with the bottom edge of the screen; the hero keeps a small gap
+        local gap = plain and 0 or Screen:scaleBySize(HERO_SETT.outer_gap)
         -- height taken at the bottom of the screen (picture + gap), used for the bottom margin
         self.bottom_picture_px = size.h + gap
         custombg:setBottomImage(bb, gap, true)
