@@ -826,15 +826,18 @@ function TopBar:onReaderReady()
 
     local duration_raw = math.floor((os.time() - self.start_session_time))
 
-    if duration_raw < self.ui.statistics.min_time_valid_session or self.ui.statistics._total_pages < self.ui.statistics.min_pages_valid_session then
+    -- min_time_valid_session, min_pages_valid_session and _total_pages only exist in my statistics plugin
+    local st = self.ui.statistics
+    if st and st.min_time_valid_session and st.min_pages_valid_session and st._total_pages
+        and (duration_raw < st.min_time_valid_session or st._total_pages < st.min_pages_valid_session) then
         self.start_session_time = os.time()
         self.init_page = nil
         self.init_page_screens = nil
     end
 
     self.wpm_session = 0
-    if duration_raw > 0 and self.ui.statistics._total_words then
-        self.wpm_session = math.floor(self.ui.statistics._total_words/duration_raw)
+    if duration_raw > 0 and st and st._total_words then
+        self.wpm_session = math.floor(st._total_words/duration_raw)
     end
 
     self.wpm_text = TextWidget:new{
@@ -1206,7 +1209,9 @@ function TopBar:onReaderReady()
     end
     self.status_bar = self.view.footer_visible
     self.pub_date = self:getPublicationDateBook()
-    self.total_words = select(2, self.ui.document:getBookCharactersCount())
+    -- getBookCharactersCount only exists in my crengine document (it returns characters, words)
+    self.total_words = self.ui.document.getBookCharactersCount
+        and select(2, self.ui.document:getBookCharactersCount()) or 0
     self.origin_book = self:getOriginBook()
 
 end
@@ -2272,9 +2277,13 @@ function TopBar:toggleBar(light_on)
                 legi and legi:classifyLeading(leading_factor, x_height2, ascender, descender) or "?")
         end
 
-        local hours_to_read = tonumber(self.total_words)/(self.avg_wpm * 60)
-        local progress =  math.floor(100/hours_to_read * 10)/10
-        self.total_wordsk = tostring(math.floor(self.total_words/1000))
+        -- No words (stock crengine) or no average wpm: 0% instead of a division by zero
+        local hours_to_read = (tonumber(self.total_words) or 0)/((tonumber(self.avg_wpm) or 0) * 60)
+        local progress = 0
+        if hours_to_read > 0 and hours_to_read < math.huge then
+            progress = math.floor(100/hours_to_read * 10)/10
+        end
+        self.total_wordsk = tostring(math.floor((tonumber(self.total_words) or 0)/1000))
         self.book_stats_text:setText(self.total_wordsk .. "kw|"
         .. tostring(self.sessions_current_book) .. "s|" .. tostring(progress) .. "%|"
         .. read_book)
@@ -2714,7 +2723,8 @@ function TopBar:paintTo(bb, x, y)
         self.ignore_corners_widget_container[1]:setText(self.ignore_corners)
         local duration_raw =  math.floor(((os.time() - self.start_session_time)/60)* 100) / 100
         local wpm = 0
-        if self.ui.statistics._total_words > 0 then
+        -- _total_words only exists in my statistics plugin
+        if self.ui.statistics and self.ui.statistics._total_words and self.ui.statistics._total_words > 0 and duration_raw > 0 then
             wpm = math.floor(self.ui.statistics._total_words/duration_raw)
         end
         local wpm_frame = FrameContainer:new{

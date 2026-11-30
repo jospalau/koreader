@@ -4114,7 +4114,9 @@ function PageTextInfo:paintTo(bb, x, y)
     local total_words = 0
     if self.settings:isTrue("show_footer_separator") then
         LineWidget = require("ui/widget/linewidget")
-        local footer_height = self.ui.view.footer:getHeight2()
+        -- getHeight2 only exists in my readerfooter
+        local footer = self.ui.view.footer
+        local footer_height = footer.getHeight2 and footer:getHeight2() or footer:getHeight()
         local separator_line = LineWidget:new{
             dimen = Geom:new{
                 w = Screen:getWidth(),
@@ -4435,9 +4437,11 @@ end
 
 function PageTextInfo:onPrintWpmSessionFbink()
     if util.getFileNameSuffix(self.ui.document.file) ~= "epub" then return end
+    if not self.ui.statistics then return end
     local duration_raw =  math.floor(((os.time() - self.ui.statistics.start_current_period)/60)* 100) / 100
     local wpm_session,_words_session = duration_raw
-    if duration_raw == 0 then
+    -- _total_words only exists in my statistics plugin
+    if duration_raw == 0 or not self.ui.statistics._total_words then
         wpm_session = 0
         words_session = 0
     else
