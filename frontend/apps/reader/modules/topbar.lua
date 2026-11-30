@@ -839,7 +839,7 @@ function TopBar:onReaderReady()
 
     self.wpm_text = TextWidget:new{
         text = self.wpm_session .. "wpm",
-        face = Font:getFace("myfont3"),
+        face = (Font:getFace("myfont3", 14) or Font:getFace("DroidSansMono.ttf", 14)),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
@@ -847,13 +847,13 @@ function TopBar:onReaderReady()
 
     self.session_time_text = TextWidget:new{
         text = "",
-        face = Font:getFace("myfont3"),
+        face = (Font:getFace("myfont3", 14) or Font:getFace("DroidSansMono.ttf", 14)),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
     self.test_light_text = TextWidget:new{
         text = "",
-        face = Font:getFace("myfont3"),
+        face = (Font:getFace("myfont3", 14) or Font:getFace("DroidSansMono.ttf", 14)),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
@@ -862,13 +862,13 @@ function TopBar:onReaderReady()
     -- keep the title away from the indicator)
     self.margin_mark_text = TextWidget:new{
         text = "",
-        face = Font:getFace("myfont3"),
+        face = (Font:getFace("myfont3", 14) or Font:getFace("DroidSansMono.ttf", 14)),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
     self.light_rest_text = TextWidget:new{
         text = "",
-        face = Font:getFace("myfont3"),
+        face = (Font:getFace("myfont3", 14) or Font:getFace("DroidSansMono.ttf", 14)),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
@@ -885,7 +885,7 @@ function TopBar:onReaderReady()
     and self.settings:readSetting("font_size_times_progress") or 12
     self.progress_book_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
@@ -897,7 +897,7 @@ function TopBar:onReaderReady()
 
     self.current_page_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         forced_baseline = forced_baseline,
         forced_height = forced_height,
@@ -905,7 +905,7 @@ function TopBar:onReaderReady()
 
     self.chapter_pages_left_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         forced_baseline = forced_baseline,
         forced_height = forced_height,
@@ -913,7 +913,7 @@ function TopBar:onReaderReady()
 
     self.progress_chapter_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         forced_baseline = forced_baseline,
         forced_height = forced_height,
@@ -921,7 +921,7 @@ function TopBar:onReaderReady()
 
     self.times_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         forced_baseline = forced_baseline,
         forced_height = forced_height,
@@ -930,26 +930,26 @@ function TopBar:onReaderReady()
 
     self.book_stats_text = TextWidget:new{
         text =  "",
-        face = Font:getFace("myfont3", 12),
+        face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
     self.typography_text = TextWidget:new{
         text =  "",
-        face = Font:getFace("myfont3", 12),
+        face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
     self.time_battery_text = TextWidget:new{
         text =  "",
-        face = Font:getFace("myfont3", 12),
+        face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
         fgcolor = Blitbuffer.COLOR_BLACK,
         invert = true,
     }
 
     self.goal_text = TextWidget:new{
         text =  "",
-        face = Font:getFace("myfont3", 12),
+        face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
@@ -975,7 +975,7 @@ function TopBar:onReaderReady()
 
     self.title_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         bold = true,
         -- forced_baseline = forced_baseline,
@@ -984,7 +984,7 @@ function TopBar:onReaderReady()
 
     self.series_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size - 8),
+        face = (Font:getFace(font, font_size - 8) or Font:getFace("DroidSansMono.ttf", font_size - 8)),
         fgcolor = Blitbuffer.COLOR_BLACK,
         bold = true,
         -- forced_baseline = forced_baseline - 4,
@@ -993,7 +993,7 @@ function TopBar:onReaderReady()
 
     self.chapter_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         bold = true,
         forced_baseline = forced_baseline,
@@ -1007,7 +1007,7 @@ function TopBar:onReaderReady()
 
     self.author_text = TextWidget:new{
         text =  "",
-        face = Font:getFace("myfont3", 8),
+        face = (Font:getFace("myfont3", 8) or Font:getFace("DroidSansMono.ttf", 8)),
         bold = true,
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
@@ -1410,7 +1410,7 @@ function TopBar:changeAllWidgetFaces()
     and self.settings:readSetting("font_size_times_progress") or 12
     self.progress_book_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
@@ -1422,7 +1422,7 @@ function TopBar:changeAllWidgetFaces()
 
     self.current_page_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         forced_baseline = forced_baseline,
         forced_height = forced_height,
@@ -1430,7 +1430,7 @@ function TopBar:changeAllWidgetFaces()
 
     self.progress_chapter_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         forced_baseline = forced_baseline,
         forced_height = forced_height,
@@ -1438,7 +1438,7 @@ function TopBar:changeAllWidgetFaces()
 
     self.times_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         forced_baseline = forced_baseline,
         forced_height = forced_height,
@@ -1486,21 +1486,21 @@ function TopBar:changeAllWidgetFaces()
 
     self.title_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         bold = true,
     }
 
     self.series_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size - 8),
+        face = (Font:getFace(font, font_size - 8) or Font:getFace("DroidSansMono.ttf", font_size - 8)),
         fgcolor = Blitbuffer.COLOR_BLACK,
         bold = true,
     }
 
     self.chapter_text = TextWidget:new{
         text =  "",
-        face = Font:getFace(font, font_size),
+        face = Font:getFace(font, font_size) or Font:getFace("DroidSansMono.ttf", font_size),
         fgcolor = Blitbuffer.COLOR_BLACK,
         bold = true,
         forced_baseline = forced_baseline,
@@ -2362,7 +2362,7 @@ function TopBar:toggleBar(light_on)
         local text_widget_container = TextWidget:new{
             text = self.chapter_widget_container[1].text:gsub(" ", "\u{00A0}"), -- no-break-space
             max_width = chapter_max_w,
-            face = Font:getFace(title_font, title_font_size),
+            face = (Font:getFace(title_font, title_font_size) or Font:getFace("DroidSansMono.ttf", title_font_size)),
 
             bold = true,
         }
@@ -2722,7 +2722,7 @@ function TopBar:paintTo(bb, x, y)
                 dimen = Geom:new(),
                 TextWidget:new{
                     text = wpm .. "wpm",
-                    face = Font:getFace("myfont"),
+                    face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
                     fgcolor = Blitbuffer.COLOR_GRAY,
                 }
             },
@@ -2744,7 +2744,7 @@ function TopBar:paintTo(bb, x, y)
             dimen = Geom:new(),
             TextWidget:new{
                 text = mem .. "MB",
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
                 fgcolor = Blitbuffer.COLOR_GRAY,
             }
         }
@@ -2753,7 +2753,7 @@ function TopBar:paintTo(bb, x, y)
             dimen = Geom:new(),
             TextWidget:new{
                 text = mem_diff .. "MB",
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
                 fgcolor = Blitbuffer.COLOR_GRAY,
             }
         }
@@ -2765,7 +2765,7 @@ function TopBar:paintTo(bb, x, y)
             dimen = Geom:new(),
             TextWidget:new{
                 text = battery_lvl .. "%",
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
                 fgcolor = Blitbuffer.COLOR_GRAY,
             }
         }
@@ -2774,7 +2774,7 @@ function TopBar:paintTo(bb, x, y)
             dimen = Geom:new(),
             TextWidget:new{
                 text = (self.initial_battery_lvl - battery_lvl) .. "%",
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
                 fgcolor = Blitbuffer.COLOR_GRAY,
             }
         }
@@ -2979,7 +2979,7 @@ function TopBar:paintTo(bb, x, y)
             dimen = Geom:new(),
             TextWidget:new{
                 text =  "",
-                face = Font:getFace("myfont3", 12),
+                face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                 fgcolor = Blitbuffer.COLOR_BLACK,
             },
         }
@@ -2987,7 +2987,7 @@ function TopBar:paintTo(bb, x, y)
             dimen = Geom:new(),
             TextWidget:new{
                 text =  "",
-                face = Font:getFace("myfont3", 12),
+                face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                 fgcolor = Blitbuffer.COLOR_BLACK,
             },
         }
@@ -3036,7 +3036,7 @@ function TopBar:paintTo(bb, x, y)
         else
             local times_text_widget_container = TextWidget:new{
                 text =  "",
-                face = Font:getFace("myfont3", 12),
+                face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                 fgcolor = Blitbuffer.COLOR_BLACK,
                 invert = true,
             }
@@ -3064,7 +3064,7 @@ function TopBar:paintTo(bb, x, y)
                 dimen = Geom:new(),
                 TextWidget:new{
                     text =  "",
-                    face = Font:getFace("myfont3", 12),
+                    face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                     bold = true,
                     fgcolor = Blitbuffer.COLOR_BLACK,
                 },
@@ -3089,7 +3089,7 @@ function TopBar:paintTo(bb, x, y)
                 dimen = Geom:new(),
                 TextWidget:new{
                     text =  "aa",
-                    face = Font:getFace("myfont3", 12),
+                    face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                     bold = true,
                     fgcolor = Blitbuffer.COLOR_BLACK,
                 },
@@ -3142,7 +3142,7 @@ function TopBar:paintTo(bb, x, y)
                 dimen = Geom:new(),
                 TextWidget:new{
                     text =  "",
-                    face = Font:getFace("myfont3", 12),
+                    face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                     bold = true,
                     fgcolor = Blitbuffer.COLOR_BLACK,
                 },
@@ -3236,12 +3236,12 @@ function TopBar:paintToDisabled(bb, x, y)
     local face_big = Font:getFace(
         font,
         font_size
-    )
+    ) or Font:getFace("DroidSansMono.ttf", font_size)
 
     local face_small = Font:getFace(
         font,
         font_size - 6
-    )
+    ) or Font:getFace("DroidSansMono.ttf", font_size - 6)
 
     local size_big = font_size
     local size_small = size_big - 6
@@ -3275,7 +3275,7 @@ function TopBar:paintToDisabled(bb, x, y)
     -- }
 
 
-    self.chapter_pages_left_text.face = Font:getFace(font, size_small)
+    self.chapter_pages_left_text.face = (Font:getFace(font, size_small) or Font:getFace("DroidSansMono.ttf", size_small))
     -- self.chapter_pages_left_text.forced_baseline = self.current_page_widget_container[1].forced_baseline - size_big
     -- self.chapter_pages_left_text.forced_baseline = self.current_page_widget_container[1].forced_baseline + size_small
     -- self.chapter_pages_left_text.forced_baseline = self.current_page_widget_container[1].forced_baseline - center_offset
