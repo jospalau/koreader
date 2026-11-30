@@ -10,7 +10,9 @@
 -- keeps working: isXHeightMode, applyDefaultXHeight, hasRemStyles,
 -- reapplyFontCompensation, warmUpOnReady, warmUpCaches)
 --
--- Sizes are set in pt only, exactly as chosen. The x-height shown in the title is
+-- The size presets (~1.5 / ~1.7 / ~1.9 mm, and "Reset defaults") are x-heights in mm, rem of
+-- the book included: the size in pt is worked out from the x-height the title shows. The fine
+-- size buttons step to the next size with another x-height (one row of pixels). The x-height shown in the title is
 -- measured as the eye sees it (rows of pixels): asked to the engine when the patched
 -- koreader-base is there (doc:getGlyphTops), else read through FreeType with the same
 -- load flags crengine uses (shown with a "~"), else the design value stored in the
@@ -65,8 +67,7 @@ end
 
 return function(PageTextInfo)
 
-local WEIGHT_STEP = 0.5
-local FONT_STEP_PT = 0.5          -- one tap of the fine size buttons
+local FONT_STEP_PT = 0.5          -- one tap of the fine size buttons when the x-height cannot be measured
 -- Buttons tapped while a change is being applied are remembered (see applyButtons);
 -- this is the most that are kept
 local MAX_QUEUED_TAPS = 6
@@ -98,11 +99,133 @@ local TITLE_FONT_SIZE, TITLE_FONT_MIN = 14, 9  -- title block
 local CONTRAST_MIN, CONTRAST_MAX = 0, 56
 local CONTRAST_DEFAULT = 15
 
--- Size presets, in pt. "Default" (also what "Reset defaults" applies) is fixed.
+-- Size presets, as the x-height of the text in mm (rem of the book included): the size in pt is worked out from the
+-- x-height the title shows (getFontXHeightInfo), so the same preset gives the same x-height in every font and book.
+-- The middle one (XH_DEFAULT) is also what "Reset defaults" applies. The pt values are only used when the x-height cannot be measured.
+local XH_SMALL, XH_DEFAULT, XH_BIG = 1.50, 1.70, 1.90
 local PT_DEFAULT_SIZE = 9.5
 local PT_SMALL, PT_BIG = 8.5, 11
 local function defaultFontSize()
     return PT_DEFAULT_SIZE
+end
+
+-- x-height of a face at the size now set, the same figure as the title (rem of the book included and, for the face now
+-- in the book, checked against the page). face nil: the face now in the book. nil when it cannot be measured.
+local function xHeightInfoOf(ui, face)
+    local ok, info = pcall(function()
+        return PageTextInfo.getFontXHeightInfo(ui.pagetextinfo or { ui = ui }, face or (ui.font and ui.font.font_face))
+    end)
+    if ok and info and info.mm and info.mm > 0 then return info end
+end
+
+-- Half a pixel of the screen, in mm: an x-height closer than this to the target is already the target (the text is
+-- drawn in whole pixels, so it cannot get any closer)
+local function xHeightTolerance()
+    local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
+    return 25.4 / dpi / 2
+end
+
+-- Size in pt that gives target_mm with face (nil: the face now in the book). It returns the size now set when the
+-- x-height is already the target, and nil when it cannot be measured.
+-- The x-height the title shows is a whole number of pixel rows, so a plain rule of three over it can land one row off,
+-- and a second tap could then jump back and forth between two sizes. So the sizes around the rule of three are
+-- measured with the same figures as the title (typography.lua, getRawFontXHeightMmAtPx: engine or FreeType, rem of
+-- the book included) and the closest one wins. For the face now in the book the title may show the x-height checked
+-- against the page: the difference between it and the font's own is kept for the sizes measured (factor).
+-- Without typography.lua, or when the pt -> px rule of crengine cannot be confirmed, the plain rule of three is used.
+local SEARCH_PX = 3   -- sizes looked at on each side of the rule of three
+
+-- What is needed to measure the x-height at other sizes, with the same figures as the title: nil when it cannot be
+-- done (no typography.lua, nothing measured, or the pt -> px rule of crengine is not the one assumed).
+--   legi: the object of typography.lua; face; px_now: chosen size in px now drawn; dpi; info: x-height now (title)
+--   factor: x-height of the title / the font's own at px_now (for the face now in the book the title may show the one
+--           checked against the page; the difference is kept for the sizes measured)
+local function xHeightSearch(ui, face)
+    local ctx
+    pcall(function()
+        local cur = ui.font.configurable.font_size
+        local info = xHeightInfoOf(ui, face)
+        if not (info and cur and cur > 0) then return end
+        local tb = ui.view and ui.view.topbar
+        local legi = tb and tb.legi
+        if not (legi and legi.getRawFontXHeightMmAtPx) then return end
+        face = face or (ui.font and ui.font.font_face)
+        local px_now = ui.document._document:getFontSize()
+        if not (px_now and px_now > 0) then return end
+        -- pt -> px as crengine does it: whole pixels at this dpi, rounded down or to the nearest. If neither gives the
+        -- size now drawn, the rule is not the one assumed: no search
+        local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
+        local exact = cur * dpi / 72
+        if px_now ~= math.floor(exact + 1e-6) and px_now ~= math.floor(exact + 0.5) then return end
+        local raw_now = legi:getRawFontXHeightMmAtPx(face, px_now)
+        if not (raw_now and raw_now > 0) then return end
+        ctx = { legi = legi, face = face, px_now = px_now, dpi = dpi, info = info, cur = cur,
+                factor = info.mm / raw_now }
+    end)
+    return ctx
+end
+
+-- x-height (mm, as the title would show it) if the chosen size were px pixels
+local function xHeightAtPx(ctx, px)
+    local ok, mm = pcall(ctx.legi.getRawFontXHeightMmAtPx, ctx.legi, ctx.face, px)
+    return ok and mm and mm * ctx.factor or nil
+end
+
+-- pt that crengine draws at px pixels: a quarter of a pixel above the whole size, so it is the same px whether
+-- crengine rounds down or to the nearest
+local function ptForPx(ctx, px)
+    return (px + 0.25) * 72 / ctx.dpi
+end
+
+local function sizeForXHeight(ui, target_mm, face)
+    local cur = ui.font.configurable.font_size
+    local info = xHeightInfoOf(ui, face)
+    if not (info and cur and cur > 0) then return nil end
+    if math.abs(info.mm - target_mm) <= xHeightTolerance() then return cur end
+    local rule_of_three = cur * target_mm / info.mm
+    local ctx = xHeightSearch(ui, face)
+    if not ctx then return rule_of_three end
+    local guess = ctx.px_now * target_mm / info.mm
+    local best_px, best_diff
+    for px = math.max(4, math.floor(guess) - SEARCH_PX), math.ceil(guess) + SEARCH_PX do
+        local mm = xHeightAtPx(ctx, px)
+        if mm then
+            local diff = math.abs(mm - target_mm)
+            -- ties: the size closest to the rule of three
+            if not best_diff or diff < best_diff - 1e-9
+                    or (math.abs(diff - best_diff) <= 1e-9 and math.abs(px - guess) < math.abs(best_px - guess)) then
+                best_px, best_diff = px, diff
+            end
+        end
+    end
+    if not best_px then return rule_of_three end
+    dlog("sizeForXHeight:", target_mm, "mm: px", ctx.px_now, "->", best_px, "(", best_diff, "mm off )")
+    -- the size now set is already the closest one: kept as it is
+    if best_px == ctx.px_now then return cur, best_px end
+    return ptForPx(ctx, best_px), best_px
+end
+
+-- The last size preset applied: { target_mm, px, face }. A preset whose x-height cannot be exactly the target (the
+-- text is drawn in whole rows of pixels) shows as active while the book is still at the px it chose, with the same
+-- face. Only a number is compared, nothing is measured: opening the menu is as fast as before.
+local _last_preset
+
+local function rememberPreset(target_mm, px, face)
+    _last_preset = px and { target_mm = target_mm, px = px, face = face } or nil
+end
+
+-- Whether the text is now at the preset target_mm (the button shows as active): its x-height is within half a pixel
+-- of it, or it is the last preset applied and the book is still at the size it chose (_last_preset). Nothing is
+-- measured here (the x-height of the title is given). fallback_pt: compared with the size when the x-height cannot be
+-- measured.
+local function isXHeightPreset(ui, info, target_mm, fallback_pt)
+    local fs = ui.font.configurable.font_size
+    if not info then return fs and math.abs(fs - fallback_pt) < 0.001 end
+    if math.abs(info.mm - target_mm) <= xHeightTolerance() then return true end
+    local last = _last_preset
+    if not (last and last.target_mm == target_mm) then return false end
+    local ok, px = pcall(function() return ui.document._document:getFontSize() end)
+    return ok and px == last.px and last.face == (ui.font and ui.font.font_face) or false
 end
 
 -- Line spacing presets. All my Calibre books were converted so every
@@ -120,15 +243,70 @@ local LINE_SPACINGS = {
     { percent = 117, label = "1.4em" },
 }
 
--- {left, top, right, bottom}: use the same units your margins option uses
-local MARGIN_PRESETS = {
-    { label = "Default (small)", value = { 15, 15, 15, 10 } },
-    { label = "Slightly bigger", value = { 20, 40, 20, 35 } },
-    { label = "Big",             value = { 50, 50, 50, 50 } },
-    { label = "Bigger",          value = { 70, 70, 70, 70 } },
+-- Margin presets: the same four as the tap top left (PageTextInfo.margin_presets in main.lua), in the same order,
+-- shown as "1" "2" "3" "4". {left, top, right, bottom}. This copy is only used if main.lua has none.
+local FALLBACK_MARGIN_PRESETS = {
+    { 15, 15, 15, 15 },
+    { 35, 50, 35, 50 },
+    { 42, 60, 42, 60 },
+    { 100, 50, 100, 50, hidden_top_bottom = 15 },
 }
+local function marginPresets()
+    return PageTextInfo.margin_presets or FALLBACK_MARGIN_PRESETS
+end
+
+-- Margins of preset i exactly as the tap top left applies them: hidden_top_bottom when the top bar is "hidden",
+-- the bottom of the custombg picture when there is one
+local function presetMargins(ui, i)
+    local p = marginPresets()[i]
+    local t = { p[1], p[2], p[3], p[4] }
+    local pti = ui.pagetextinfo
+    if pti then
+        if p.hidden_top_bottom and pti.view and pti.view.topbar and pti.getTopBarMode
+            and pti:getTopBarMode() == "hidden" then
+            t[2], t[4] = p.hidden_top_bottom, p.hidden_top_bottom
+        end
+        local pb = pti.getPictureBottomMargin and pti:getPictureBottomMargin()
+        if pb then t[4] = pb end
+    end
+    return t
+end
+
 local DEFAULTS = { font_face = "Capita", line_spacing = 100, font_base_weight = 0,
-                   margins = MARGIN_PRESETS[1].value }
+                   margins = { 15, 15, 15, 15 } }   -- preset 1 (seed for new books)
+
+-- Weight and contrast: the same values and labels as KOReader's bottom bar (ui/data/creoptions), read from KOReader
+-- itself; these copies are only used if it cannot be read
+local BAR_WEIGHT = { labels = { "-1", "-½", "0", "+½", "1", "+1½", "3" },
+                     values = { -1, -0.5, 0, 0.5, 1, 1.5, 3 } }
+local BAR_CONTRAST = { labels = { "0.8", "1", "1.45", "1.9", "2.5", "4", "8", "15" },
+                       values = { 10, 15, 25, 30, 36, 43, 49, 56 } }
+local _bar_read = false
+local function readBarOptions()
+    if _bar_read then return end
+    _bar_read = true
+    local ok, opts = pcall(require, "ui/data/creoptions")
+    if not ok or type(opts) ~= "table" then return end
+    for __, section in ipairs(opts) do
+        for __, o in ipairs(section.options or {}) do
+            local values = o.values or o.args
+            if type(values) == "table" and #values > 0 then
+                local labels = {}
+                local src = o.toggle or o.labels
+                for k, v in ipairs(values) do
+                    local l = src and src[k]
+                    if type(l) == "number" then l = string.format("%g", l) end
+                    labels[k] = type(l) == "string" and l or string.format("%g", v)
+                end
+                if o.name == "font_base_weight" then
+                    BAR_WEIGHT = { labels = labels, values = values }
+                elseif o.name == "font_gamma" then
+                    BAR_CONTRAST = { labels = labels, values = values }
+                end
+            end
+        end
+    end
+end
 
 local GAMMA_TABLE = { 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9,
     0.95, 0.98, 1, 1.02, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.35, 1.4, 1.45,
@@ -195,9 +373,39 @@ local function setFontSize(ui, pt)
     dlog("setFontSize:", pt)
 end
 
--- Fine step of the size: FONT_STEP_PT up or down
+-- Size preset: the size that gives target_mm of x-height (fallback_pt when it cannot be measured). Nothing is done when
+-- the x-height is already the target, so tapping the active preset does not lay the book out again.
+local function setFontXHeight(ui, target_mm, fallback_pt)
+    local pt, px = sizeForXHeight(ui, target_mm)
+    pt = pt or fallback_pt
+    dlog("setFontXHeight:", target_mm, "mm ->", pt, "pt")
+    rememberPreset(target_mm, px, ui.font and ui.font.font_face)
+    if pt ~= ui.font.configurable.font_size then setFontSize(ui, pt) end
+end
+
+-- Fine step of the size: to the next size up or down whose x-height is different (one row of pixels more or less), so
+-- every tap changes the text and the x-height of the title. A plain step in pt often gave the same rows of pixels
+-- (the size changed, the x-height shown did not). Without x-height figures: FONT_STEP_PT, as before.
+local MAX_STEP_PX = 12   -- sizes tried before giving up (the next row is normally 1 or 2 px away)
 local function stepFontSize(ui, dir)
     local cur = ui.font.configurable.font_size or defaultFontSize()
+    local ctx = xHeightSearch(ui)
+    if ctx then
+        local now_mm = ctx.info.mm
+        -- a tenth of a pixel row: the same rows give the same figure
+        local eps = 25.4 / ctx.dpi / 10
+        for k = 1, MAX_STEP_PX do
+            local px = ctx.px_now + dir * k
+            if px < 4 then break end
+            local mm = xHeightAtPx(ctx, px)
+            if mm and ((dir > 0 and mm > now_mm + eps) or (dir < 0 and mm < now_mm - eps)) then
+                dlog("stepFontSize:", dir, "px", ctx.px_now, "->", px, "x-height", now_mm, "->", mm)
+                setFontSize(ui, ptForPx(ctx, px))
+                return
+            end
+        end
+        dlog("stepFontSize: no other x-height within", MAX_STEP_PX, "px, plain step")
+    end
     setFontSize(ui, cur + dir * FONT_STEP_PT)
 end
 
@@ -242,10 +450,6 @@ local function setWeight(ui, w)
     ui.font:onSetFontBaseWeight(w)
 end
 
--- Fine step of the weight (a missing value counts as 0, like everywhere else)
-local function stepWeight(ui, dir)
-    setWeight(ui, (ui.document.configurable.font_base_weight or 0) + dir * WEIGHT_STEP)
-end
 
 -- `apply` is the change itself (it sends its own UpdatePos). It is batched, as KOReader
 -- does for several changes, so the page is laid out ONCE and the input is inhibited
@@ -292,14 +496,9 @@ local function setContrast(ui, g)
     rerenderOnce(ui, function() ui.font:onSetFontGamma(g) end)
 end
 
--- One index at a time over KOReader's full gamma table (0..56)
-local function stepContrast(ui, dir)
-    setContrast(ui, getContrast(ui) + dir)
-end
-
 -- Save the current font face as KOReader's default for new books (what "Reset
--- defaults" and a new book then use). The size is not saved: it is always
--- PT_DEFAULT_SIZE. Returns face.
+-- defaults" and a new book then use). The size is not saved: "Reset defaults"
+-- always sets the x-height XH_DEFAULT. Returns face.
 local function saveCurrentFontAsDefault(ui)
     local face = currentFace(ui)
     if not face then return nil end
@@ -313,12 +512,19 @@ end
 -- sends its own UpdatePos, which the batch holds until it is closed).
 local function resetDefaults(ui)
     dlog("resetDefaults")
+    -- Use the face saved with the long press; fall back to DEFAULTS.font_face
+    local face = G_reader_settings:readSetting("cre_font") or DEFAULTS.font_face
+    -- The size for the default x-height is worked out BEFORE the face is changed: inside the batch the book is not laid
+    -- out yet, so the x-height of the new face could not be checked against the page. Asked for a face that is not the
+    -- one in the book, the x-height comes from the font itself (rem of the book included)
+    local pt, px = sizeForXHeight(ui, XH_DEFAULT, face)
+    pt = pt or defaultFontSize()
+    rememberPreset(XH_DEFAULT, px, face)
     rerenderOnce(ui, function()
-        -- Use the face saved with the long press; fall back to DEFAULTS.font_face
-        setFontFace(ui, G_reader_settings:readSetting("cre_font") or DEFAULTS.font_face)
-        setFontSize(ui, defaultFontSize())
+        setFontFace(ui, face)
+        setFontSize(ui, pt)
         setLineSpacing(ui, DEFAULTS.line_spacing)
-        setMargins(ui, DEFAULTS.margins)
+        setMargins(ui, presetMargins(ui, 1))
         setWeight(ui, DEFAULTS.font_base_weight)
     end)
 end
@@ -536,7 +742,6 @@ end
 
 local function buildRows(ui)
     local conf = ui.document.configurable
-    local fs = ui.font.configurable.font_size
 
     -- The first button opens the fonts menu (font_selection_menu.lua). Handled in
     -- the dialog's onTap (open_fonts): the callback is not used, because the
@@ -544,15 +749,18 @@ local function buildRows(ui)
     local font_preset_row = {
         { text = "Face",    open_fonts = true, callback = function() end },
     }
+    -- Presets by x-height (see XH_SMALL...): measured once for the three buttons
+    local xh_info = xHeightInfoOf(ui)
     for __, p in ipairs({
-        { "Small",   PT_SMALL },
-        { "Default", defaultFontSize() },
-        { "Big",     PT_BIG },
+        { XH_SMALL,   PT_SMALL },
+        { XH_DEFAULT, defaultFontSize() },
+        { XH_BIG,     PT_BIG },
     }) do
         table.insert(font_preset_row, {
-            text = p[1],
-            callback = function(u) setFontSize(u, p[2]) end,
-            active = approx(fs, p[2]),
+            -- label: the x-height it gives, in mm ("~1.7")
+            text = string.format("~%.1f", p[1]),
+            callback = function(u) setFontXHeight(u, p[1], p[2]) end,
+            active = isXHeightPreset(ui, xh_info, p[1], p[2]),
         })
     end
     local font_step_row = {
@@ -564,15 +772,28 @@ local function buildRows(ui)
         { text = "▼", callback = function(u) stepLineSpacing(u, -1) end, repeatable = true },
         { text = "▲", callback = function(u) stepLineSpacing(u,  1) end, repeatable = true },
     }
-    local weight_row = {
-        { text = "▼", callback = function(u) stepWeight(u, -1) end, repeatable = true },
-        { text = "▲", callback = function(u) stepWeight(u,  1) end, repeatable = true },
-    }
+    -- Weight and contrast as in KOReader's bottom bar: one button per value, the current one active.
+    -- Several rows of at most 4 (the rows after the first have no title: they continue it)
+    readBarOptions()
+    local function choiceRows(bar, now, set, batched)
+        local out, row = {}, nil
+        for k, v in ipairs(bar.values) do
+            if not row or #row >= 4 then
+                row = {}
+                table.insert(out, row)
+            end
+            table.insert(row, {
+                text = bar.labels[k],
+                callback = function(u) set(u, v) end,
+                active = now ~= nil and math.abs(now - v) < 0.001,
+                batched = batched,
+            })
+        end
+        return out
+    end
+    local weight_rows = choiceRows(BAR_WEIGHT, conf.font_base_weight or 0, setWeight, nil)
     -- batched = true: laid out by rerenderOnce a tick after the callback
-    local contrast_row = {
-        { text = "▼", callback = function(u) stepContrast(u, -1) end, batched = true, repeatable = true },
-        { text = "▲", callback = function(u) stepContrast(u, 1) end, batched = true, repeatable = true },
-    }
+    local contrast_rows = choiceRows(BAR_CONTRAST, getContrast(ui), setContrast, true)
     local hinting_now = getHinting(ui)
     local hinting_row = {
         { text = "Off",    callback = function(u) setHinting(u, 0) end, active = hinting_now == 0, batched = true },
@@ -592,10 +813,10 @@ local function buildRows(ui)
         spacing_row,
         spacing_step_row,
         margins_row,
-        weight_row,
-        contrast_row,
-        hinting_row,
     }
+    for __, r in ipairs(weight_rows) do table.insert(rows, r) end
+    for __, r in ipairs(contrast_rows) do table.insert(rows, r) end
+    table.insert(rows, hinting_row)
     -- Section labels, shown to the left of each row (a row without a title
     -- gets none: it continues the one above)
     font_preset_row.title = "Font"
@@ -603,8 +824,8 @@ local function buildRows(ui)
     spacing_row.title = "Line spacing"
     spacing_step_row.title = "Fine spacing"
     margins_row.title = "Margins"
-    weight_row.title = "Weight"
-    contrast_row.title = "Contrast"
+    weight_rows[1].title = "Weight"
+    contrast_rows[1].title = "Contrast"
     hinting_row.title = "Hinting"
 
     local ls = conf.line_spacing
@@ -617,11 +838,21 @@ local function buildRows(ui)
             active = ls and math.abs(ls - spacing.percent) < 0.5,
         })
     end
-    for __, p in ipairs(MARGIN_PRESETS) do
+    -- Margin presets 1..4, the same as the tap top left. Active: the preset the top left tap recognizes
+    -- (left and right only, so a picture or the hidden top bar changing top/bottom still counts)
+    local pti = ui.pagetextinfo
+    local margin_idx = pti and pti.getCurrentPresetIndex and pti:getCurrentPresetIndex()
+    for i, p in ipairs(marginPresets()) do
+        local active
+        if pti and pti.getCurrentPresetIndex then
+            active = margin_idx == i
+        else
+            active = marginsMatch(conf, p) and true or false
+        end
         table.insert(margins_row, {
-            text = p.label,
-            callback = function(u) setMargins(u, p.value) end,
-            active = marginsMatch(conf, p.value) and true or false,
+            text = tostring(i),
+            callback = function(u) setMargins(u, presetMargins(u, i)) end,
+            active = active,
         })
     end
 
@@ -1251,7 +1482,7 @@ function PageTextInfo:onShowSettingsMenu()
         local ok, face = pcall(saveCurrentFontAsDefault, plugin.ui)
         local text
         if ok and face then
-            text = string.format("Default font saved:\n%s\n(default size: %gpt)", face, PT_DEFAULT_SIZE)
+            text = string.format("Default font saved:\n%s\n(default x-height: %.2fmm)", face, XH_DEFAULT)
         else
             -- face holds the error message when pcall fails
             require("logger").warn("[PTI] saveCurrentFontAsDefault failed:", face)

@@ -285,7 +285,9 @@ end
 -- estimated } or nil when it can't be read. `ratio` is the design x-height as a
 -- fraction of the em (from the font file); `mm` is the one drawn (rows of pixels).
 -- `estimated` is true when it did not come from the engine.
-local function xHeightInfo(ui, face, scale)
+-- px_at (optional): the chosen size in px to measure at, instead of the one now set in the book (the size presets of
+-- the settings menu look at the sizes around the current one)
+local function xHeightInfo(ui, face, scale, px_at)
     if not (ui and ui.document and face) then return nil end
     local t0 = os.clock()
     local ok, info = pcall(function()
@@ -297,7 +299,8 @@ local function xHeightInfo(ui, face, scale)
         -- Pixel size really drawn (whole pixels, as crengine does it)
         local px
         local okp, n = pcall(function() return ui.document._document:getFontSize() end)
-        if okp and n and n > 0 then px = n else px = math.floor(dpi * pt / 72 + 1e-6) end
+        if px_at then px = px_at
+        elseif okp and n and n > 0 then px = n else px = math.floor(dpi * pt / 72 + 1e-6) end
         -- Book text in rem: the pixel size really drawn is the chosen one times the factor
         if scale then px = math.max(1, math.floor(px * scale + 0.5)) end
         local hint = getHinting(ui)
@@ -463,13 +466,14 @@ local function bookRemScale(ui)
     return scale
 end
 
--- The font's own x-height at the size now set, rem factor of the book included (no page check)
-local function rawFontXHeightInfo(ui, face)
-    local xi = xHeightInfo(ui, face)
+-- The font's own x-height at the size now set, rem factor of the book included (no page check).
+-- px_at (optional): at this chosen size in px instead of the one now set
+local function rawFontXHeightInfo(ui, face, px_at)
+    local xi = xHeightInfo(ui, face, nil, px_at)
     local scale = xi and bookRemScale(ui)
     if scale then
         -- Asked again to the engine at the size really drawn (chosen size x factor)
-        local xs = xHeightInfo(ui, face, scale)
+        local xs = xHeightInfo(ui, face, scale, px_at)
         if xs then
             xs.rem = scale                   -- shown as "(rem)"
             xs.mm_nominal = xi.mm            -- at the size chosen, without the book's scale
@@ -551,6 +555,15 @@ function Typography:getFontXHeightInfo(face, raw)
     local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
     out.rows = out.mm * dpi / 25.4
     return out
+end
+
+-- The font's own x-height (mm, rem factor of the book included, no page check) if the chosen size were px pixels.
+-- Same measurement as getFontXHeightInfo(face, true) at the size now set. Used by the size presets of the settings
+-- menu to find the size whose x-height is the closest to the one wanted. nil when it cannot be read
+function Typography:getRawFontXHeightMmAtPx(face, px)
+    if not (px and px > 0) then return nil end
+    local xi = rawFontXHeightInfo(self.ui, face, px)
+    return xi and xi.mm
 end
 
 -- rem factor of the book's main text (nil: none, or a style tweak puts the text at the chosen size)

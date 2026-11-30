@@ -2450,52 +2450,22 @@ end
 -- Margin adjustment (moved here from ReaderUI:onAdjustMarginsTopbar and TopBar:onAdjustMarginsTopbar)
 
 -- Presets cycled through by the margin adjustment (tap top left), whatever bars are on.
--- Format: { left, top, right, bottom, xheight_mm = target font x-height } in configurable units (unscaled).
---   1 = minimal margins, 15 everywhere, font x-height 1.80 mm
---   2 = normal margins (35/50), font x-height 1.80 mm
---   3 = a little bit wider margins, keeping the ~sqrt(2) proportion (60/42 = 1.43, same as 50/35),
---       font x-height 1.80 mm
---   4 = big side margins (100) to get a narrow text column, top/bottom as preset 2 (50/50),
---       with a smaller font (x-height 1.35 mm). hidden_top_bottom: top and bottom used instead when the
---       top bar is in the "hidden" mode.
+-- Format: { left, top, right, bottom } in configurable units (unscaled).
+-- The presets only set the margins: the font size is never changed (it used to be set to a target x-height).
+--   1 = minimal margins, 15 everywhere
+--   2 = normal margins (35/50)
+--   3 = a little bit wider margins, keeping the ~sqrt(2) proportion (60/42 = 1.43, same as 50/35)
+--   4 = big side margins (100) to get a narrow text column, top/bottom as preset 2 (50/50).
+--       hidden_top_bottom: top and bottom used instead when the top bar is in the "hidden" mode.
 -- With a custombg picture at the bottom (image, hero, cover text) the bottom margin is the picture one.
 -- The left and right margins are different in every preset: they are what tells which preset is on
 -- (margins not matching any preset: the next tap goes to preset 1).
 PageTextInfo.margin_presets = {
-    { 15, 15, 15, 15, xheight_mm = 1.80 },
-    { 35, 50, 35, 50, xheight_mm = 1.80 },
-    { 42, 60, 42, 60, xheight_mm = 1.80 },
-    { 100, 50, 100, 50, xheight_mm = 1.35, hidden_top_bottom = 15 },
+    { 15, 15, 15, 15 },
+    { 35, 50, 35, 50 },
+    { 42, 60, 42, 60 },
+    { 100, 50, 100, 50, hidden_top_bottom = 15 },
 }
-
--- Sends an event while hiding any notification toast it (or the handlers it triggers) may show,
--- e.g. the "font size set" message. Notifications are blocked until two UI ticks after the
--- event so that toasts queued with nextTick() are covered too.
-local notifications_silenced = false
-local function sendEventSilently(event)
-    if notifications_silenced then
-        UIManager:sendEvent(event)
-        return
-    end
-    notifications_silenced = true
-    local orig_notify = Notification.notify
-    local orig_show = UIManager.show
-    Notification.notify = function() end
-    UIManager.show = function(self_, widget, ...)
-        local mt = widget and getmetatable(widget)
-        if mt and mt.__index == Notification then return end
-        return orig_show(self_, widget, ...)
-    end
-    local ok, err = pcall(UIManager.sendEvent, UIManager, event)
-    UIManager:nextTick(function()
-        UIManager:nextTick(function()
-            Notification.notify = orig_notify
-            UIManager.show = orig_show
-            notifications_silenced = false
-        end)
-    end)
-    if not ok then logger.warn("pagetextinfo: sendEventSilently failed:", err) end
-end
 
 -- Bottom margin while custombg shows a picture (configurable units, unscaled):
 --   hero / cover text: the real height of the picture + picture_bottom_air, so the text ends just above it
@@ -2597,44 +2567,9 @@ function PageTextInfo:applyMargins(t)
     return true
 end
 
--- Current effective x-height of the book font, in mm (nil if it cannot be measured).
--- Uses the plugin's own getXHeightMm() when available (the one shown in the top bar and
--- the settings menu); otherwise it measures the font face the same way the top bar does.
-function PageTextInfo:getCurrentXHeightMm()
-    if self.getXHeightMm then
-        local mm = self:getXHeightMm()
-        if mm and mm > 0 then return mm end
-    end
-    local ui = self.ui
-    local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
-    local size_pt = ui.document.configurable.font_size
-    local size_px = math.floor(dpi * size_pt / 72 + 0.5)
-    local face_name = (self.getFaceName and self:getFaceName())
-        or (ui.document._document:getFontFace():gsub("%s+", "") .. "-Regular")
-    local face = Font:getFace(face_name, size_px, 0, true)
-    if not face then return nil end
-    local xh = face.ftsize:getXHeight()
-    local xh_px = (xh < 1) and (xh * size_px) or xh
-    return xh_px * 25.4 / dpi
-end
-
--- Sets the font size so that the x-height gets target_mm. The x-height is linear in the
--- font size, so a single rule of three is enough (rounded to 0.1 pt). Nothing is done if the
--- x-height is already within 0.02 mm of the target. No message is shown.
-function PageTextInfo:setXHeightFont(target_mm)
-    if not target_mm then return end
-    local cfg = self.ui.document.configurable
-    local current_mm = self:getCurrentXHeightMm()
-    if not current_mm or current_mm <= 0 then return end
-    if math.abs(current_mm - target_mm) < 0.02 then return end
-    local new_size = math.floor(cfg.font_size * target_mm / current_mm * 10 + 0.5) / 10
-    if new_size == cfg.font_size then return end
-    sendEventSilently(Event:new("SetFontSize", new_size))
-end
-
 -- Same event name as before, so gestures/dispatcher actions keep working.
--- Tap top left: always the next preset (1 -> 2 -> 3 -> 4 -> 1), with its font x-height; its number is shown big
--- over the page for a moment. Top bar and footer are not looked at. Preset 4 (narrow column) with the top bar
+-- Tap top left: always the next preset (1 -> 2 -> 3 -> 4 -> 1), only its margins (the font size is not changed);
+-- its number is shown big over the page for a moment. Top bar and footer are not looked at. Preset 4 (narrow column) with the top bar
 -- "hidden": top and bottom 15. A custombg picture at the bottom sets the
 -- bottom margin (applyMargins).
 function PageTextInfo:onAdjustMarginsTopbar()
@@ -2648,7 +2583,6 @@ function PageTextInfo:onAdjustMarginsTopbar()
         t[2], t[4] = p.hidden_top_bottom, p.hidden_top_bottom
     end
     self:applyMargins(t)
-    self:setXHeightFont(p.xheight_mm)
     -- the number of the preset big over the page, same style and fade as the frontlight "Off" (showSessionOverlay)
     self:showSessionOverlay({ tostring(next_idx) })
     return true
