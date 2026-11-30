@@ -2153,7 +2153,8 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         return true
     end
     if ges and ges.multiswipe_directions == "west north" then
-        -- Bottom margin only, the same as the margin adjustment gives (picture, preset, narrow preset "hidden")
+        -- Bottom margin, the same as the margin adjustment gives (picture, preset, narrow preset "hidden");
+        -- with preset 4 also the top margin, which depends on the top bar mode
         self:onAdjustBottomMargin()
         return true
     end
@@ -2653,33 +2654,40 @@ function PageTextInfo:onAdjustMarginsTopbar()
     return true
 end
 
--- West-north multiswipe, only the bottom margin, the same one the margin adjustment (tap top left) gives:
+-- West-north multiswipe: the bottom margin, the same one the margin adjustment (tap top left) gives:
 --   custombg picture on (image, hero, cover text) -> margin for the picture
 --   top bar "hidden" and a preset with hidden_top_bottom (preset 4, narrow column) -> that value
 --   otherwise -> bottom of the current preset
--- Left, top and right stay as they are; the preset and the font are not changed.
+-- The top margin is changed only for a preset with hidden_top_bottom (preset 4): its top depends on the top bar
+-- mode (hidden -> hidden_top_bottom, otherwise the top of the preset), so after switching the bar on or off the
+-- gesture puts the right one. With the other presets the top stays as it is.
+-- Left and right stay as they are; the preset and the font are not changed.
 function PageTextInfo:onAdjustBottomMargin()
     local ui = self.ui
     if not ui.rolling then return true end
+    local cfg = ui.document.configurable
+    -- the preset is recognized by its left and right margins
+    local p = PageTextInfo.margin_presets[self:getCurrentPresetIndex() or 1]
+    local hidden = p.hidden_top_bottom and self.view and self.view.topbar and self:getTopBarMode() == "hidden"
+
     local bottom = self:getPictureBottomMargin()
     if not bottom then
-        -- the preset is recognized by its left and right margins
-        local p = PageTextInfo.margin_presets[self:getCurrentPresetIndex() or 1]
-        bottom = p[4]
-        if p.hidden_top_bottom and self.view and self.view.topbar and self:getTopBarMode() == "hidden" then
-            bottom = p.hidden_top_bottom
-        end
+        bottom = hidden and p.hidden_top_bottom or p[4]
+    end
+    local top = cfg.t_page_margin
+    if p.hidden_top_bottom then
+        top = hidden and p.hidden_top_bottom or p[2]
     end
 
-    local cfg = ui.document.configurable
-    if cfg.b_page_margin == bottom then return true end
-    local top = cfg.t_page_margin
+    if cfg.b_page_margin == bottom and cfg.t_page_margin == top then return true end
+    cfg.t_page_margin = top
     cfg.b_page_margin = bottom
-    -- top and bottom together: sent alone, "Sync T/B margins" would also change the top one
+    -- top and bottom together: sent alone, "Sync T/B margins" would also change the other one
     local typeset = ui.typeset
     if typeset and typeset.onSetPageTopAndBottomMargin and top ~= nil then
         UIManager:sendEvent(Event:new("SetPageTopAndBottomMargin", { top, bottom }))
     else
+        if top ~= nil then UIManager:sendEvent(Event:new("SetPageTopMargin", top)) end
         UIManager:sendEvent(Event:new("SetPageBottomMargin", bottom))
     end
     return true
