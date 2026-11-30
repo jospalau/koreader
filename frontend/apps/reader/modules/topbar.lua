@@ -129,7 +129,6 @@ local TopBar = WidgetContainer:extend{
     -- Para verlo en detalle, es mejor no poner ningún estilo en las barras de progreso
     MARGIN_TOP = Screen:scaleBySize(9),
     MARGIN_BOTTOM = Screen:scaleBySize(9),
-    -- show_bar_in_top_bar = true,
 }
 
 -- ==========================================================================
@@ -670,7 +669,6 @@ function TopBar:init()
     -- end
     -- La inicialización del objeto ocurre una única vez pero el método init ocurre cada vez que abrimos el documento
     TopBar.is_enabled = self.settings:isTrue("show_top_bar")
-    -- TopBar.show_bar_in_top_bar = true
     -- TopBar.alt_bar = true
     if TopBar.preserved_start_session_time then
         self.start_session_time = TopBar.preserved_start_session_time
@@ -710,13 +708,6 @@ function TopBar:init()
     if TopBar.preserved_sessions_current_book ~= nil then
         self.sessions_current_book = TopBar.preserved_sessions_current_book
         TopBar.preserved_sessions_current_book = nil
-    end
-
-    if TopBar.preserved_alt_bar ~= nil then
-        TopBar.show_bar_in_top_bar = TopBar.preserved_alt_bar
-        TopBar.preserved_alt_bar = nil
-    else
-        TopBar.show_bar_in_top_bar = true
     end
 
     if TopBar.preserved_show_alt_bar ~= nil then
@@ -1251,7 +1242,6 @@ function TopBar:onPreserveCurrentSession()
     TopBar.preserved_initial_total_time_book = self.initial_total_time_book
     TopBar.preserved_avg_wpm = self.avg_wpm
     TopBar.preserved_sessions_current_book = self.sessions_current_book
-    TopBar.preserved_alt_bar = self.show_bar_in_top_bar
     TopBar.preserved_show_alt_bar = self.alt_bar
     TopBar.preserved_altbar_line_thickness = self.main_progress_bar.altbar_line_thickness
     TopBar.preserved_altbar_ticks_height = self.main_progress_bar.altbar_ticks_height
@@ -1317,7 +1307,6 @@ function TopBar:onSwitchTopBar()
         self.settings:saveSetting("show_top_bar", true)
         self.settings:flush()
         TopBar.is_enabled = true
-        TopBar.show_bar_in_top_bar = true
         TopBar.alt_bar = true
         self.main_progress_bar.altbar_ticks_height = 5
         self.main_progress_bar.altbar_line_thickness = 9
@@ -1337,25 +1326,19 @@ function TopBar:onSwitchTopBar()
         return
     end
     if self.settings:isTrue("show_top_bar") then
-        if TopBar.show_bar_in_top_bar then
-            if TopBar.option == 1 then
-                self.main_progress_bar.altbar_ticks_height = 16
-                self.main_progress_bar.altbar_line_thickness = 6
-                TopBar.option = 2
-                -- self.main_progress_bar.factor = 3
-            elseif TopBar.option == 2 then
-                self.main_progress_bar.altbar_ticks_height = -1
-                self.main_progress_bar.altbar_line_thickness = -1
-                -- self.main_progress_bar.factor = -1
-                TopBar.alt_bar = false
-                TopBar.option = 3
-            elseif TopBar.option == 3 then
-                self.main_progress_bar.altbar_ticks_height = 5
-                self.main_progress_bar.altbar_line_thickness = 9
-                -- self.main_progress_bar.factor = 1
-                TopBar.show_bar_in_top_bar = false
-                TopBar.option = 4
-            end
+        -- Cycle: 1 -> 2 -> 3 -> top bar off. There was an option 4 (the bar without the progress line),
+        -- it is gone: the progress line is always shown now
+        if TopBar.option == 1 then
+            self.main_progress_bar.altbar_ticks_height = 16
+            self.main_progress_bar.altbar_line_thickness = 6
+            TopBar.option = 2
+            -- self.main_progress_bar.factor = 3
+        elseif TopBar.option == 2 then
+            self.main_progress_bar.altbar_ticks_height = -1
+            self.main_progress_bar.altbar_line_thickness = -1
+            -- self.main_progress_bar.factor = -1
+            TopBar.alt_bar = false
+            TopBar.option = 3
         -- We don't want to cycle disabling/enabling the topbar
         -- since there is a swipe gesture in the page text info plugin
         -- to toggle it on and off
@@ -1367,7 +1350,6 @@ function TopBar:onSwitchTopBar()
             self.settings:saveSetting("show_top_bar", false)
             self.settings:flush()
             TopBar.is_enabled = false
-            TopBar.show_bar_in_top_bar = true
             TopBar.alt_bar = true
             self.main_progress_bar.altbar_ticks_height = 5
             self.main_progress_bar.altbar_line_thickness = 9
@@ -1537,14 +1519,12 @@ function TopBar:changeAllWidgetFaces()
     self:toggleBar()
 end
 
-function TopBar:getHeight(max_height)
-   if TopBar.show_bar_in_top_bar or max_height then
-        return Screen:scaleBySize(self.space_after_alt_bar)
+-- The progress line is always shown, so the height always counts it. Some callers still pass true
+-- (it was max_height): it is ignored
+function TopBar:getHeight()
+    return Screen:scaleBySize(self.space_after_alt_bar)
         + self.progress_bar_widget_container:getSize().h
         + self.title_and_series_widget_container[1][1]._height
-    else
-       return self.title_and_series_widget_container[1][1]._height
-    end
 end
 
 function TopBar:getBottomHeight()
@@ -2050,6 +2030,11 @@ function TopBar:paintLightAndMarginIndicator(bb, x, y)
     else
         center_y = y + Screen:scaleBySize(TopBar.INDICATOR_TOP) + math.floor((dot.bottom - dot.top) / 2 + 0.5)
     end
+    -- Compact style: a small drawing instead of the text (see paintCompactIndicator)
+    if self:getIndicatorStyle() == "compact" then
+        self:paintCompactIndicator(bb, text_x, center_y)
+        return
+    end
     local centers = self:getIndicatorCenters()
     local mark_w = self.margin_mark_text:getSize().w
     local rest_w = self.light_rest_text:getSize().w
@@ -2063,6 +2048,193 @@ function TopBar:paintLightAndMarginIndicator(bb, x, y)
     end
     if self.warm_on then
         self:paintWarmMark(bb, text_x + mark_w + dx + rest_w, center_y)
+    end
+end
+
+-- ==========================================================================
+-- Indicator style: "classic" (the text ●2 ☼1 ◐) or "compact" (a small drawing)
+-- ==========================================================================
+
+function TopBar:getIndicatorStyle()
+    return self.settings and self.settings:readSetting("indicator_style") or "classic"
+end
+
+-- Width the indicator takes top left, used to keep the centered title away from it
+function TopBar:getIndicatorWidth()
+    if self:getIndicatorStyle() == "compact" then
+        return self:getCompactIndicatorWidth()
+    end
+    return self.test_light_text:getSize().w + self:getWarmMarkWidth()
+end
+
+-- Compact indicator: a tiny drawing of the page, with the light next to it
+--
+--    ┌──────┐   \ | /
+--    │ ════ │  -- ◐ --      page: the text lines are inset by the real margins of the book
+--    │ ════ │   / | \             solid outline + black lines = margins of the preset (●)
+--    │ ══   │                     dotted outline + gray lines = they are not (○)
+--    └──────┘                sun:  only with the light on. Step 1 = 4 rays, step 2 = 8 rays,
+--     ▮ ╷ ╷ ╷                       another level = no rays. Warm light: half filled disc (◐)
+--                            pips: one per margin preset, the current one is the long one.
+--                                  All short: the margins are no preset
+--
+-- Everything is drawn with paintRect: no fonts, so it looks the same on every device. Sizes in dp
+TopBar.COMPACT_PAGE_W = 10
+TopBar.COMPACT_PAGE_H = 13
+-- The real margins are tiny at this size, so they are drawn this many times bigger (so the presets look different)
+TopBar.COMPACT_MARGIN_MAGNIFY = 3
+TopBar.COMPACT_SUN_R = 3     -- radius of the disc of the sun
+TopBar.COMPACT_RAY = 2       -- length of the rays
+TopBar.COMPACT_GAP = 3       -- between the page and the sun
+TopBar.COMPACT_PIP_GAP = 2   -- between the page and the preset pips
+TopBar.COMPACT_PIP_H = 3     -- height of the pip of the current preset (the others are one line)
+
+function TopBar:getCompactMetrics()
+    local m = {}
+    m.t = math.max(1, Screen:scaleBySize(1)) -- line thickness
+    m.page_w = Screen:scaleBySize(TopBar.COMPACT_PAGE_W)
+    m.page_h = Screen:scaleBySize(TopBar.COMPACT_PAGE_H)
+    m.r = math.max(2, Screen:scaleBySize(TopBar.COMPACT_SUN_R))
+    m.ray = math.max(1, Screen:scaleBySize(TopBar.COMPACT_RAY))
+    -- rays go from d0 to d1 - 1 from the center of the sun, one line away from the disc
+    m.d0 = m.r + m.t + 1
+    m.d1 = m.d0 + m.ray
+    m.sun_box = 2 * (m.d1 - 1) + 1
+    m.gap = Screen:scaleBySize(TopBar.COMPACT_GAP)
+    m.pip_gap = Screen:scaleBySize(TopBar.COMPACT_PIP_GAP)
+    m.pip_h = math.max(2, Screen:scaleBySize(TopBar.COMPACT_PIP_H))
+    return m
+end
+
+function TopBar:getCompactIndicatorWidth()
+    local m = self:getCompactMetrics()
+    local w = m.page_w
+    if self.frontlight and self.frontlight ~= "" then
+        w = w + m.gap + m.sun_box
+    end
+    return w
+end
+
+-- Insets (left, top, right, bottom) of the text lines inside the page, from the real margins of the book.
+-- iw, ih: room inside the outline. Each inset is at least 1 px and at most a third of the room
+function TopBar:getCompactInsets(iw, ih)
+    local c = self.ui and self.ui.document and self.ui.document.configurable
+    if not (c and c.h_page_margins) then return 1, 1, 1, 1 end
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local function inset(margin, screen, room)
+        if type(margin) ~= "number" or screen <= 0 then return 1 end
+        local v = math.floor(Screen:scaleBySize(margin) / screen * room * TopBar.COMPACT_MARGIN_MAGNIFY + 0.5)
+        return math.max(1, math.min(v, math.floor(room / 3)))
+    end
+    return inset(c.h_page_margins[1], sw, iw), inset(c.t_page_margin, sh, ih),
+        inset(c.h_page_margins[2], sw, iw), inset(c.b_page_margin, sh, ih)
+end
+
+function TopBar:paintCompactPage(bb, px, py, m, match)
+    local black = Blitbuffer.COLOR_BLACK
+    local t, w, h = m.t, m.page_w, m.page_h
+    if match then
+        bb:paintRect(px, py, w, t, black)
+        bb:paintRect(px, py + h - t, w, t, black)
+        bb:paintRect(px, py, t, h, black)
+        bb:paintRect(px + w - t, py, t, h, black)
+    else
+        -- dotted outline
+        local step = 2 * t
+        for i = 0, w - 1, step do
+            local len = math.min(t, w - i)
+            bb:paintRect(px + i, py, len, t, black)
+            bb:paintRect(px + i, py + h - t, len, t, black)
+        end
+        for i = 0, h - 1, step do
+            local len = math.min(t, h - i)
+            bb:paintRect(px, py + i, t, len, black)
+            bb:paintRect(px + w - t, py + i, t, len, black)
+        end
+    end
+    -- text lines inside the margins, every 4th one shorter (end of a paragraph)
+    local room_w, room_h = w - 2 * t, h - 2 * t
+    local l, top, r, b = self:getCompactInsets(room_w, room_h)
+    local ix, iy = px + t + l, py + t + top
+    local iw, ih = room_w - l - r, room_h - top - b
+    if iw < 1 or ih < 1 then return end
+    local color = match and black or Blitbuffer.COLOR_DARK_GRAY
+    local pitch = 2 * t
+    local n = 0
+    for yy = iy, iy + ih - t, pitch do
+        n = n + 1
+        local lw = (n % 4 == 0) and math.max(1, math.floor(iw * 0.6)) or iw
+        bb:paintRect(ix, yy, lw, t, color)
+    end
+end
+
+-- One pip per margin preset under the page; the current one is longer
+function TopBar:paintCompactPips(bb, px, py, m, count, current)
+    if not count or count < 1 then return end
+    local black = Blitbuffer.COLOR_BLACK
+    local slots = 2 * count - 1
+    local pw = math.max(1, math.floor(m.page_w / slots))
+    local x0 = px + math.floor((m.page_w - pw * slots) / 2)
+    for i = 1, count do
+        local ph = (i == current) and m.pip_h or m.t
+        bb:paintRect(x0 + (i - 1) * 2 * pw, py, pw, ph, black)
+    end
+end
+
+-- Sun: the disc (half filled when warm, like ◐) and 0, 4 or 8 rays
+function TopBar:paintCompactSun(bb, cx, cy, m, rays, warm)
+    local black = Blitbuffer.COLOR_BLACK
+    local r, t = m.r, m.t
+    local ri = r - t
+    for dy = -r, r do
+        local hw = math.floor(math.sqrt(r * r - dy * dy) + 0.5)
+        local row = cy + dy
+        if not warm or math.abs(dy) >= ri then
+            bb:paintRect(cx - hw, row, 2 * hw + 1, 1, black)
+        else
+            local ihw = math.floor(math.sqrt(ri * ri - dy * dy) + 0.5)
+            bb:paintRect(cx - hw, row, hw + 1, 1, black)
+            if hw > ihw then
+                bb:paintRect(cx + ihw + 1, row, hw - ihw, 1, black)
+            end
+        end
+    end
+    if rays < 4 then return end
+    local d0, d1, ray = m.d0, m.d1, m.ray
+    local h = math.floor(t / 2)
+    bb:paintRect(cx - h, cy - d1 + 1, t, ray, black) -- up
+    bb:paintRect(cx - h, cy + d0, t, ray, black)     -- down
+    bb:paintRect(cx - d1 + 1, cy - h, ray, t, black) -- left
+    bb:paintRect(cx + d0, cy - h, ray, t, black)     -- right
+    if rays < 8 then return end
+    -- diagonals, a bit shorter so they stay inside the same box
+    local a = math.floor(d0 * 0.7071 + 0.5)
+    local b = math.max(a, math.floor((d1 - 1) * 0.7071 + 0.5))
+    for k = a, b do
+        bb:paintRect(cx + k - h, cy - k - h, t, t, black)
+        bb:paintRect(cx - k - h, cy - k - h, t, t, black)
+        bb:paintRect(cx + k - h, cy + k - h, t, t, black)
+        bb:paintRect(cx - k - h, cy + k - h, t, t, black)
+    end
+end
+
+-- left: x of the left edge. center_y: the center line of the classic indicator, the page is centered on it
+function TopBar:paintCompactIndicator(bb, left, center_y)
+    local m = self:getCompactMetrics()
+    local py = center_y - math.floor(m.page_h / 2)
+    self:paintCompactPage(bb, left, py, m, self:marginsMatchTopBar())
+
+    local pti = self.ui and self.ui.pagetextinfo
+    if pti and pti.margin_presets then
+        local current = tonumber(self:getCurrentPresetText())
+        self:paintCompactPips(bb, left, py + m.page_h + m.pip_gap, m, #pti.margin_presets, current)
+    end
+
+    if self.frontlight and self.frontlight ~= "" then
+        local step = tonumber(self:getLightLevelText()) or 0
+        local rays = (step >= 2 and 8) or (step == 1 and 4) or 0
+        local cx = left + m.page_w + m.gap + math.floor(m.sun_box / 2)
+        self:paintCompactSun(bb, cx, center_y, m, rays, self.warm_on)
     end
 end
 
@@ -2552,7 +2724,7 @@ function TopBar:toggleBar(light_on)
         -- progress (top right). The title is centered, so it gets the same room on both sides, sized
         -- by the wider of the two side widgets. Long titles are cut with an ellipsis instead of
         -- being drawn over them
-        local side_w = math.max(self.test_light_text:getSize().w + self:getWarmMarkWidth(), self.progress_book_text:getSize().w)
+        local side_w = math.max(self:getIndicatorWidth(), self.progress_book_text:getSize().w)
         local title_max_w = self.width - 2 * (TopBar.MARGIN_SIDES + side_w + Screen:scaleBySize(8))
             - self.series_text:getSize().w
         title_max_w = math.max(title_max_w, Screen:scaleBySize(40))
@@ -2605,15 +2777,9 @@ function TopBar:toggleBar(light_on)
         local baseline_diff = math.floor(x_center_big - x_center_small + 0.5)
         -- local baseline_diff = baseline_big - baseline_small - math.floor(x_height_big - x_height_small + 0.5) -- Same baseline for both texts and then center x-heights
         -- local baseline_diff = baseline_big - baseline_small - math.floor(x_height_big)
-        if TopBar.show_bar_in_top_bar then
-            TopBar.MARGIN_TOP = Screen:scaleBySize(9) + Screen:scaleBySize(self.space_after_alt_bar)
-            self.title_and_series_widget_container[1].no_center_vertically = Screen:scaleBySize(self.space_after_alt_bar)
-            self.title_and_series_widget_container[2].no_center_vertically = Screen:scaleBySize(self.space_after_alt_bar) + baseline_diff -- compensation
-        else
-            TopBar.MARGIN_TOP = Screen:scaleBySize(9)
-            self.title_and_series_widget_container[1].no_center_vertically = 0
-            self.title_and_series_widget_container[2].no_center_vertically = baseline_diff
-        end
+        TopBar.MARGIN_TOP = Screen:scaleBySize(9) + Screen:scaleBySize(self.space_after_alt_bar)
+        self.title_and_series_widget_container[1].no_center_vertically = Screen:scaleBySize(self.space_after_alt_bar)
+        self.title_and_series_widget_container[2].no_center_vertically = Screen:scaleBySize(self.space_after_alt_bar) + baseline_diff -- compensation
 
     else
         self.session_time_text:setText("")
@@ -2844,13 +3010,11 @@ function TopBar:paintTo(bb, x, y)
         -- The alignment is good but there are things to take into account
         -- - Any screen side in any screen type, flushed or recessed are not aligned with the frame, they can be a little bit hidden. It depends on the devices
         -- - There are some fonts that are bigger than its em square so the aligment may be not right. For instance Bitter Pro descender overpass its bottom limits
-        if TopBar.show_bar_in_top_bar then
-            if self.main_progress_bar.altbar then
-                self.progress_bar_widget_container:paintTo(bb, x + TopBar.MARGIN_SIDES, y + Screen:scaleBySize(12))
-            else
-                self.progress_bar_widget_container:paintTo(bb, x + TopBar.MARGIN_SIDES, y + Screen:scaleBySize(9))
-                -- self.progress_bar_widget_container:paintTo(bb, x, Screen:getHeight() - Screen:scaleBySize(12))
-            end
+        if self.main_progress_bar.altbar then
+            self.progress_bar_widget_container:paintTo(bb, x + TopBar.MARGIN_SIDES, y + Screen:scaleBySize(12))
+        else
+            self.progress_bar_widget_container:paintTo(bb, x + TopBar.MARGIN_SIDES, y + Screen:scaleBySize(9))
+            -- self.progress_bar_widget_container:paintTo(bb, x, Screen:getHeight() - Screen:scaleBySize(12))
         end
         -- self.light_widget_container:paintTo(bb, x + TopBar.MARGIN_SIDES, y + TopBar.MARGIN_TOP)
         self:paintLightAndMarginIndicator(bb, x, y) -- same place (MARGIN_TOP) with the bar enabled
@@ -2879,10 +3043,6 @@ function TopBar:paintTo(bb, x, y)
         end
 
         -- Top right
-        -- Commented the text, using progress bar
-        -- if not TopBar.show_bar_in_top_bar then
-        --     self.progress_bar_book_widget_container:paintTo(bb, x + Screen:getWidth() - self.progress_bar_book_widget_container[1][1]:getSize().w - TopBar.MARGIN_SIDES, y + TopBar.MARGIN_TOP)
-        -- end
 
         self.ignore_corners_widget_container[1]:setText(self.ignore_corners)
         if self.view.dogear_visible then
@@ -2903,23 +3063,7 @@ function TopBar:paintTo(bb, x, y)
 
         -- Same space as the title below the alternative bar (it was a fixed 12, the default of
         -- space_after_alt_bar, so it drifted from the title when that setting was changed)
-        if self.option == 1 or self.option == 2 or self.option == 3 then
-            self.progress_widget_container:paintTo(bb, Screen:getWidth() - self.progress_widget_container:getSize().w - TopBar.MARGIN_SIDES, y +  self.progress_widget_container[1]._height + Screen:scaleBySize(self.space_after_alt_bar))
-        else
-            self.progress_widget_container:paintTo(bb, Screen:getWidth() - self.progress_widget_container:getSize().w - TopBar.MARGIN_SIDES, y +  self.progress_widget_container[1]._height)
-        end
-
-        -- if TopBar.show_bar_in_top_bar then
-        --     self.progress_widget_container:paintTo(bb, Screen:getWidth() - self.progress_widget_container:getSize().w - TopBar.MARGIN_SIDES, y + TopBar.MARGIN_TOP)
-        -- end
-
-        -- Si no se muestra la barra de progreso de arriba, se muestra la de arriba a la derecha
-        -- Y si se muestra la de arriba a la derecha, queremos mover el texto unos pocos píxeles a la izquierda
-        -- if not TopBar.show_bar_in_top_bar then
-        --     self.progress_widget_container:paintTo(bb, Screen:getWidth() - self.progress_widget_container:getSize().w - TopBar.MARGIN_SIDES - 20, y + TopBar.MARGIN_TOP)
-        -- else
-        --     self.progress_widget_container:paintTo(bb, Screen:getWidth() - self.progress_widget_container:getSize().w - TopBar.MARGIN_SIDES, y + TopBar.MARGIN_TOP)
-        -- end
+        self.progress_widget_container:paintTo(bb, Screen:getWidth() - self.progress_widget_container:getSize().w - TopBar.MARGIN_SIDES, y +  self.progress_widget_container[1]._height + Screen:scaleBySize(self.space_after_alt_bar))
 
 
 
@@ -3462,6 +3606,44 @@ function TopBar:addToMainMenu(menu_items)
                     UIManager:setDirty("all", "ui")
                     return true
                 end,
+            },
+            {
+                text_func = function()
+                    local compact = self:getIndicatorStyle() == "compact"
+                    return T(_("Indicator style: %1"), compact and _("compact drawing") or _("classic"))
+                end,
+                enabled_func = function()
+                    return self.settings:nilOrTrue("show_light_margin_indicator")
+                end,
+                sub_item_table = {
+                    {
+                        text = _("Classic (●2 ☼1 ◐)"),
+                        radio = true,
+                        checked_func = function() return self:getIndicatorStyle() == "classic" end,
+                        callback = function()
+                            self.settings:saveSetting("indicator_style", "classic")
+                            self.settings:flush()
+                            self:toggleBar()
+                            UIManager:setDirty("all", "ui")
+                        end,
+                    },
+                    {
+                        text = _("Compact drawing"),
+                        radio = true,
+                        checked_func = function() return self:getIndicatorStyle() == "compact" end,
+                        help_text = _([[A tiny page top left:
+the text lines inside it follow the real margins of the book
+solid outline: margins of the preset (●), dotted outline: they are not (○)
+pips under the page: the margin presets, the long one is the current one
+sun next to it with the light on: 4 rays step 1, 8 rays step 2, half filled disc = warm light]]),
+                        callback = function()
+                            self.settings:saveSetting("indicator_style", "compact")
+                            self.settings:flush()
+                            self:toggleBar()
+                            UIManager:setDirty("all", "ui")
+                        end,
+                    },
+                },
             },
             {
                 text = _("Show frontlight step"),
