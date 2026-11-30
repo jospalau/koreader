@@ -2245,10 +2245,13 @@ local ReadingStatsTable = (function()
             end
         end
         -- Stable pages of the session in progress (the same range the map hatches)
+        -- (on the scale of the saved sessions: stable_start / stable_cur, not screen pages)
         local cur_first, cur_last, cur_pages
-        if session and session.read_any and session.cur_ref and session.start_ref then
-            cur_first = math.min(session.start_ref, session.cur_ref)
-            cur_last = math.max(session.start_ref, session.cur_ref)
+        local s_start = session and (session.stable_start or session.start_ref)
+        local s_cur = session and (session.stable_cur or session.cur_ref)
+        if session and session.read_any and s_cur and s_start then
+            cur_first = math.min(s_start, s_cur)
+            cur_last = math.max(s_start, s_cur)
             cur_pages = cur_last - cur_first + 1
         end
         -- The pages counted by the plugin (what will be saved as ref_pages) when it has them
@@ -3270,11 +3273,10 @@ local function snapshotSession(ui)
         if ok then s.cur_ref = tonumber(r) end
     end
     pcall(function() s.nb_pages = ui.document:getPageCount() end)
-    -- Progress of the book now (0..1), for the TOTAL and ΔPROG columns of today
-    pcall(function()
-        local page = ui:getCurrentPage()
-        if page and s.nb_pages and s.nb_pages > 0 then s.progress = page / s.nb_pages end
-    end)
+    -- Reference total of the reader now (it can differ from the one the saved sessions use)
+    pcall(function() s.now_ref_total = tonumber(ui.pagemap:getLastPageLabel(true)) end)
+    -- (the progress of the book, s.progress, is computed below with stable pages, once the reference
+    -- total of the saved sessions is known)
 
     -- Time of the session. Everything is read BEFORE insertDB(), so nothing is counted twice:
     --   1. what was already flushed to page_stat_data since the session started
@@ -3292,6 +3294,10 @@ local function snapshotSession(ui)
                 "SELECT max(start_time + duration) FROM wpm_stat_data WHERE id_book = %d;",
                 stats.id_curr_book)))
             if last_end and (not s.start or last_end > s.start) then s.start = last_end end
+            -- Reference total of the most recent saved session: the scale of ref_start / ref_end / pct_end
+            s.ref_total = tonumber(conn:rowexec(string.format(
+                "SELECT ref_total FROM wpm_stat_data WHERE id_book = %d AND ref_total > 0 ORDER BY start_time DESC LIMIT 1;",
+                stats.id_curr_book)))
             if s.start then
                 db_secs = tonumber(conn:rowexec(string.format(
                     "SELECT sum(duration) FROM page_stat_data WHERE id_book = %d AND start_time >= %d;",
@@ -3330,6 +3336,32 @@ local function snapshotSession(ui)
     end
     s.live_seconds = live_secs
     s.duration = db_secs + mem_secs + live_secs
+
+    -- Stable pages of the session in progress, on the scale of the saved sessions (the same scale as
+    -- ref_start / ref_end and pct_end = ref_end / ref_total): for the RANGE, TOTAL and ΔPROG of today.
+    -- s.cur_ref / s.start_ref are kept as they are (the map puts them on its scale itself).
+    local scale_total = s.ref_total or s.now_ref_total
+    local function toStable(ref)
+        ref = tonumber(ref)
+        if not ref or not scale_total or scale_total <= 0 then return nil end
+        if s.now_ref_total and s.now_ref_total > 0 and s.now_ref_total ~= scale_total then
+            ref = math.floor((ref - 1) * scale_total / s.now_ref_total) + 1
+        end
+        return math.max(1, math.min(scale_total, math.floor(ref)))
+    end
+    s.stable_cur = toStable(s.cur_ref)
+    s.stable_start = toStable(s.start_ref)
+    -- Progress of the book now (0..1), from the stable page, as pct_end is saved.
+    -- Only without stable pages: screen pages (approximate)
+    if s.stable_cur and scale_total and scale_total > 0 then
+        s.progress = s.stable_cur / scale_total
+    else
+        pcall(function()
+            local page = ui:getCurrentPage()
+            if page and s.nb_pages and s.nb_pages > 0 then s.progress = page / s.nb_pages end
+        end)
+    end
+
     -- Save the session in progress, so the database has it
     if stats.insertDB then
         local ok, err = pcall(stats.insertDB, stats)
