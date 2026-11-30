@@ -31,11 +31,6 @@ local T = require("ffi/util").template
 local _ = require("gettext")
 local C_ = _.pgettext
 local Screen = Device.screen
-local SQ3 = require("lua-ljsqlite3/init")
-local util = require("util")
-local InfoMessage = require("ui/widget/infomessage")
-local Notification = require("ui/widget/notification")
-
 
 local MODE = {
     off = 0,
@@ -315,7 +310,7 @@ footerTextGeneratorMap = {
         if footer.settings.pages_left_includes_current_page then
             left = left + 1
         end
-        return prefix .. " " .. ("%d"):format(left)
+        return prefix .. " " .. left
     end,
     chapter_progress = function(footer)
         return footer:getChapterProgress()
@@ -601,14 +596,7 @@ function ReaderFooter:init()
     self.text_container = RightContainer:new{
         dimen = Geom:new{ w = 0, h = self.height },
         self.footer_text,
-        --debug = true,
-        --thin = true,
     }
-
-    if self.settings.bar_top then
-        self.old_bottom_padding = self.bottom_padding
-        self.bottom_padding = 0
-    end
     self:updateFooterContainer()
     self.mode = G_reader_settings:readSetting("reader_footer_mode") or self.mode
     if self.has_no_mode and self.settings.disable_progress_bar then
@@ -643,7 +631,6 @@ function ReaderFooter:init()
     if self.ui.document.info.has_pages then -- self.ui.paging is not inited yet
         self.pages = self.ui.document:getPageCount()
     end
-    self.progress_bar.zero = (self.settings.progress_style_thin and self.settings.progress_style_thin_height == 0) and true or false
 end
 
 function ReaderFooter:set_mode_index()
@@ -803,8 +790,7 @@ function ReaderFooter:updateFooterContainer()
     elseif no_dynamic_filler and self.settings.align == "right" then
         self.footer_container = RightContainer:new{
             dimen = Geom:new{ w = 0, h = self.height },
-            self.horizontal_group,
-            --debug = true,
+            self.horizontal_group
         }
     else
         self.footer_container = CenterContainer:new{
@@ -812,40 +798,23 @@ function ReaderFooter:updateFooterContainer()
             self.horizontal_group
         }
     end
-    self.progress_bar.zero = (self.settings.progress_style_thin and self.settings.progress_style_thin_height == 0) and true or false
+
     local vertical_span = VerticalSpan:new{width = Size.span.vertical_default}
 
     if self.settings.progress_bar_position == "above" and not self.settings.disable_progress_bar then
-        if self.progress_bar.zero then
-            table.insert(self.vertical_frame, self.progress_bar)
-            table.insert(self.vertical_frame, self.footer_container)
-        else
-            table.insert(self.vertical_frame, self.progress_bar)
-            table.insert(self.vertical_frame, vertical_span)
-            table.insert(self.vertical_frame, self.footer_container)
-        end
+        table.insert(self.vertical_frame, self.progress_bar)
+        table.insert(self.vertical_frame, vertical_span)
+        table.insert(self.vertical_frame, self.footer_container)
     elseif self.settings.progress_bar_position == "below" and not self.settings.disable_progress_bar then
-        if self.progress_bar.zero then
-            table.insert(self.vertical_frame, self.footer_container)
-            table.insert(self.vertical_frame, self.progress_bar)
-        else
-            table.insert(self.vertical_frame, self.footer_container)
-            table.insert(self.vertical_frame, vertical_span)
-            table.insert(self.vertical_frame, self.progress_bar)
-        end
+        table.insert(self.vertical_frame, self.footer_container)
+        table.insert(self.vertical_frame, vertical_span)
+        table.insert(self.vertical_frame, self.progress_bar)
     else
         table.insert(self.vertical_frame, self.footer_container)
     end
-    -- If we don't use background, it will be transparent
-    -- Bear in mind autorefresh won't refresh properly
-    -- The self.autoRefreshFooter() function will need a second parameter true:
-    -- self:onUpdateFooter(self:shouldBeRepainted(), true)
-
-    -- In any case, the function updateFooterPage() will call always to self:updateFooterText(force_repaint, true) passing true as second parameter
-    -- And autorefresh works without problem with a transparent status bar
     self.footer_content = FrameContainer:new{
         self.vertical_frame,
-        -- background = Blitbuffer.COLOR_WHITE, -- Make the status bar transparent
+        background = Blitbuffer.COLOR_WHITE,
         bordersize = 0,
         padding = 0,
         padding_bottom = self.bottom_padding,
@@ -866,17 +835,11 @@ function ReaderFooter:unscheduleFooterAutoRefresh()
 end
 
 function ReaderFooter:shouldBeRepainted()
-    -- Since self.autoRefreshFooter() repaints also the topbar
-    -- Repaint also when topbar is active even if footer is not visible
-    -- (the topbar only exists for epub; for the other formats this is the stock check)
-    local topbar = self.view.topbar
-    local topbar_on = topbar and topbar.settings:isTrue("show_top_bar")
-    if not self.view.footer_visible and not topbar_on then
+    if not self.view.footer_visible then
         return false
     end
 
     local top_wg = UIManager:getTopmostVisibleWidget() or {}
-    -- logger.info("ReaderFooter:shouldBeRepainted, top_wg name:", top_wg.name, "src:", debug.getinfo(top_wg.init or top_wg._init or top_wg.free or top_wg.new or top_wg.paintTo or function() end, "S").short_src,  "fs:", top_wg.covers_fullscreen, "ft:", top_wg.covers_footer)
     if top_wg.name == "ReaderUI" then
         -- No overlap possible, it's safe to request a targeted widget repaint
         return true
@@ -899,20 +862,8 @@ function ReaderFooter:rescheduleFooterAutoRefreshIfNeeded()
             -- (We want to avoid the footer to be painted over a widget covering it - we would
             -- be fine refreshing it if the widget is not covering it, but this is hard to
             -- guess from here.)
-            local top_wg = UIManager:getTopmostVisibleWidget() or {}
-            -- logger.info("ReaderFooter:shouldBeRepainted, top_wg name:", top_wg.name, "src:", debug.getinfo(top_wg.init or top_wg._init or top_wg.free or top_wg.new or top_wg.paintTo or function() end, "S").short_src,  "fs:", top_wg.covers_fullscreen, "ft:", top_wg.covers_footer)
-            if top_wg.name == "ReaderUI" then
-                if self.ui.statistics and self.ui.view.topbar and self.ui.view.topbar.settings:isTrue("show_top_bar") then
-                    if self.ui.statistics:checkNewDay() then
-                        self.ui.view.topbar:resetSession()
-                    end
-                    self.ui.view.topbar:toggleBar()
-                end
-                --self:onUpdateFooter(self:shouldBeRepainted())
-                if self:shouldBeRepainted() then
-                    self:refresh(true) -- automatic: the top strip is only refreshed when the top bar is on
-                end
-            end
+            self:onUpdateFooter(self:shouldBeRepainted())
+
             self:rescheduleFooterAutoRefreshIfNeeded() -- schedule (or not) next refresh
         end
     end
@@ -923,14 +874,14 @@ function ReaderFooter:rescheduleFooterAutoRefreshIfNeeded()
     local schedule = false
     if self.settings.auto_refresh_time then
         if self.settings.all_at_once then
-            --if self.settings.time or self.settings.battery or self.settings.wifi_status or self.settings.mem_usage then
-            schedule = true
-            --end
+            if self.settings.time or self.settings.battery or self.settings.wifi_status or self.settings.mem_usage then
+                schedule = true
+            end
         else
-            --if self.mode == self.mode_list.time or self.mode == self.mode_list.battery
-            --        or self.mode == self.mode_list.wifi_status or self.mode == self.mode_list.mem_usage then
-            schedule = true
-            --end
+            if self.mode == self.mode_list.time or self.mode == self.mode_list.battery
+                    or self.mode == self.mode_list.wifi_status or self.mode == self.mode_list.mem_usage then
+                schedule = true
+            end
         end
     end
     if schedule then
@@ -956,9 +907,7 @@ function ReaderFooter:setupTouchZones()
         {
             id = "readerfooter_tap",
             ges = "tap",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 24/25, ratio_w = 1, ratio_h =25,
-            },
+            screen_zone = footer_screen_zone,
             handler = function(ges) return self:TapFooter(ges) end,
             overrides = {
                 "readerconfigmenu_ext_tap",
@@ -968,17 +917,6 @@ function ReaderFooter:setupTouchZones()
             },
             -- (Low priority: tap on existing highlights
             -- or links have priority)
-        },
-        {
-            id = "readerfooter_double_tap",
-            ges = "double_tap",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 24/25, ratio_w = 1, ratio_h = 25,
-            },
-            handler = function(ges) return self:DoubleTapFooter(ges) end,
-            -- overrides = {
-            --     "pagetextinfo_double_tap",
-            -- },
         },
         {
             id = "readerfooter_hold",
@@ -1115,14 +1053,6 @@ function ReaderFooter:addToMainMenu(menu_items)
     local sub_items = {}
     menu_items.status_bar = {
         text = _("Status bar"),
-            enabled_func = function()
-                -- The font module is not loaded for pdfs in readerui.lua
-                if self.ui.font and self.ui.view.topbar then
-                    return self.ui.view.topbar.status_bar
-                end
-                -- No top bar (pdf, fb2, mobi...): the status bar menu is always usable
-                return true
-            end,
         sub_item_table = sub_items,
     }
 
@@ -1319,7 +1249,7 @@ function ReaderFooter:addToMainMenu(menu_items)
                             if self.settings.progress_style_thin then
                                 default_value = self.default_settings.progress_style_thin_height
                                 value = self.settings.progress_style_thin_height
-                                value_min = 0
+                                value_min = 1
                                 value_max = 12
                             else
                                 default_value = self.default_settings.progress_style_thick_height
@@ -1338,7 +1268,6 @@ function ReaderFooter:addToMainMenu(menu_items)
                                 keep_shown_on_apply = true,
                                 callback = function(spin)
                                     if self.settings.progress_style_thin then
-                                        self.progress_bar.zero = spin.value == 0 and true or false
                                         self.settings.progress_style_thin_height = spin.value
                                     else
                                         self.settings.progress_style_thick_height = spin.value
@@ -1521,28 +1450,6 @@ function ReaderFooter:addToMainMenu(menu_items)
     table.insert(footer_items, getMinibarOption("dynamic_filler2"))
     table.insert(footer_items, getMinibarOption("additional_content"))
 
-    local FontList = require("fontlist")
-    local table_fonts = {}
-
-    for _, font_path in ipairs(FontList:getFontList()) do
-        if font_path:match("([^/]+%-Regular%.[ot]tf)$") then
-            font_path = font_path:match("([^/]+%-Regular%.[ot]tf)$")
-            table.insert(table_fonts, {
-                text = font_path,
-                checked_func = function()
-                    return self.settings.text_font_face == font_path
-                end,
-                callback = function()
-                    local face = Font:getFace(font_path, self.settings.text_font_size)
-                    self.footer_text_face = face
-                    self.settings.text_font_face = font_path
-                    self:updateFooterFont()
-                    self:refreshFooter(true, true)
-                    return true
-                end,
-            })
-        end
-    end
     -- configure footer_items
     table.insert(sub_items, {
         text = _("Configure items"),
@@ -1807,36 +1714,6 @@ With this feature enabled, the current page is factored in, resulting in the cou
                         end,
                     }
                     UIManager:show(spin_widget)
-                end,
-                keep_menu_open = true,
-            },
-           {
-                text_func = function()
-                    return T(_("Adjust margin top: %1"), self.settings.top_padding)
-                end,
-                callback = function(touchmenu_instance)
-                    local SpinWidget = require("ui/widget/spinwidget")
-                    local top_padding = self.settings.top_padding
-                    local items_font = SpinWidget:new{
-                        value = top_padding,
-                        value_min = 0,
-                        value_max = 100,
-                        default_value = 5,
-                        ok_text = _("Set margin"),
-                        title_text = _("Top bar margin"),
-                        keep_shown_on_apply = true,
-                        callback = function(spin)
-                            self.settings.top_padding = spin.value
-                            if not self.settings.top_padding then
-                                self.top_padding = Screen:scaleBySize(self.settings.top_padding)
-                            else
-                                self.top_padding = Screen:scaleBySize(5)
-                            end
-                            self:refreshFooter(true, true)
-                            if touchmenu_instance then touchmenu_instance:updateItems() end
-                        end,
-                    }
-                    UIManager:show(items_font)
                 end,
                 keep_menu_open = true,
             },
@@ -2395,11 +2272,7 @@ function ReaderFooter:onUpdateFooter(force_repaint, full_repaint)
     else
         self.progress_bar:setPercentage(self.percent_finished)
     end
-    -- Full repaint always, otherwise, the status bar always covers the topbar side text which
-    -- was made visible recently
-    -- Also fixes redraw issues when applying status bar settings with a transparent footer_content
-    -- self:updateFooterText(force_repaint, full_repaint)
-    self:updateFooterText(force_repaint, true)
+    self:updateFooterText(force_repaint, full_repaint)
 end
 
 function ReaderFooter:updateFooterFont()
@@ -2410,18 +2283,10 @@ function ReaderFooter:updateFooterFont()
     end
     self.footer_text_face = Font:getFace(self.settings.text_font_face, self.settings.text_font_size, self.settings.text_font_face_index)
     self.footer_text:free()
-    local footer_text_face = Font:getFace("NotoSans-Regular.ttf", self.settings.text_font_size)
-    local w = TextWidget:new{ text = "", face = footer_text_face, }
-    local forced_baseline = w:getBaseline()
-    local forced_height = w:getSize().h
-    w:free()
-
     self.footer_text = TextWidget:new{
         text = self.footer_text.text,
         face = self.footer_text_face,
         bold = self.settings.text_font_bold,
-        forced_baseline = forced_baseline,
-        forced_height = forced_height,
     }
     self.text_container[1] = self.footer_text
 end
@@ -2649,11 +2514,6 @@ function ReaderFooter:onExitFlippingMode()
 end
 
 function ReaderFooter:TapFooter(ges)
-    -- if self.ui and self.ui.bookends and self.ui.bookends.enabled then return true end
-    if util.getFileNameSuffix(self.ui.document.file) ~= "epub" then return end
-    if self.ui.gestures.ignore_hold_corners and self.ui.pagetextinfo and self.ui.pagetextinfo.settings:isTrue("highlight_all_words_vocabulary_builder_and_notes") then
-        return self:DoubleTapFooter(ges)
-    end
     if self.view.flipping_visible and ges then
         local pos = ges.pos
         local dimen = self.progress_bar.dimen
@@ -2666,142 +2526,17 @@ function ReaderFooter:TapFooter(ges)
         return true
     end
     if self.settings.lock_tap then return end
-    local text = not self.ui.gestures.ignore_hold_corners and "Hold and double tap lock" or "Hold and double tap unlock"
-    UIManager:show(Notification:new{
-        text = _(tostring(text)),
-    })
-
-    self.ui.gestures:onIgnoreHoldCorners(not self.ui.gestures.ignore_hold_corners)
-    self.ui.disable_double_tap = self.ui.gestures.ignore_hold_corners
-
-    -- This is not needed because it will work when the notification widget is closed
-    -- but I leave it in case I decide to remove the notification
-    Device.input.disable_double_tap = self.ui.disable_double_tap
-
-    -- No need for this, we are not stopping the double tap:
-    -- -- When double tapping the footer, the double tap will also be locked and the vocabulary builder words will be highlighted
-    -- -- and we won't be able to double tap the footer and won't be able then to deactivated the vocabulary builder words highlighting automaticaly
-    -- -- We do it here when tapping. When tapping after double tapping, the double tap will be unlocked and the vocabulary builder words unhighlighted
-    -- -- if self.ui.pagetextinfo and self.ui.pagetextinfo.settings:isTrue("highlight_all_words_vocabulary") then
-    -- --     self.ui.pagetextinfo.settings:saveSetting("highlight_all_words_vocabulary", false)
-    -- -- end
-
-    -- Instead:
-    -- When ignore_hold_corners we are disabling double tap as well but just for the gestures plugin
-    -- In the main.lua source of the gestures plugin, there is an event handler function gestureAction() in which this has been changed:
-    --  ((ges.ges == "hold" or ges.ges == "double_tap") and self.ignore_hold_corners) then
-
-    -- That means, we can still double tap the footer to toggle it
-
-    if self.ui.view.topbar then self.ui.view.topbar:toggleBar() end
-    UIManager:setDirty(self.view.dialog, function()
-        return self.view.currently_scrolling and "fast" or "ui"
-    end)
-    -- UIManager:setDirty("all", "full")
-    -- return self:onToggleFooterMode()
-    return true
-end
-
-function ReaderFooter:DoubleTapFooter(ges)
-    if self.view.flipping_visible and ges then
-        local pos = ges.pos
-        local dimen = self.progress_bar.dimen
-        -- if reader footer is not drawn before the dimen value should be nil
-        if dimen then
-            local percentage = (pos.x - dimen.x)/dimen.w
-            self.ui:handleEvent(Event:new("GotoPercentage", percentage))
-        end
-        self:onUpdateFooter(true)
-        return true
-    end
-    if self.settings.lock_tap then return end
-    local text = not self.ui.gestures.ignore_hold_corners and "Hold and double tap lock" or "Hold and double tap unlock"
-    UIManager:show(Notification:new{
-        text = _(tostring(text)),
-    })
-
-    self.ui.gestures:onIgnoreHoldCorners(not self.ui.gestures.ignore_hold_corners)
-    -- Do not disable double tap when double tapping the footer because we want to double tap words
-    -- self.ui.disable_double_tap = self.ui.gestures.ignore_hold_corners
-    if self.view.view_modules["pagetextinfo"] then
-        self.ui.pagetextinfo:toggleHighlightAllWordsVocabulary(self.ui.gestures.ignore_hold_corners)
-    end
-
-    if self.ui.view.topbar then self.ui.view.topbar:toggleBar() end
-    UIManager:setDirty(self.view.dialog, function()
-        return self.view.currently_scrolling and "fast" or "ui"
-    end)
-
-    return true
-end
-
-function ReaderFooter:getHeight2()
-    local bar_height = 0
-    if not self.settings.disable_progress_bar then
-        if self.settings.progress_style_thin then
-            bar_height = self.settings.progress_style_thin_height
-        else
-            bar_height = self.settings.progress_style_thick_height
-        end
-    end
-    --local h_footer = Screen:scaleBySize(
-    --    self.settings.container_bottom_padding
-    --    + bar_height
-    --    + self.settings.container_height
-    --    + self.settings.text_font_size
-    --)
-    -- self:resetLayout(true) --Not needed, nothing changed
-    -- The text is vertically centered inside a fixed-height container.
-    -- When the text overflows, it may extend both above and below the container.
-    -- To ensure the total visual height is accurate, we add:
-    --   - the actual text height (measured)
-    --   - the progress bar height (in real pixels)
-    --   - the bottom padding (already scaled)
-    --   - plus half the container height to compensate for the
-    --     vertical centering and potential overlap.
-    -- This provides a robust estimate, even in overflow scenarios.
-    local h_footer = self.footer_text:getSize().h --measured
-    + bar_height -- not scaled
-    + (self.bottom_padding or 0) -- already scale
-    + math.floor(Screen:scaleBySize(self.settings.container_height) / 2)
-    -- Calculate actual refresh alignment
-    --local block = 16
-    --local screen_h = Screen:getHeight()
-    --local y_requested = screen_h - h_footer
-    --local y_aligned = y_requested - (y_requested % block)
-    --local h_aligned = screen_h - y_aligned
-    --local y_end = y_aligned + h_aligned
-
-    --UIManager:show(Notification:new{
-    --    text = string.format(
-    --        "Footer: y=%d height=%d → refresco real y=%d h=%d hasta=%d",
-    --        y_requested, h_footer, y_aligned, h_aligned, y_end
-    --    ),
-    --})
-
-    -- NOTE: Although we return h_footer, in some devices (e.g. MTK with alignment_constraint = 16)
-    -- or when dithering is enabled (dither_alignment_constraint = 8), the actual refresh region
-    -- may be adjusted to start higher and cover more height to match hardware alignment blocks.
-    -- That adjustment is handled later by getBoundedRect() and fb:refresh().
-    return h_footer
-    --return h_aligned
+    return self:onToggleFooterMode()
 end
 
 function ReaderFooter:onToggleFooterMode()
-    if self.ui and self.ui.bookends and self.ui.bookends.enabled then return end
     if self.has_no_mode and self.settings.disable_progress_bar then return end
-    if util.getFileNameSuffix(self.ui.document.file) == "epub" and self.ui.view.topbar
-        and (self.settings.all_at_once or self.has_no_mode) then
-       if self.mode >= 1 then
-            --self.ui.view[4]:showTopBar()
-            self.ui.view.topbar.status_bar = false
+    if self.settings.all_at_once or self.has_no_mode then
+        if self.mode >= 1 then
             self.mode = self.mode_list.off
         else
-            --self.ui.view[4]:hideTopBar()
-            self.ui.view.topbar.status_bar = true
             self.mode = self.mode_list.page_progress
         end
-        self.ui.view.topbar:toggleBar()
     else
         self.mode = (self.mode + 1) % self.mode_nb
         for i, m in ipairs(self.mode_index) do
@@ -2816,67 +2551,48 @@ function ReaderFooter:onToggleFooterMode()
             end
         end
     end
-
-    -- It is important to pass the second parameter as true, so the function updatePos() in source readerrolling.lua will be executed performing a partial refresh
-    -- And that's why it works
-    -- self:refreshFooter(true, true)
-
     self:applyFooterMode()
     G_reader_settings:saveSetting("reader_footer_mode", self.mode)
-
-    -- local text = self:genFooterText() or ""
-    -- for _, v in ipairs(self.additional_footer_content) do
-    --     local value = v()
-    --     if value and value ~= "" then
-    --         text = text == "" and value or value .. self:genSeparator() .. text
-    --     end
-    -- end
-    -- self.footer_text:setText(text)
-    -- local margins_width = 2 * Screen:scaleBySize(self.settings.progress_margin_width)
-    -- self.footer_text:setMaxWidth(math.floor(self._saved_screen_width - margins_width))
-    -- UIManager:setDirty(nil, function()
-    --     return self.view.currently_scrolling and "fast" or "ui", self.footer_content.dimen
-    -- end)
-
-    --UIManager:setDirty(self.view.dialog, function()
-    --     return self.view.currently_scrolling and "fast" or "ui"
-    --end)
-
+    local topbar = self.ui.view.topbar
+    if topbar then
+        topbar.status_bar = self.view.footer_visible
+        topbar:toggleBar()
+    end
     return self:refresh()
 end
 
-function ReaderFooter:refresh(automatic)
+-- Repaints the footer and the top and bottom strips of the top bar
+function ReaderFooter:refresh()
     local topbar = self.ui.view.topbar
     if util.getFileNameSuffix(self.ui.document.file) ~= "epub" or not topbar then
-        -- No top bar: plain footer repaint (stock behaviour), so mode changes are shown
-        self:onUpdateFooter(true, true)
+        -- No top bar: stock behaviour
+        self:onUpdateFooter(true)
         self:rescheduleFooterAutoRefreshIfNeeded()
         return true
     end
-    -- With the following two calls we will have fast or ui (depending if we are scrolling or not) refreshes when toggling the footer mode
-    -- We can do the refreshes manually like in the previous commented block but the problem is that if we hide the footer toggling it, turn a page and show it toggling it
-    -- it won't be properly formatted. We need to reconfigure the footer configuration manually like we are partially doing in the commented block code calling to self.footer_text:setText(text)
-    -- There is a function updateFooterText() which will be doing it as a result of calling self:onUpdateFooter(true)
-    -- This function will perform afterwards the other refresh needed
     self:onUpdateFooter(false)
-    if not automatic or topbar.settings:isTrue("show_top_bar") then
-        UIManager:setDirty(self.view.dialog, function()
-            return self.view.currently_scrolling and "fast" or "ui",
-            Geom:new{ w = Screen:getWidth(), h = topbar:getHeight(), y = 0}
-        end)
-    end
-    local footer_height = self:getHeight2()
-    local bottom_height = topbar:getBottomHeight() > footer_height
-    and topbar:getBottomHeight()
-    or footer_height
     UIManager:setDirty(self.view.dialog, function()
-       return self.view.currently_scrolling and "fast" or "ui",
-        Geom:new{ w = Screen:getWidth(),
-        h = bottom_height,
-        y = Screen:getHeight() - bottom_height}
-        end)
+        return self.view.currently_scrolling and "fast" or "ui",
+        Geom:new{ w = Screen:getWidth(), h = topbar:getHeight(), y = 0}
+    end)
+    local bottom_height = math.max(topbar:getBottomHeight(), self:getHeight2())
+    UIManager:setDirty(self.view.dialog, function()
+        return self.view.currently_scrolling and "fast" or "ui",
+        Geom:new{ w = Screen:getWidth(), h = bottom_height, y = Screen:getHeight() - bottom_height}
+    end)
     self:rescheduleFooterAutoRefreshIfNeeded()
     return true
+end
+
+-- Visual height of the footer (text + bar + padding), also when the text overflows its container
+function ReaderFooter:getHeight2()
+    local bar_height = 0
+    if not self.settings.disable_progress_bar then
+        bar_height = self.settings.progress_style_thin and self.settings.progress_style_thin_height
+            or self.settings.progress_style_thick_height
+    end
+    return self.footer_text:getSize().h + bar_height + (self.bottom_padding or 0)
+        + math.floor(Screen:scaleBySize(self.settings.container_height) / 2)
 end
 
 function ReaderFooter:onToggleChapterProgressBar()
@@ -2961,7 +2677,7 @@ function ReaderFooter:getChapterProgress(get_percentage, pageno)
     if get_percentage then
         return current / total
     end
-    return ("%d"):format(current) .. " de " .. ("%d"):format(total)
+    return current .. " ⁄⁄ " .. total
 end
 
 function ReaderFooter:onHoldFooter(ges)
@@ -3091,85 +2807,6 @@ end
 
 function ReaderFooter:onCloseWidget()
     self:free()
-end
-
-function ReaderFooter:onSwitchStatusBarText()
-    local text = ""
-    self._show_just_toptextcontainer = not self._show_just_toptextcontainer
-    if self.settings.disable_progress_bar and self.mode == 0 then
-        -- text = "Status bar not on"
-        -- UIManager:show(Notification:new{
-        --     text = _(text),
-        -- })
-        -- return true
-        self.view.footer_visible = true
-    end
-
-    -- if self._show_just_toptextcontainer then
-    --     text = "Show just top text container. Toggle again to restore"
-    --     -- self.height = Screen:scaleBySize(0) -- It was needed previously since we we were adding the text container instead of the footer container in updateFooterContainer()
-    -- else
-    --     text = "Status bar restored"
-    --     self.height = Screen:scaleBySize(self.settings.container_height)
-    -- end
-    -- UIManager:show(Notification:new{
-    --     text = _(text),
-    --     my_height = Screen:scaleBySize(20),
-    --     -- align = "left",
-    --     -- timeout = 0.3,
-    -- })
-    UIManager:setDirty(self.dialog, "ui")
-    self:refreshFooter(true, false) -- This uses _show_just_toptextcontainer
-    self:onUpdateFooter(true, true) -- Importante pasar el segundo parámetro a true
-    return true
-end
-
-function ReaderFooter:onMoveStatusBar()
-    if self.ui and self.ui.bookends and self.ui.bookends.enabled then return true end
-    local text = ""
-    if self.settings.bar_top then
-        self.bottom_padding = self.old_bottom_padding
-        --self.settings.container_bottom_padding = self.old_bottom_padding
-        text = "status bar set to bottom"
-        self.settings.progress_bar_position = "below"
-    else
-        self.old_bottom_padding = self.bottom_padding
-        self.bottom_padding = 0
-        --self.settings.container_bottom_padding = 0
-        text = "status bar set to top"
-        self.settings.progress_bar_position = "above"
-    end
-
-    self.settings.bar_top = not self.settings.bar_top
-
-    -- It is important to pass the second parameter as true, so the function updatePos() in source readerrolling.lua will be executed performing a partial refresh
-    -- And that's why it works
-    -- self:refreshFooter(true, true)
-
-    self:updateFooterContainer()
-    self:resetLayout(true)
-    UIManager:setDirty(nil, function()
-        return self.view.currently_scrolling and "fast" or "ui", self.footer_content.dimen
-    end)
-
-    UIManager:setDirty(self.view.dialog, function()
-        return self.view.currently_scrolling and "fast" or "ui"
-    end)
-
-    self:rescheduleFooterAutoRefreshIfNeeded()
-    if self.settings.bar_top then
-        UIManager:show(Notification:new{
-            text = _(text),
-            -- my_height = Screen:scaleBySize(30),
-            -- align = "left",
-            timeout = 0.3,
-        })
-    else
-        UIManager:show(Notification:new{
-            text = _(text),
-        })
-    end
-    return true
 end
 
 return ReaderFooter
