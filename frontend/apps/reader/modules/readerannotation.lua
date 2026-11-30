@@ -414,6 +414,15 @@ function ReaderAnnotation:isItemInPositionOrderRolling(a, b)
             end
             return compare_xp > 0
         end
+        if not a.drawer and not b.drawer then -- both items are page bookmarks
+            -- must be a strict order: table.sort fails with "invalid order function"
+            -- if both a<b and b<a are true (two bookmarks in the same page after re-layout)
+            local compare_xp = self.document:compareXPointers(a.page, b.page)
+            if compare_xp and compare_xp ~= 0 then
+                return compare_xp > 0
+            end
+            return (a.datetime or "") < (b.datetime or "")
+        end
         return not a.drawer -- have page bookmarks before highlights
     end
     return a_page < b_page
@@ -445,6 +454,9 @@ function ReaderAnnotation:isItemInPositionOrderPaging(a, b)
             end
             self.document.configurable.text_wrap = is_reflow -- restore reflow mode
             return result
+        end
+        if not a.drawer and not b.drawer then -- both items are page bookmarks
+            return (a.datetime or "") < (b.datetime or "")
         end
         return not a.drawer -- have page bookmarks before highlights
     end
