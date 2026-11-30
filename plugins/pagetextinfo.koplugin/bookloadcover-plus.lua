@@ -24,7 +24,7 @@ local _ = require("gettext")
 
 local PLUGIN_NAME = "BookLoadCover Plus"
 local LOG_PREFIX = PLUGIN_NAME .. " patch:"
-local PATCH_VERSION = "v1.6.9"
+local PATCH_VERSION = "v1.6.15"
 
 local function pluginName()
 	return _("BookLoadCover Plus")
@@ -383,6 +383,38 @@ local function closeBookInfoDbIfLoaded()
 	end
 end
 
+-- True when a full-screen widget (reader, Bookshelf, FileManager...) sits ABOVE the cover,
+-- i.e. the cover is not what is on the screen. That is the normal case on open and close.
+local function coverIsCovered()
+	local stack = UIManager._window_stack
+	if not State.cover_widget or not stack then
+		return true
+	end
+
+	local cover_idx
+	for i = 1, #stack do
+		if stack[i] and stack[i].widget == State.cover_widget then
+			cover_idx = i
+			break
+		end
+	end
+	if not cover_idx then
+		return true
+	end
+
+	for i = cover_idx + 1, #stack do
+		local widget = stack[i] and stack[i].widget
+		if type(widget) == "table" and not widget.invisible then
+			local name = type(widget.name) == "string" and widget.name:lower() or nil
+			if widget.covers_fullscreen or name == "readerui" or name == "bookshelf" or name == "filemanager" then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
 local function closeCover()
 	if State.notice_widget then
 		pcall(function()
@@ -392,8 +424,15 @@ local function closeCover()
 	end
 
 	if State.cover_widget then
+		-- Normally something full-screen is already painted over the cover, so it is closed
+		-- without any refresh. If nothing covers it (e.g. the reader crashed while opening),
+		-- closing it without a refresh would leave the image stuck on the e-ink screen.
+		local refresh = not coverIsCovered() and "ui" or nil
+		if refresh then
+			info("cover not covered by anything: closing it with a ui refresh")
+		end
 		local ok, err = pcall(function()
-			UIManager:close(State.cover_widget)
+			UIManager:close(State.cover_widget, refresh)
 		end)
 		if not ok then
 			warn("failed to close cover widget", err)
@@ -1651,10 +1690,16 @@ local function patchReaderInit()
 	ReaderUI._original_init_bookloadcover = ReaderUI.init
 
 	ReaderUI.init = function(self, ...)
-		local ret = ReaderUI._original_init_bookloadcover(self, ...)
+		-- If the reader crashes while opening (e.g. an error reading the book settings), the
+		-- opening cover must still be removed: otherwise it stays on screen for good.
+		local ok, ret = xpcall(ReaderUI._original_init_bookloadcover, debug.traceback, self, ...)
 		State.switching_book = false
-		registerMenuToMainMenu(self.menu)
 		scheduleCloseCover(getOpenCloseDelay())
+		if not ok then
+			warn("reader failed to open, removing the opening cover anyway")
+			error(ret, 0)
+		end
+		registerMenuToMainMenu(self.menu)
 		return ret
 	end
 end
