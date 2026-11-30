@@ -27,7 +27,109 @@ local TextWidget = require("ui/widget/textwidget")
 -- empty, so the text is shown without bold instead of with the raw marker characters (or crashing on nil)
 local PTF_BOLD_START = TextWidget.PTF_BOLD_START and "\u{FFF2}" or ""
 local PTF_BOLD_END = TextWidget.PTF_BOLD_END and "\u{FFF3}" or ""
+local BD = require("ui/bidi")
 local ProgressWidget = require("ui/widget/progresswidget")
+
+-- ==========================================================================
+-- Alternative progress bar (the line at the top of the bar)
+-- ==========================================================================
+-- It used to be drawn by a modified ui/widget/progresswidget.lua of KOReader (the "altbar" branch of its
+-- paintTo). Now it is drawn here, so the top bar works with the stock progresswidget.lua and a KOReader
+-- update that replaces that file does not break it. The drawing is the same as in the modified file:
+--   - a thin fixed line: the middle third of the progress line, across the whole width
+--   - the progress line: altbar_line_thickness thick, from the left up to the percentage
+--   - ticks (chapters), altbar_ticks_height high, centered on the line: white the ones already read
+--     (they cut the progress line), black the ones ahead
+--   - option 2 (show_percentage): a small text above the end of the progress line (time_spent_book)
+-- With altbar off, the stock drawing of ProgressWidget is used.
+local AltProgressWidget = ProgressWidget:extend{
+    altbar = nil,
+    show_percentage = nil,
+    time_spent_book = nil,
+    altbar_ticks_height = 0,
+    altbar_line_thickness = 0,
+}
+
+function AltProgressWidget:paintTo(bb, x, y)
+    if not self.altbar then
+        return ProgressWidget.paintTo(self, bb, x, y)
+    end
+    local my_size = self:getSize()
+    if not self.dimen then
+        self.dimen = Geom:new{ x = x, y = y, w = my_size.w, h = my_size.h }
+    else
+        self.dimen.x = x
+        self.dimen.y = y
+        self.dimen.w = my_size.w
+        self.dimen.h = my_size.h
+    end
+    if self.dimen.w == 0 or self.dimen.h == 0 then return end
+
+    local mirrored = BD.mirroredUILayout()
+    if self.invert_direction then mirrored = not mirrored end
+
+    local margin_h, margin_v, border = self.margin_h or 0, self.margin_v or 0, self.bordersize or 0
+    local fill_width = my_size.w - 2 * (margin_h + border)
+    local fill_y = y + margin_v + border
+    local fill_height = my_size.h - 2 * (margin_v + border)
+    local inner_x = x + margin_h + border
+
+    -- Background of the widget itself (1 px high in the top bar: updateStyle(false, 1))
+    if (self.radius or 0) == 0 then
+        bb:paintRect(x, y, my_size.w, my_size.h, self.bordercolor)
+        bb:paintRect(inner_x, fill_y, math.ceil(fill_width), math.ceil(fill_height), self.bgcolor)
+    else
+        bb:paintRoundedRect(x, y, my_size.w, my_size.h, self.bgcolor, self.radius)
+        bb:paintBorder(math.floor(x), math.floor(y), my_size.w, my_size.h, border, self.bordercolor, self.radius)
+    end
+
+    -- Alternate pages (non-linear flows), as in the stock widget
+    if self.alt and self.alt[1] ~= nil and self.last and self.last > 0 then
+        for i = 1, #self.alt do
+            local tick_x = fill_width * ((self.alt[i][1] - 1) / self.last)
+            local width = fill_width * (self.alt[i][2] / self.last)
+            if mirrored then tick_x = fill_width - tick_x - width end
+            bb:paintRect(inner_x + math.floor(tick_x), fill_y, math.ceil(width), math.ceil(fill_height), self.altcolor)
+        end
+    end
+
+    local pct = self.percentage
+    local thick = self.altbar_line_thickness or 0
+    if pct and pct >= 0 and pct <= 1 then
+        local fill_x = inner_x
+        if self.fill_from_right or (mirrored and not self.fill_from_right) then
+            fill_x = math.floor(fill_x + fill_width * (1 - pct))
+        end
+        -- Fixed line: the middle third of the progress line
+        bb:paintRect(fill_x, math.ceil(y - thick / 2 + thick / 3), self.width, math.ceil(thick / 3), self.bordercolor)
+        -- Progress line
+        bb:paintRect(fill_x, math.ceil(y - thick / 2), math.ceil(fill_width * pct), thick, self.bordercolor)
+    end
+
+    -- Ticks: white where already read (they cut the progress line), black ahead
+    if self.ticks and self.last and self.last > 0 then
+        local pageno = self.ui and self.ui.view and self.ui.view.footer and self.ui.view.footer.pageno
+        local th = self.altbar_ticks_height or 0
+        for _, tick in ipairs(self.ticks) do
+            local tick_x = fill_width * (tick / self.last)
+            if mirrored then tick_x = fill_width - tick_x end
+            tick_x = math.floor(tick_x)
+            local read = pageno and tick <= pageno
+            bb:paintRect(inner_x + tick_x, math.ceil(y - th / 2), self.tick_width, th,
+                read and Blitbuffer.COLOR_WHITE or self.bordercolor)
+        end
+    end
+
+    -- Option 2: the text above the end of the progress line
+    if pct and pct >= 0 and pct <= 1 and self.show_percentage and self.time_spent_book and self.time_spent_book ~= "" then
+        local RenderText = require("ui/rendertext")
+        local face_w = Font:getFace("myfont3", 10) or Font:getFace("cfont", 10)
+        local face = Font:getFace("myfont3", 8) or Font:getFace("cfont", 8)
+        local width_text = RenderText:sizeUtf8Text(0, Screen:getWidth(), face_w, self.time_spent_book, true).x
+        RenderText:renderUtf8Text(bb, x + math.ceil(fill_width * pct) - width_text / 2, y - 4, face, self.time_spent_book, true)
+    end
+end
+
 local InfoMessage = require("ui/widget/infomessage")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
 
@@ -1143,7 +1245,8 @@ function TopBar:onReaderReady()
     --     radius = 0,
     -- }
 
-    self.main_progress_bar  = ProgressWidget:new{
+    -- AltProgressWidget: draws the alternative bar itself (see above), no modified progresswidget.lua needed
+    self.main_progress_bar  = AltProgressWidget:new{
         width = Screen:getSize().w,
         height = 0,
         percentage = 0,
@@ -2260,7 +2363,7 @@ end
 --    ▇▇▇   ●            solid = margins of the preset, outline only = they are not.
 --                       no preset = only the swallowtail, in outline
 --    ▇▇▇              cord (light), like the pull cord of a lamp, only with the light on:
---    ▇ ▇                one bead per step (step 2 = 2 beads), a halo around the beads = warm light,
+--    ▇ ▇                one bead per step (step 2 = 2 beads), a thicker bar beside the beads = warm light,
 --                       dashed cord with one hollow bead = another level (slider)
 --
 -- Both hang from the very top of the screen, so they read as strips and not as text. Drawn with
@@ -2275,6 +2378,8 @@ TopBar.HANG_BULB_R = 3       -- radius of a bead
 TopBar.HANG_CORD_TOP = 4     -- cord above the first bead
 TopBar.HANG_BEAD_GAP = 3     -- cord between beads
 TopBar.HANG_CORD_OTHER = 6   -- dashed cord, another level
+TopBar.HANG_WARM_GAP = 2     -- between the beads and the warm bar
+TopBar.HANG_WARM_W = 2       -- width of the warm bar
 
 function TopBar:getHangingMetrics()
     -- everything in whole pixels: with a fractional size the cord and the beads could round to
@@ -2289,7 +2394,8 @@ function TopBar:getHangingMetrics()
     m.notch = px(TopBar.HANG_NOTCH, 2)
     m.gap = px(TopBar.HANG_GAP)
     m.r = px(TopBar.HANG_BULB_R, 2)
-    m.halo = m.r + 2 * m.t          -- outer radius of the halo of warm light
+    m.warm_gap = px(TopBar.HANG_WARM_GAP, 1)
+    m.warm_w = px(TopBar.HANG_WARM_W, 2)
     m.cord_top = px(TopBar.HANG_CORD_TOP)
     m.bead_gap = px(TopBar.HANG_BEAD_GAP, 1)
     m.cord_other = px(TopBar.HANG_CORD_OTHER)
@@ -2300,7 +2406,8 @@ function TopBar:getHangingIndicatorWidth()
     local m = self:getHangingMetrics()
     local w = m.w
     if self.frontlight and self.frontlight ~= "" then
-        w = w + m.gap + 2 * m.halo + 1
+        -- the room of the warm bar is always kept, so the title does not move when warmth changes
+        w = w + m.gap + 2 * m.r + 1 + m.warm_gap + m.warm_w
     end
     return w
 end
@@ -2384,16 +2491,13 @@ function TopBar:paintHangingRing(bb, cx, cy, r, t)
     end
 end
 
--- A bead: full disc; with a halo around it when the light is warm; a ring when hollow
-function TopBar:paintHangingBead(bb, cx, cy, m, warm, hollow)
+-- A bead: full disc, or a ring when hollow
+function TopBar:paintHangingBead(bb, cx, cy, m, hollow)
     if hollow then
         self:paintHangingRing(bb, cx, cy, m.r, m.t)
         return
     end
     self:paintCompactSun(bb, cx, cy, { r = m.r, t = m.t }, 0, false)
-    if warm then
-        self:paintHangingRing(bb, cx, cy, m.halo, m.t)
-    end
 end
 
 -- The lamp cord: one bead per step, or a dashed cord with a hollow bead for another level.
@@ -2410,16 +2514,24 @@ function TopBar:paintHangingCord(bb, cx, top, m, step, warm)
         for yy = 0, len - 1, 2 * dash do
             bb:paintRect(x, top + yy, t, math.min(dash, len - yy), black)
         end
-        self:paintHangingBead(bb, cx, top + len + m.r, m, false, true)
+        self:paintHangingBead(bb, cx, top + len + m.r, m, true)
+        if warm then
+            -- warm light: the bar beside the hollow bead too
+            bb:paintRect(cx + m.r + 1 + m.warm_gap, top + len, m.warm_w, 2 * m.r + 1, black)
+        end
         return
     end
-    local rr = warm and m.halo or m.r       -- the outer radius of what is drawn
-    local pitch = 2 * rr + 1 + m.bead_gap
-    local first = top + m.cord_top + rr
+    local pitch = 2 * m.r + 1 + m.bead_gap
+    local first = top + m.cord_top + m.r
+    local last = first + (n - 1) * pitch
     -- the cord runs through all the beads
-    bb:paintRect(x, top, t, first - top + (n - 1) * pitch, black)
+    bb:paintRect(x, top, t, last - first + first - top, black)
     for i = 0, n - 1 do
-        self:paintHangingBead(bb, cx, first + i * pitch, m, warm, false)
+        self:paintHangingBead(bb, cx, first + i * pitch, m, false)
+    end
+    -- warm light: a thicker vertical bar beside the beads, from the top of the first one to the bottom of the last
+    if warm then
+        bb:paintRect(cx + m.r + 1 + m.warm_gap, first - m.r, m.warm_w, last - first + 2 * m.r + 1, black)
     end
 end
 
@@ -2436,7 +2548,7 @@ function TopBar:paintHangingIndicator(bb, left, top)
             local ok, s = pcall(pti.getCurrentFrontlightStep, pti)
             if ok and type(s) == "number" then step = s end
         end
-        local cx = left + m.w + m.gap + m.halo
+        local cx = left + m.w + m.gap + m.r
         self:paintHangingCord(bb, cx, top, m, step, self.warm_on)
     end
 end
@@ -3853,7 +3965,7 @@ sun next to it with the light on: 4 rays step 1, 8 rays step 2, half filled disc
                         checked_func = function() return self:getIndicatorStyle() == "hanging" end,
                         help_text = _([[Strips hanging from the top edge of the screen, top left:
 chain (margins): one link per preset number (3 links = preset 3), ending in a swallowtail; solid = margins of the preset, outline only = they are not; only the swallowtail = no preset
-cord (light), like a lamp pull cord, only with the light on: one bead per step (2 beads = step 2), a halo around the beads = warm light, dashed cord with a hollow bead = another level]]),
+cord (light), like a lamp pull cord, only with the light on: one bead per step (2 beads = step 2), a thicker bar beside the beads = warm light, dashed cord with a hollow bead = another level]]),
                         callback = function()
                             self.settings:saveSetting("indicator_style", "hanging")
                             self.settings:flush()
