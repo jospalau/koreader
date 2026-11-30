@@ -1210,15 +1210,37 @@ function ReaderStatistics:trackSessionPct()
     self._prev_pct, self._prev_page = pct, page
 end
 
+-- Whether the page turn being counted now is a jump, with the same limits trackSessionRef and trackSessionPct use
+-- (MAX_REF_JUMP reference pages, MAX_SCREEN_JUMP screens). It must be called before they run in onPageUpdate:
+-- _prev_ref and _prev_page are still the page just left, and the reader is already on the page arrived at.
+function ReaderStatistics:isJumpTurn()
+    local _pct, page = self:getCurrentProgress()
+    if page and self._prev_page and math.abs(page - self._prev_page) > MAX_SCREEN_JUMP then
+        return true
+    end
+    if self._ref_mode then
+        local now = self:getCurrentRefPage()
+        if now and self._prev_ref and math.abs(now - self._prev_ref) > MAX_REF_JUMP then
+            return true
+        end
+    end
+    return false
+end
+
 -- Same idea as markSessionStartRef: provisional start at the first page counted as read, frozen when the session is
 -- valid. It does not depend on the reference pages, so every session gets it.
+-- A page turn that is a jump never freezes the start: the page left would be frozen before trackSessionPct sees the
+-- jump (e.g. 10 s or more on a far page, then a jump back once the session is valid gave a negative session). The
+-- jump clears the provisional start right after, and the start is frozen at the next page turn that is not a jump.
+-- isJumpTurn() goes last in the condition, so it only runs on the page turn that would freeze the start.
 function ReaderStatistics:markSessionStartPct()
     if self._session_start_pct then return end
     if not self._pending_start_pct then
         self._pending_start_pct = self._prev_pct or (self:getCurrentProgress())
     end
     if self._pending_start_pct and self._total_pages >= self.min_pages_valid_session
-        and os.time() - self.start_current_period >= self.min_time_valid_session then
+        and os.time() - self.start_current_period >= self.min_time_valid_session
+        and not self:isJumpTurn() then
         self._session_start_pct = self._pending_start_pct
     end
 end
@@ -1240,7 +1262,7 @@ end
 
 -- Called at every page turn counted as read. The start is provisional (the reference page of the page just
 -- read) and is frozen once the session is valid (same conditions insertDBSessionStats uses to save it): from
--- then on jumps do not move it.
+-- then on jumps do not move it. As in markSessionStartPct, a page turn that is a jump does not freeze it.
 function ReaderStatistics:markSessionStartRef()
     self:markSessionStartPct()
     self:decideSessionRefMode()
@@ -1254,7 +1276,8 @@ function ReaderStatistics:markSessionStartRef()
         end
     end
     if self._pending_start_ref and self._total_pages >= self.min_pages_valid_session
-        and os.time() - self.start_current_period >= self.min_time_valid_session then
+        and os.time() - self.start_current_period >= self.min_time_valid_session
+        and not self:isJumpTurn() then
         self._session_start_ref = self._pending_start_ref
         logger.info("Session start ref: frozen", self._session_start_ref)
     end
