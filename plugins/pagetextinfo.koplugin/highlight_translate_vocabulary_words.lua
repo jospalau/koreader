@@ -19,6 +19,9 @@ local JSON = require("json")
 local lfs = require("libs/libkoreader-lfs")
 local util = require("util")
 
+-- splitToWords2 only exists in my util.lua: with the stock one, splitToWords
+local splitToWords2 = util.splitToWords2 or util.splitToWords
+
 -- The plugin instance (set whenever the plugin paints / updates), so code that has no
 -- `self` (the dictionary hook, the panel) can refresh the page after the vocabulary changes.
 local active_plugin
@@ -660,7 +663,7 @@ function PageTextInfo:updateWordsVocabulary()
     local res = self.document._document:getTextFromPositions(0, 0, Screen:getWidth(), Screen:getHeight(), false)
     if not (res and res.text) then return end
 
-    local words_page = removeDupes(util.splitToWords2(res.text))
+    local words_page = removeDupes(splitToWords2(res.text))
     if not words_page then return end
 
     -- Track which canonical words have already been searched on this page.
@@ -838,7 +841,7 @@ function PageTextInfo:updateNotes()
     local annotations = self.ui.annotation.annotations
     local res = self.document._document:getTextFromPositions(0, 0, Screen:getWidth(), Screen:getHeight(), false)
     if res and res.text and annotations then
-        local t = util.splitToWords2(res.text)
+        local t = splitToWords2(res.text)
         -- Words of the page (normalised): annotations of other words are skipped
         local words_page = {}
         for i = 1, #t do

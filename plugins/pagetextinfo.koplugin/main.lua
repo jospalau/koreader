@@ -39,6 +39,8 @@ local Device = require("device")
 local ConfirmBox = require("ui/widget/confirmbox")
 local logger = require("logger")
 local util = require("util")
+-- splitToWords2 only exists in my util.lua: with the stock one, splitToWords
+local splitToWords2 = util.splitToWords2 or util.splitToWords
 local SQ3 = require("lua-ljsqlite3/init")
 local _ = require("gettext")
 local T = require("ffi/util").template
@@ -1122,6 +1124,31 @@ function PageTextInfo:onBottomTap(side, ges)
     return true
 end
 
+-- The topbar only reads footer_visible in its init (my readerfooter told it directly), so when the
+-- status bar is shown/hidden, keep its status_bar in sync and refresh its texts.
+function PageTextInfo:syncTopBarWithFooter()
+    local topbar = self.view and self.view.topbar
+    if not topbar or topbar.status_bar == self.view.footer_visible then return end
+    topbar.status_bar = self.view.footer_visible
+    local ok, err = pcall(topbar.toggleBar, topbar)
+    if not ok then logger.warn("PageTextInfo: topbar:toggleBar failed:", err) end
+end
+
+-- Toggles done by KOReader itself (status bar cycle actions, tap on the footer...): the stock
+-- ReaderFooter sends this when the visibility changes. Not consumed: ReaderView also needs it.
+function PageTextInfo:onReaderFooterVisibilityChange()
+    self:syncTopBarWithFooter()
+    UIManager:setDirty(self.view.dialog, "ui")
+end
+
+-- "Toggle status bar on/off" (registered above) was handled by my readerfooter. With the stock
+-- one, do it here (same as the gesture without bookends). If the footer has its own handler, leave it to it.
+function PageTextInfo:onToggleStatusBarOnOff()
+    local footer = self.view and self.view.footer
+    if not footer or footer.onToggleStatusBarOnOff then return end
+    return self:toggleStockStatusBar()
+end
+
 -- Double tap in the bottom corners. Left: ruled lines on / off. Right: background (the configured picture) on / off.
 -- Each one toggles only its own thing: bookends, the topbar and the other custombg part are left as they are.
 function PageTextInfo:onBottomDoubleTap(side, ges)
@@ -1938,6 +1965,11 @@ function PageTextInfo:toggleStockStatusBar()
         footer:applyFooterMode(mode)
     end
     G_reader_settings:saveSetting("reader_footer_mode", footer.mode)
+    -- applyFooterMode only switches the text generator: regenerate the text now (as the stock
+    -- ReaderFooter:onToggleFooterMode does), or the bar shows up empty until the next page turn
+    footer:onUpdateFooter(true)
+    if footer.rescheduleFooterAutoRefreshIfNeeded then footer:rescheduleFooterAutoRefreshIfNeeded() end
+    self:syncTopBarWithFooter()
     UIManager:setDirty(self.view.dialog, "ui")
     return true
 end
@@ -2160,7 +2192,7 @@ function PageTextInfo:onDoubleTap(_, ges)
         self.ui.rolling:onGotoViewRel(10)
     else
         if res and res.text then
-            local words = util.splitToWords2(res.text)
+            local words = splitToWords2(res.text)
             if #words == 1 then
                 local boxes = self.ui.document:getScreenBoxesFromPositions(res.pos0, res.pos1, true)
                 if boxes ~= nil then
@@ -4152,7 +4184,7 @@ end
 --             end
 --         else
 --             if res and res.text then
---                 local words = util.splitToWords2(res.text)
+--                 local words = splitToWords2(res.text)
 --                 if #words == 1 then
 --                     local boxes = self.document:getScreenBoxesFromPositions(res.pos0, res.pos1, true)
 --                     local word_boxes
