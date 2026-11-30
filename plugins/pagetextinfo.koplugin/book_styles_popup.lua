@@ -323,7 +323,7 @@ Dispatcher:registerAction("get_styles", {
 local function showMessage(text)
     UIManager:show(InfoMessage:new{
         text  = text,
-        face  = Font:getFace("myfont3"),
+        face  = (Font:getFace("myfont3", 14) or Font:getFace("DroidSansMono.ttf", 14)),
         width = math.floor(Screen:getWidth() * 0.85),
     })
 end

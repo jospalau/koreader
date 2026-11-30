@@ -23,7 +23,7 @@ function Menu:init()
         return
     end
 
-    local face = Font:getFace("myfont3", 12)
+    local face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12))
     local bottom_height = face.size * 2 + 20
     -- bottom_height = 0
 

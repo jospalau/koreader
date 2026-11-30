@@ -212,7 +212,7 @@ local function paintLineCounts(self, bb, x, y)
     local boxes = getLineBoxes(self)
     if not boxes then return end
 
-    local face = Font:getFace(FACE_NAME, self.ui.document.configurable.font_size)
+    local face = (Font:getFace(FACE_NAME, self.ui.document.configurable.font_size) or Font:getFace("DroidSansMono.ttf", self.ui.document.configurable.font_size))
     local right_edge = x + Screen:getWidth()
     local data, fresh = getLineCounts(self, boxes)
     self._wc_total = data.total
@@ -242,7 +242,7 @@ end
 
 local function ensurePanel(self)
     if self._wc_panel then return self._wc_panel end
-    local face = Font:getFace(FACE_NAME, PANEL_FONT)
+    local face = (Font:getFace(FACE_NAME, PANEL_FONT) or Font:getFace("DroidSansMono.ttf", PANEL_FONT))
     local group = VerticalGroup:new{ align = "right" }
     local lines = {}
     for i = 1, SHOW_LEGIBILITY and 3 or 2 do

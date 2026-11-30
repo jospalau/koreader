@@ -28,13 +28,13 @@ return function(PageTextInfo)
                 title = title,
                 subtitle = subtitle,
                 text = text,
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
                 buttons = { { text = _("Close") } },
             })
             return
         end
         local InfoMessage = require("ui/widget/infomessage")
-        UIManager:show(InfoMessage:new{ text = T(_(text)), face = Font:getFace("myfont") })
+        UIManager:show(InfoMessage:new{ text = T(_(text)), face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)) })
     end
     -- CrashLog is resolved lazily and safely: a missing module must not break loading
     local function getCrashLog()
@@ -142,7 +142,7 @@ return function(PageTextInfo)
         local Screen = Device.screen
 
         local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
-        local face = Font:getFace("myfont2") or Font:getFace("infofont", 32)
+        local face = Font:getFace("myfont2", 26) or Font:getFace("NotoSans-Regular.ttf", 26)
 
         local page = FrameContainer:new{
             width = screen_w,
@@ -262,7 +262,7 @@ return function(PageTextInfo)
                 dismissable = false,
             }
         else
-            syncing = InfoMessage:new{ text = progress_text, face = Font:getFace("myfont") }
+            syncing = InfoMessage:new{ text = progress_text, face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)) }
         end
         UIManager:show(syncing)
         UIManager:forceRePaint()
@@ -289,14 +289,14 @@ return function(PageTextInfo)
                     title = error_text,
                     subtitle = script_name,
                     text = clean,
-                    face = Font:getFace("myfont"),
+                    face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
                     buttons = { { text = _("Close") } },
                 })
                 return false
             end
             UIManager:show(InfoMessage:new{
                 text = error_text .. "\n" .. clean,
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
             })
             return false
         end
@@ -328,7 +328,7 @@ return function(PageTextInfo)
                 title = _("Done"),
                 subtitle = script_name,
                 text = clean,
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
                 note = note,
                 buttons = win_buttons,
             })
@@ -361,7 +361,7 @@ return function(PageTextInfo)
             -- Nothing to restart: just show the script output
             UIManager:show(InfoMessage:new{
                 text = clean,
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
             })
         end
         return true, clean
@@ -437,7 +437,7 @@ return function(PageTextInfo)
                 title = _("Sync finished"),
                 subtitle = _("Code") .. "  \xC2\xB7  " .. _("Config") .. "  \xC2\xB7  " .. _("Books"),
                 text = table.concat(parts, "\n\n"),
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
                 note = _("KOReader needs to be restarted."),
                 buttons = {
                     { text = _("No need to restart"), flash = true, callback = function()
@@ -522,7 +522,7 @@ return function(PageTextInfo)
             end
             UIManager:show(InfoMessage:new{
                 text = T(_(text)),
-                face = Font:getFace("myfont"),
+                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
             })
         end
     end
