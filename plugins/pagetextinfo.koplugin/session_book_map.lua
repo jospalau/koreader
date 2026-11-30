@@ -2252,10 +2252,11 @@ local ReadingStatsTable = (function()
         if session and session.read_any and s_cur and s_start then
             cur_first = math.min(s_start, s_cur)
             cur_last = math.max(s_start, s_cur)
-            cur_pages = cur_last - cur_first + 1
+            -- as the plugin saves ref_pages: ref_end - ref_start (no +1)
+            cur_pages = cur_last - cur_first
         end
-        -- The pages counted by the plugin (what will be saved as ref_pages) when it has them
-        if session and session.ref_pages then cur_pages = session.ref_pages end
+        -- (stats._total_pages is NOT used here: it counts screen pages, it is what is saved as
+        -- total_pages, the "screens" column; PAGES and SPEED count stable pages)
         local add_session = not session_stored and (session_duration > 0 or (cur_pages or 0) > 0)
         local new_day = false
         if add_session then
@@ -3265,9 +3266,7 @@ local function snapshotSession(ui)
         mem_pages = {},
     }
     local now = os.time()
-    -- Stable pages counted in the session (the same count saved as ref_pages), when the plugin has it
-    s.ref_pages = tonumber(stats._total_pages)
-    if s.ref_pages and s.ref_pages <= 0 then s.ref_pages = nil end
+    -- (stats._total_pages counts screen pages, saved as total_pages: only used above as "a page was read")
     if stats.getCurrentRefPage then
         local ok, r = pcall(stats.getCurrentRefPage, stats)
         if ok then s.cur_ref = tonumber(r) end
@@ -3294,10 +3293,24 @@ local function snapshotSession(ui)
                 "SELECT max(start_time + duration) FROM wpm_stat_data WHERE id_book = %d;",
                 stats.id_curr_book)))
             if last_end and (not s.start or last_end > s.start) then s.start = last_end end
-            -- Reference total of the most recent saved session: the scale of ref_start / ref_end / pct_end
+            -- Reference total of the most recent saved session: the scale of ref_start / ref_end
             s.ref_total = tonumber(conn:rowexec(string.format(
                 "SELECT ref_total FROM wpm_stat_data WHERE id_book = %d AND ref_total > 0 ORDER BY start_time DESC LIMIT 1;",
                 stats.id_curr_book)))
+            -- Its ref_end and pct_end: pct_end is NOT ref_end / ref_total (the plugin computes it on another
+            -- scale), so the progress now is put on the scale of pct_end with this pair
+            pcall(function()
+                local st = conn:prepare([[
+                    SELECT ref_end, pct_end FROM wpm_stat_data
+                    WHERE id_book = ? AND ref_end > 0 AND pct_end IS NOT NULL
+                    ORDER BY start_time DESC LIMIT 1;]])
+                local r = st:reset():bind(stats.id_curr_book):resultset("i")
+                st:close()
+                if r and r[1] and r[1][1] then
+                    s.last_ref_end = tonumber(r[1][1])
+                    s.last_pct_end = tonumber(r[2][1])
+                end
+            end)
             if s.start then
                 db_secs = tonumber(conn:rowexec(string.format(
                     "SELECT sum(duration) FROM page_stat_data WHERE id_book = %d AND start_time >= %d;",
@@ -3354,7 +3367,12 @@ local function snapshotSession(ui)
     -- Progress of the book now (0..1), from the stable page, as pct_end is saved.
     -- Only without stable pages: screen pages (approximate)
     if s.stable_cur and scale_total and scale_total > 0 then
-        s.progress = s.stable_cur / scale_total
+        if s.last_ref_end and s.last_ref_end > 0 and s.last_pct_end then
+            -- Same scale as the saved pct_end: not moved since the last session = same TOTAL, ΔPROG 0
+            s.progress = math.min(1, s.stable_cur * s.last_pct_end / 100 / s.last_ref_end)
+        else
+            s.progress = s.stable_cur / scale_total
+        end
     else
         pcall(function()
             local page = ui:getCurrentPage()
