@@ -1142,6 +1142,11 @@ function ReaderStatistics:checkNewDay()
         self._session_start_pct = nil
         self._pending_start_pct = nil
         self._ref_mode = nil
+        -- The page on screen was opened before midnight: its words must not be counted against only the time since
+        -- then, in the new session (same as after a resume or a reload, see onPageUpdate). Without this, right after
+        -- midnight PageTextInfo:getSessionWpm() counted that page live (its time started the day before) and the wpm
+        -- of the new session was not 0, and the first page turn put that page into the new session.
+        self._skip_first_turn = true
         return true
     end
     return false
