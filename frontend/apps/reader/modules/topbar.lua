@@ -23,6 +23,59 @@ local center_container = require("ui/widget/container/centercontainer")
 local bottom_container = require("ui/widget/container/bottomcontainer")
 local LineWidget = require("ui/widget/linewidget")
 local TextWidget = require("ui/widget/textwidget")
+
+-- TextWidget that can draw its text rotated 90 degrees (reads bottom to top) with invert = true.
+-- Self-contained: works with the stock TextWidget. invert is switched off while the base
+-- TextWidget is called, so a modified TextWidget that rotates on its own does not rotate twice.
+local RotatedTextWidget = TextWidget:extend{
+    invert = false,
+}
+
+function RotatedTextWidget:getSize()
+    local inv = self.invert
+    self.invert = false
+    local size = TextWidget.getSize(self)
+    self.invert = inv
+    if inv then
+        return Geom:new{ w = size.h, h = size.w }
+    end
+    return size
+end
+
+function RotatedTextWidget:paintTo(bb, x, y)
+    if not self.invert then
+        return TextWidget.paintTo(self, bb, x, y)
+    end
+    self.invert = false
+    local tmp, rot
+    local ok, err = pcall(function()
+        local size = TextWidget.getSize(self)
+        local w, h = math.ceil(size.w), math.ceil(size.h)
+        if w <= 0 or h <= 0 then return end
+        -- 1. Text drawn normally on a white buffer
+        tmp = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
+        tmp:fill(Blitbuffer.COLOR_WHITE)
+        TextWidget.paintTo(self, tmp, 0, 0)
+        -- 2. Rotated 90 degrees counter-clockwise into an alpha buffer: (i, j) -> (j, w-1-i)
+        --    dark pixels become opaque, white ones transparent (antialiasing kept)
+        rot = Blitbuffer.new(h, w, Blitbuffer.TYPE_BB8A)
+        local fg = (self.fgcolor or Blitbuffer.COLOR_BLACK):getColor8().a
+        for i = 0, w - 1 do
+            for j = 0, h - 1 do
+                local v = tmp:getPixel(i, j):getColor8().a
+                rot:setPixel(j, w - 1 - i, Blitbuffer.Color8A(fg, 255 - v))
+            end
+        end
+        -- 3. Only the text is painted, the background (picture, page) stays
+        bb:alphablitFrom(rot, x, y, 0, 0, h, w)
+    end)
+    if tmp then tmp:free() end
+    if rot then rot:free() end
+    self.invert = true
+    if not ok then
+        require("logger").warn("TopBar: rotated text failed:", err)
+    end
+end
 -- Bold markers of the PTF format. Only the modified TextWidget understands them: with the stock one they are
 -- empty, so the text is shown without bold instead of with the raw marker characters (or crashing on nil)
 local PTF_BOLD_START = TextWidget.PTF_BOLD_START and "\u{FFF2}" or ""
@@ -900,42 +953,59 @@ end
 --      the daily goal...). Hidden: no repaint, nothing of the bar is shown.
 -- The repaint is done only when the reader is the top widget (nothing over it), as the old code did.
 -- Runs at second 1 of every minute; stopped while suspended and when the document is closed.
+function TopBar:minuteTickBody()
+    if not (self.ui and self.ui.document) then return end
+    local st = self.ui.statistics
+    local new_day = false
+    if st and st.checkNewDay then
+        local ok, res = pcall(st.checkNewDay, st)
+        if not ok then require("logger").warn("TopBar tick: checkNewDay failed:", res) end
+        new_day = ok and res
+        if new_day then pcall(self.resetSession, self) end
+    else
+        require("logger").warn("TopBar tick: no statistics module")
+    end
+    local top_wg = UIManager:getTopmostVisibleWidget() or {}
+    local mode = "-"
+    if top_wg.name == "ReaderUI" then
+        local pti = self.ui.pagetextinfo
+        mode = TopBar.is_enabled and "on" or "minimal"
+        if pti and pti.getTopBarMode then
+            local ok, m = pcall(pti.getTopBarMode, pti)
+            if ok and m then mode = m end
+        end
+        if mode ~= "hidden" then
+            self:toggleBar()
+            UIManager:setDirty(self.view.dialog, function()
+                return "ui", Geom:new{ w = Screen:getWidth(), h = self:getHeight(), y = 0 }
+            end)
+            UIManager:setDirty(self.view.dialog, function()
+                local h = self:getBottomHeight()
+                return "ui", Geom:new{ w = Screen:getWidth(), h = h, y = Screen:getHeight() - h }
+            end)
+        end
+    end
+end
+
 function TopBar:scheduleMinuteTick()
+    self._tick_off = nil
     if not self._minute_tick then
         self._minute_tick = function()
-            if not (self.ui and self.ui.document) then return end
-            local st = self.ui.statistics
-            if st and st.checkNewDay then
-                local ok, new_day = pcall(st.checkNewDay, st)
-                if ok and new_day then pcall(self.resetSession, self) end
-            end
-            local top_wg = UIManager:getTopmostVisibleWidget() or {}
-            if top_wg.name == "ReaderUI" then
-                local pti = self.ui.pagetextinfo
-                local mode = TopBar.is_enabled and "on" or "minimal"
-                if pti and pti.getTopBarMode then
-                    local ok, m = pcall(pti.getTopBarMode, pti)
-                    if ok and m then mode = m end
-                end
-                if mode ~= "hidden" then
-                    self:toggleBar()
-                    UIManager:setDirty(self.view.dialog, function()
-                        return "ui", Geom:new{ w = Screen:getWidth(), h = self:getHeight(), y = 0 }
-                    end)
-                    UIManager:setDirty(self.view.dialog, function()
-                        local h = self:getBottomHeight()
-                        return "ui", Geom:new{ w = Screen:getWidth(), h = h, y = Screen:getHeight() - h }
-                    end)
-                end
-            end
+            self._tick_due = nil
+            -- reschedule first: an error in the body cannot stop the chain
             self:scheduleMinuteTick()
+            local ok, err = pcall(self.minuteTickBody, self)
+            if not ok then require("logger").warn("TopBar tick failed:", err) end
         end
     end
     UIManager:unschedule(self._minute_tick)
     UIManager:scheduleIn(61 - tonumber(os.date("%S")), self._minute_tick)
+    self._tick_due = true
 end
 
 function TopBar:unscheduleMinuteTick()
+    self._tick_off = true
+    self._tick_due = nil
     if self._minute_tick then UIManager:unschedule(self._minute_tick) end
 end
 
@@ -1088,7 +1158,7 @@ function TopBar:onReaderReady()
         fgcolor = Blitbuffer.COLOR_BLACK,
     }
 
-    self.time_battery_text = TextWidget:new{
+    self.time_battery_text = RotatedTextWidget:new{
         text =  "",
         face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
         fgcolor = Blitbuffer.COLOR_BLACK,
@@ -2647,6 +2717,8 @@ end
 -- ==========================================================================
 
 function TopBar:toggleBar(light_on)
+    -- the minute tick starts here too, in case ReaderReady did not reach the top bar
+    if not self._tick_due and not self._tick_off and not self.fm then self:scheduleMinuteTick() end
     if self.init_page == nil and self.ui.pagemap:wantsPageLabels() then
         self.init_page = self.ui.pagemap:getCurrentPageLabel(true)
     end
@@ -3236,7 +3308,20 @@ function TopBar:toggleBar(light_on)
     end
 end
 
+function TopBar:paintVerticalClock(bb, x, y)
+    if self.fm or not self.settings:isTrue("vertical_clock") then return end
+    -- Fresh time and battery on every paint
+    local text = datetime.secondsToHour(os.time(), G_reader_settings:isTrue("twelve_hour_clock"))
+        .. "|" .. tostring(Device:getPowerDevice():getCapacity()) .. "%"
+    local widget = self.time_battery_text
+    widget:setText(text)
+    local size = widget:getSize()
+    -- Left margin, vertically centered, reading bottom to top
+    widget:paintTo(bb, x + Screen:scaleBySize(2), y + math.floor((Screen:getHeight() - size.h) / 2))
+end
+
 function TopBar:paintTo(bb, x, y)
+    self:paintVerticalClock(bb, x, y)
     -- if self.ui and self.ui.bookends and self.ui.bookends.enabled then return end
     if self.status_bar and self.status_bar == true then
         -- Light and margins indicator, also in this mode
@@ -3548,7 +3633,7 @@ function TopBar:paintTo(bb, x, y)
                 collate_widget_container:paintTo(bb, x + Screen:getWidth() - TopBar.MARGIN_SIDES, Screen:getHeight())
             end
         else
-            local times_text_widget_container = TextWidget:new{
+            local times_text_widget_container = RotatedTextWidget:new{
                 text =  "",
                 face = (Font:getFace("myfont3", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                 fgcolor = Blitbuffer.COLOR_BLACK,
@@ -3947,6 +4032,19 @@ function TopBar:addToMainMenu(menu_items)
                     self:changeAllWidgetFaces()
                     UIManager:setDirty("all", "ui")
                     self.settings:flush()
+                    return true
+                end,
+            },
+            {
+                text = _("Show vertical clock (trial)"),
+                checked_func = function() return self.settings:isTrue("vertical_clock") end,
+                help_text = _([[Time and battery (12:34|87%) rotated, reading bottom to top, in the left margin.
+Drawn by the top bar itself, it does not need a modified TextWidget.]]),
+                callback = function()
+                    self.settings:saveSetting("vertical_clock", not self.settings:isTrue("vertical_clock"))
+                    self.settings:flush()
+                    self:toggleBar()
+                    UIManager:setDirty("all", "ui")
                     return true
                 end,
             },

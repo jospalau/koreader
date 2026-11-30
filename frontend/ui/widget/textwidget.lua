@@ -62,9 +62,6 @@ local TextWidget = Widget:extend{
                                  -- used as a weak hint about direction)
     _xtext = nil, -- for internal use
     _xshaping = nil,
-    PTF_BOLD_START = "\u{FFF2}", -- start a sequence of bold chars
-    PTF_BOLD_END = "\u{FFF3}",   -- end a sequence of bold chars
-    _ptf_char_is_bold = nil,
 }
 
 -- Helper function to be used before instantiating a TextWidget instance
@@ -189,40 +186,6 @@ function TextWidget:_measureWithXText()
     if not self._xtext_loaded then
         xtext = require("libs/libkoreader-xtext")
         TextWidget._xtext_loaded = true
-    end
-
-    if not self.charlist and self.text and type(self.text) == "string"
-             and self.text:match(TextWidget.PTF_BOLD_START) then
-        -- Support for very simple text styling (bold only for now)
-        self._ptf_char_is_bold = {}
-
-        -- Alas, we can't let any of our flag characters be fed to xtext (even with ASCII control
-        -- chars, it would give them a width, which would result at best in spurious added spacing).
-        -- So, split text into a table of chars, filter our flags out keeping track of where they
-        -- start and end bold, and rebuild self.text without them.
-        local charlist = util.splitToChars(self.text)
-        local is_bold = false
-        local len = #charlist
-        local i = 1
-        while i <= len do
-            local ch = charlist[i]
-            if ch == TextWidget.PTF_BOLD_START then
-                is_bold = true
-                table.remove(charlist, i)
-                len = len - 1
-            elseif ch == TextWidget.PTF_BOLD_END then
-                is_bold = false
-                table.remove(charlist, i)
-                len = len - 1
-            else
-                if is_bold then
-                    self._ptf_char_is_bold[i] = true
-                end
-                i = i + 1
-            end
-        end
-        self.text = table.concat(charlist, "")
-        charlist = nil -- luacheck: no unused
     end
     self._xtext = xtext.new(self.text, self.face, self.auto_para_direction,
                                             self.para_direction_rtl, self.lang)
@@ -428,31 +391,14 @@ function TextWidget:paintTo(bb, x, y)
             break
         end
         local face = self.face.getFallbackFont(xglyph.font_num) -- callback (not a method)
-        local bolder = self._ptf_char_is_bold and self._ptf_char_is_bold[xglyph.text_index] or false
-        local glyph = RenderText:getGlyphByIndex(face, xglyph.glyph, self.bold, bolder)
-        if self.invert then
-            -- It works like this but text needs to be reversed so it can be oriented
-            -- local alt_bb = glyph.bb:rotatedCopy(90):rotatedCopy(180)
-            local alt_bb = glyph.bb:rotatedCopy(90)
-            -- if xglyph == "" then
-            --     local alt_bb = glyph.bb:rotatedCopy(90)
-            -- end
-            bb:colorblitFrom(
-                alt_bb,
-                y + baseline - glyph.t - xglyph.y_offset,
-                x + pen_x + glyph.l + xglyph.x_offset + Screen:getSize().h, -- x and y have been switched. We add the text to the end of the screen
-                0, 0,
-                glyph.bb:getHeight(), glyph.bb:getWidth(),
-                self.fgcolor)
-        else
-            bb:colorblitFrom(
-                glyph.bb,
-                x + pen_x + glyph.l + xglyph.x_offset,
-                y + baseline - glyph.t - xglyph.y_offset,
-                0, 0,
-                glyph.bb:getWidth(), glyph.bb:getHeight(),
-                self.fgcolor)
-        end
+        local glyph = RenderText:getGlyphByIndex(face, xglyph.glyph, self.bold)
+        bb:colorblitFrom(
+            glyph.bb,
+            x + pen_x + glyph.l + xglyph.x_offset,
+            y + baseline - glyph.t - xglyph.y_offset,
+            0, 0,
+            glyph.bb:getWidth(), glyph.bb:getHeight(),
+            self.fgcolor)
         pen_x = pen_x + xglyph.x_advance -- use Harfbuzz advance
     end
 end
