@@ -2363,7 +2363,7 @@ end
 --    ▇▇▇   ●            solid = margins of the preset, outline only = they are not.
 --                       no preset = only the swallowtail, in outline
 --    ▇▇▇              cord (light), like the pull cord of a lamp, only with the light on:
---    ▇ ▇                one bead per step (step 2 = 2 beads), a thicker bar beside the beads = warm light,
+--    ▇ ▇                one bead per step (step 2 = 2 beads), a thicker cord = warm light,
 --                       dashed cord with one hollow bead = another level (slider)
 --
 -- Both hang from the very top of the screen, so they read as strips and not as text. Drawn with
@@ -2378,8 +2378,7 @@ TopBar.HANG_BULB_R = 3       -- radius of a bead
 TopBar.HANG_CORD_TOP = 4     -- cord above the first bead
 TopBar.HANG_BEAD_GAP = 3     -- cord between beads
 TopBar.HANG_CORD_OTHER = 6   -- dashed cord, another level
-TopBar.HANG_WARM_GAP = 2     -- between the beads and the warm bar
-TopBar.HANG_WARM_W = 2       -- width of the warm bar
+TopBar.HANG_CORD_WARM = 3    -- width of the cord with warm light (1 dp otherwise)
 
 function TopBar:getHangingMetrics()
     -- everything in whole pixels: with a fractional size the cord and the beads could round to
@@ -2394,8 +2393,7 @@ function TopBar:getHangingMetrics()
     m.notch = px(TopBar.HANG_NOTCH, 2)
     m.gap = px(TopBar.HANG_GAP)
     m.r = px(TopBar.HANG_BULB_R, 2)
-    m.warm_gap = px(TopBar.HANG_WARM_GAP, 1)
-    m.warm_w = px(TopBar.HANG_WARM_W, 2)
+    m.cord_warm = px(TopBar.HANG_CORD_WARM, 3)
     m.cord_top = px(TopBar.HANG_CORD_TOP)
     m.bead_gap = px(TopBar.HANG_BEAD_GAP, 1)
     m.cord_other = px(TopBar.HANG_CORD_OTHER)
@@ -2406,8 +2404,7 @@ function TopBar:getHangingIndicatorWidth()
     local m = self:getHangingMetrics()
     local w = m.w
     if self.frontlight and self.frontlight ~= "" then
-        -- the room of the warm bar is always kept, so the title does not move when warmth changes
-        w = w + m.gap + 2 * m.r + 1 + m.warm_gap + m.warm_w
+        w = w + m.gap + 2 * m.r + 1
     end
     return w
 end
@@ -2504,7 +2501,9 @@ end
 -- The cord is an odd number of pixels wide, centered on cx like the beads (2 r + 1 across)
 function TopBar:paintHangingCord(bb, cx, top, m, step, warm)
     local black = Blitbuffer.COLOR_BLACK
-    local h = math.floor(m.t / 2)
+    -- warm light: a thicker cord. Never wider than the beads
+    local base = warm and math.min(m.cord_warm, 2 * m.r - 1) or m.t
+    local h = math.floor(base / 2)
     local t = 2 * h + 1
     local x = cx - h
     local n = math.max(0, math.min(step or 0, 4))
@@ -2515,10 +2514,6 @@ function TopBar:paintHangingCord(bb, cx, top, m, step, warm)
             bb:paintRect(x, top + yy, t, math.min(dash, len - yy), black)
         end
         self:paintHangingBead(bb, cx, top + len + m.r, m, true)
-        if warm then
-            -- warm light: the bar beside the hollow bead too
-            bb:paintRect(cx + m.r + 1 + m.warm_gap, top + len, m.warm_w, 2 * m.r + 1, black)
-        end
         return
     end
     local pitch = 2 * m.r + 1 + m.bead_gap
@@ -2528,10 +2523,6 @@ function TopBar:paintHangingCord(bb, cx, top, m, step, warm)
     bb:paintRect(x, top, t, last - first + first - top, black)
     for i = 0, n - 1 do
         self:paintHangingBead(bb, cx, first + i * pitch, m, false)
-    end
-    -- warm light: a thicker vertical bar beside the beads, from the top of the first one to the bottom of the last
-    if warm then
-        bb:paintRect(cx + m.r + 1 + m.warm_gap, first - m.r, m.warm_w, last - first + 2 * m.r + 1, black)
     end
 end
 
@@ -3965,7 +3956,7 @@ sun next to it with the light on: 4 rays step 1, 8 rays step 2, half filled disc
                         checked_func = function() return self:getIndicatorStyle() == "hanging" end,
                         help_text = _([[Strips hanging from the top edge of the screen, top left:
 chain (margins): one link per preset number (3 links = preset 3), ending in a swallowtail; solid = margins of the preset, outline only = they are not; only the swallowtail = no preset
-cord (light), like a lamp pull cord, only with the light on: one bead per step (2 beads = step 2), a thicker bar beside the beads = warm light, dashed cord with a hollow bead = another level]]),
+cord (light), like a lamp pull cord, only with the light on: one bead per step (2 beads = step 2), a thicker cord = warm light, dashed cord with a hollow bead = another level]]),
                         callback = function()
                             self.settings:saveSetting("indicator_style", "hanging")
                             self.settings:flush()
