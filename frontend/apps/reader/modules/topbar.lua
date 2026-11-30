@@ -965,25 +965,33 @@ function TopBar:minuteTickBody()
     else
         require("logger").warn("TopBar tick: no statistics module")
     end
+    -- Repaint only in the reader (no menu or dialog on top)
     local top_wg = UIManager:getTopmostVisibleWidget() or {}
-    local mode = "-"
-    if top_wg.name == "ReaderUI" then
-        local pti = self.ui.pagetextinfo
-        mode = TopBar.is_enabled and "on" or "minimal"
-        if pti and pti.getTopBarMode then
-            local ok, m = pcall(pti.getTopBarMode, pti)
-            if ok and m then mode = m end
-        end
-        if mode ~= "hidden" then
-            self:toggleBar()
-            UIManager:setDirty(self.view.dialog, function()
-                return "ui", Geom:new{ w = Screen:getWidth(), h = self:getHeight(), y = 0 }
-            end)
-            UIManager:setDirty(self.view.dialog, function()
-                local h = self:getBottomHeight()
-                return "ui", Geom:new{ w = Screen:getWidth(), h = h, y = Screen:getHeight() - h }
-            end)
-        end
+    if top_wg.name ~= "ReaderUI" then return end
+    local pti = self.ui.pagetextinfo
+    local mode = TopBar.is_enabled and "on" or "minimal"
+    if pti and pti.getTopBarMode then
+        local ok, m = pcall(pti.getTopBarMode, pti)
+        if ok and m then mode = m end
+    end
+    -- New day: one refresh of the whole screen, in every mode, with or without bookends
+    if new_day then
+        if mode == "on" then self:toggleBar() end
+        UIManager:setDirty(self.view.dialog, "ui")
+        return
+    end
+    -- bookends refreshes itself every minute
+    if self.ui.bookends and self.ui.bookends.enabled then return end
+    -- top bar on: every minute, toggle and refresh of its top and bottom strips only
+    if mode == "on" then
+        self:toggleBar()
+        UIManager:setDirty(self.view.dialog, function()
+            return "ui", Geom:new{ w = Screen:getWidth(), h = self:getHeight(), y = 0 }
+        end)
+        UIManager:setDirty(self.view.dialog, function()
+            local h = self:getBottomHeight()
+            return "ui", Geom:new{ w = Screen:getWidth(), h = h, y = Screen:getHeight() - h }
+        end)
     end
 end
 
