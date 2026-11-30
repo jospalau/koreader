@@ -888,7 +888,59 @@ function TopBar:init()
     self.space_after_alt_bar = self.settings:readSetting("space_after_alt_bar", 12)
 end
 
+-- ==========================================================================
+-- Every minute: new day and refresh
+-- ==========================================================================
+-- It was in a modified readerfooter.lua (its auto refresh of every minute), lost when KOReader replaced that file.
+-- Now the top bar does it itself, in every mode, with nothing to switch on:
+--   1. statistics:checkNewDay() (only in my statistics plugin): after midnight it saves the session of the day
+--      before and starts a new one; then resetSession() puts the counters of the top bar (today, month, year,
+--      session) at the new day. So the session is split at 00:00-00:01 even without turning the page.
+--   2. Top bar on or minimal: toggleBar() and a repaint of the top and bottom strips (session time, time left of
+--      the daily goal...). Hidden: no repaint, nothing of the bar is shown.
+-- The repaint is done only when the reader is the top widget (nothing over it), as the old code did.
+-- Runs at second 1 of every minute; stopped while suspended and when the document is closed.
+function TopBar:scheduleMinuteTick()
+    if not self._minute_tick then
+        self._minute_tick = function()
+            if not (self.ui and self.ui.document) then return end
+            local st = self.ui.statistics
+            if st and st.checkNewDay then
+                local ok, new_day = pcall(st.checkNewDay, st)
+                if ok and new_day then pcall(self.resetSession, self) end
+            end
+            local top_wg = UIManager:getTopmostVisibleWidget() or {}
+            if top_wg.name == "ReaderUI" then
+                local pti = self.ui.pagetextinfo
+                local mode = TopBar.is_enabled and "on" or "minimal"
+                if pti and pti.getTopBarMode then
+                    local ok, m = pcall(pti.getTopBarMode, pti)
+                    if ok and m then mode = m end
+                end
+                if mode ~= "hidden" then
+                    self:toggleBar()
+                    UIManager:setDirty(self.view.dialog, function()
+                        return "ui", Geom:new{ w = Screen:getWidth(), h = self:getHeight(), y = 0 }
+                    end)
+                    UIManager:setDirty(self.view.dialog, function()
+                        local h = self:getBottomHeight()
+                        return "ui", Geom:new{ w = Screen:getWidth(), h = h, y = Screen:getHeight() - h }
+                    end)
+                end
+            end
+            self:scheduleMinuteTick()
+        end
+    end
+    UIManager:unschedule(self._minute_tick)
+    UIManager:scheduleIn(61 - tonumber(os.date("%S")), self._minute_tick)
+end
+
+function TopBar:unscheduleMinuteTick()
+    if self._minute_tick then UIManager:unschedule(self._minute_tick) end
+end
+
 function TopBar:onReaderReady()
+    self:scheduleMinuteTick()
     self.initial_memory = getMem()
 
     local powerd = Device:getPowerDevice()
@@ -1322,9 +1374,11 @@ function TopBar:onResume()
     local powerd = Device:getPowerDevice()
     self.initial_battery_lvl = powerd:getCapacity()
     self:toggleBar()
+    self:scheduleMinuteTick()
 end
 
 function TopBar:onSuspend()
+    self:unscheduleMinuteTick()
     -- local powerd = Device:getPowerDevice()
     -- if powerd:isFrontlightOn() then
     --     self.frontlight = " ☼"
@@ -4238,6 +4292,7 @@ function TopBar:initTypography()
 end
 
 function TopBar:onCloseDocument()
+    self:unscheduleMinuteTick()
     if self.legi then pcall(self.legi.onCloseDocument, self.legi) end
 end
 
