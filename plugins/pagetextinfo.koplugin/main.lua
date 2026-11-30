@@ -765,6 +765,10 @@ function PageTextInfo:cycleFrontlight()
         if self.session_overlay then self:closeSessionOverlay() end
         powerd:setIntensity(levels[next_idx])
     end
+    -- Remember the new state for the next resume, as KOReader's own light toggle / slider do (DeviceListener).
+    -- Without this fl_was_on kept the state of before the last suspend, so a light turned off here was turned
+    -- back on by the resume (Kobo: KoboPowerD:_resumeFrontlight trusts fl_was_on over the real state).
+    if powerd.updateResumeFrontlightState then powerd:updateResumeFrontlightState() end
     UIManager:broadcastEvent(Event:new("FrontlightStateChanged"))
     return true
 end

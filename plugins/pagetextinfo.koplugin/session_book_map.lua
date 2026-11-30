@@ -220,7 +220,7 @@ end
 
 -- ===== Data =====
 
-local function loadData(ui)
+local function loadData(ui, session)
     local stats = ui.statistics
     local id_book = stats and stats.id_curr_book
     if not id_book then
@@ -281,21 +281,24 @@ local function loadData(ui)
             st:close()
             if r and r[1] and r[1][1] then data.md5 = tostring(r[1][1]) end
         end)
-        -- Pages of the session in progress already flushed to page_stat_data
-        -- (layout pages, with the number of pages they had when they were read)
+        -- Pages and time of the session in progress already flushed to page_stat_data (layout pages,
+        -- with the number of pages they had when they were read). It uses the start of the session
+        -- taken BEFORE insertDB(): insertDB() puts start_current_period back to "now", so with it
+        -- these queries found nothing
         data.current_db_pages = {}
-        if stats.start_current_period then
+        if session and session.start then
             stmt = conn:prepare([[
                 SELECT DISTINCT page, total_pages
                 FROM   page_stat_data
                 WHERE  id_book = ? AND start_time >= ?;
             ]])
-            res, nb = stmt:reset():bind(id_book, stats.start_current_period):resultset("i")
+            res, nb = stmt:reset():bind(id_book, session.start):resultset("i")
             stmt:close()
             if not res then nb = 0 end -- no rows yet in this session
             for i = 1, nb or 0 do
                 table.insert(data.current_db_pages, { tonumber(res[1][i]), tonumber(res[2][i]) })
             end
+            -- (the time of the session, session.duration, is counted in snapshotSession(), before insertDB())
         end
         conn:close()
     end)
@@ -311,6 +314,13 @@ local function loadData(ui)
     end
     -- The reference total of the most recent session is the one in use
     data.ref_total = data.sessions[#data.sessions].ref_total
+    -- The session in progress is already a row of wpm_stat_data (saved by insertDB): it must not be
+    -- added a second time, neither in the table nor in the map
+    if session and session.start then
+        for _, s in ipairs(data.sessions) do
+            if s.start_time >= session.start then session.stored = true break end
+        end
+    end
     return data
 end
 
@@ -606,8 +616,7 @@ function SessionList:init()
         table.insert(self.items, {
             current = true, first_page = first, last_page = last,
             wpm = p.session_wpm or 0,
-            duration = p.ui.statistics and p.ui.statistics.start_current_period
-                       and (os.time() - p.ui.statistics.start_current_period) or 0,
+            duration = p.session and p.session.duration or 0,
         })
     end
     for i = #p.data.sessions, 1, -1 do
@@ -2195,11 +2204,23 @@ local ReadingStatsTable = (function()
     -- table or rebuilding it to fit the screen only lays it out again
     function ReadingStatsTable:loadData()
         local t = debugTimer()
-        -- save the session in progress first, so the database has it
-        if self.stats_plugin then
-            self.stats_plugin:insertDB()
+        -- The session in progress: snapshot taken by SessionBookMap.show() BEFORE insertDB() (insertDB()
+        -- puts start_current_period back to "now", so read after it the session had no time and no pages).
+        -- Without a snapshot (table used on its own), the old way: save it now and read the plugin
+        local session = self.session
+        local period_start, live_seconds
+        if session then
+            period_start = session.start
+        else
+            period_start = self.stats_plugin and self.stats_plugin.start_current_period
+            if self.stats_plugin and self.stats_plugin.page_start_time then
+                live_seconds = math.max(0, os.time() - self.stats_plugin.page_start_time)
+            end
+            if self.stats_plugin then
+                self.stats_plugin:insertDB()
+            end
+            t("table: insertDB (save the session in progress)")
         end
-        t("table: insertDB (save the session in progress)")
 
         -- One connection for every query of the table (before: one per query, 4 opens and closes)
         local ok_open, conn = pcall(getDB)
@@ -2211,44 +2232,77 @@ local ReadingStatsTable = (function()
 
         -- the session in progress is not stored in wpm_stat_data yet: add it to today and the book totals
         -- (unless a row for it is already there, so it is never counted twice)
-        local session_duration = getCurrentSessionDuration(
-            book_id,
-            self.stats_plugin and self.stats_plugin.start_current_period,
-            conn
-        )
-        if self.stats_plugin and self.stats_plugin.page_start_time then
-            local live_seconds = os.time() - self.stats_plugin.page_start_time
-            if live_seconds > 0 then
-                session_duration = session_duration + live_seconds
-            end
+        local session_duration
+        if session and session.duration then
+            session_duration = session.duration
+        else
+            session_duration = getCurrentSessionDuration(book_id, period_start, conn) + (live_seconds or 0)
         end
-        local period_start = self.stats_plugin and self.stats_plugin.start_current_period
         local session_stored = false
         if period_start then
             for _i, s in ipairs(session_stats) do
                 if s.start_time >= period_start then session_stored = true break end
             end
         end
-        local add_session = not session_stored and session_duration > 0
+        -- Stable pages of the session in progress (the same range the map hatches)
+        local cur_first, cur_last, cur_pages
+        if session and session.read_any and session.cur_ref and session.start_ref then
+            cur_first = math.min(session.start_ref, session.cur_ref)
+            cur_last = math.max(session.start_ref, session.cur_ref)
+            cur_pages = cur_last - cur_first + 1
+        end
+        -- The pages counted by the plugin (what will be saved as ref_pages) when it has them
+        if session and session.ref_pages then cur_pages = session.ref_pages end
+        local add_session = not session_stored and (session_duration > 0 or (cur_pages or 0) > 0)
+        local new_day = false
         if add_session then
             -- into today's row (a new one if nothing is stored for today yet)
             local today = os.date("%Y-%m-%d")
             local first = daily_stats[1]
-            if first and first.date == today then
-                first.duration = first.duration + session_duration
-                first.read_secs = first.read_secs + session_duration
-            else
-                table.insert(daily_stats, 1, {
+            if not (first and first.date == today) then
+                new_day = true
+                first = {
                     date = today,
-                    duration = session_duration,
-                    read_secs = session_duration,
+                    duration = 0,
+                    read_secs = 0,
                     progress = first and first.progress, -- last stored progress
                     delta_duration = 0,
                     speed_pages = 0,
                     speed_secs = 0,
-                    sessions = 1,
-                })
+                    sessions = 0,
+                }
+                table.insert(daily_stats, 1, first)
             end
+            first.duration = first.duration + session_duration
+            first.read_secs = first.read_secs + session_duration
+            first.sessions = first.sessions + 1
+            if cur_pages then
+                first.pages = (first.pages or 0) + cur_pages
+                first.speed_pages = first.speed_pages + cur_pages
+                first.speed_secs = first.speed_secs + session_duration
+                if cur_first and (first.first_page == nil or new_day) then first.first_page = cur_first end
+                if cur_last then first.last_page = cur_last end
+            end
+            -- Progress now: TOTAL, and its gain added to ΔPROG of today
+            local progress_now = session and session.progress
+            if progress_now then
+                local before = first.progress
+                if before then
+                    first.delta_progress = (first.delta_progress or 0) + (progress_now - before)
+                    first.delta_duration = (first.delta_duration or 0) + session_duration
+                end
+                first.progress = progress_now
+            end
+            -- also in the session list (pages per session, avg / median session, pages per hour)
+            table.insert(session_stats, {
+                start_time = period_start or os.time(),
+                date = today,
+                duration = session_duration,
+                read_secs = session_duration,
+                pages = cur_pages,
+                first_page = cur_first,
+                last_page = cur_last,
+            })
         end
 
         local actual_book_time = getActualReadingTotal(book_id, conn)
@@ -2256,6 +2310,7 @@ local ReadingStatsTable = (function()
             actual_book_time = actual_book_time + session_duration
         end
         local days_read = getTotalDaysRead(book_id, conn)
+        if new_day then days_read = days_read + 1 end
         if conn then pcall(conn.close, conn) end
         t("table: queries")
 
@@ -2562,7 +2617,7 @@ end)()
 function SessionBookMap:showTable(target_page)
     if not self.history_table then
         -- Always start on the first page of the table (it remembers the last page used otherwise)
-        local ok2, tbl = xpcall(function() return ReadingStatsTable:new{ ui = self.ui, start_page = 1 } end,
+        local ok2, tbl = xpcall(function() return ReadingStatsTable:new{ ui = self.ui, start_page = 1, session = self.session } end,
             debug and debug.traceback or tostring)
         if not ok2 or not tbl then
             error(tbl or "ReadingStatsTable:new returned nothing", 0)
@@ -2783,18 +2838,19 @@ function SessionBookMap:prepareData()
         end
         return math.max(1, math.min(ref_total, math.floor(ref)))
     end
-    local cur_stable
-    if stats and stats.getCurrentRefPage then
-        local ok, r = pcall(stats.getCurrentRefPage, stats)
-        if ok then cur_stable = stableRef(r) end
-    end
+    -- Everything about the session in progress comes from the snapshot taken in show() before insertDB():
+    -- read now (after it) the plugin has an empty page_stat and a new start_current_period
+    local sess = self.session or {}
+    -- Already saved as a row of wpm_stat_data: it is in data.sessions, it must not be hatched again
+    local skip_current = sess.stored
+    local cur_stable = stableRef(sess.cur_ref)
 
     if cur_stable then
         -- From the stable page where the session started (the same start insertDBSessionStats saves as ref_start)
         -- to the one now, and only once a page has really been read in the session: just opened, nothing
-        local read_any = stats and (tonumber(stats._total_pages) or 0) > 0
-        local start = stats and stableRef(stats._session_start_ref or stats._pending_start_ref)
-        if read_any and start then
+        local read_any = sess.read_any
+        local start = stableRef(sess.start_ref)
+        if read_any and start and not skip_current then
             local first, last = math.min(start, cur_stable), math.max(start, cur_stable)
             for p = first, last do self.current_pages[p] = true end
         end
@@ -2808,16 +2864,14 @@ function SessionBookMap:prepareData()
                 for p = first, last do self.current_pages[p] = true end
             end
         end
-        for _, item in ipairs(data.current_db_pages or {}) do
-            addLayoutPage(item[1], item[2])
-        end
-        if stats and type(stats.page_stat) == "table" then
-            for page, list in pairs(stats.page_stat) do
-                local read = false
-                for _, tuple in ipairs(list) do
-                    if (tonumber(tuple[2]) or 0) > 0 then read = true break end
-                end
-                if read then addLayoutPage(tonumber(page), nb_pages) end
+        if not skip_current then
+            -- flushed by insertDB() (queried with the start of the session taken before it)...
+            for _, item in ipairs(data.current_db_pages or {}) do
+                addLayoutPage(item[1], item[2])
+            end
+            -- ...and the ones that were still in memory when the map was opened
+            for _, page in ipairs(sess.mem_pages or {}) do
+                addLayoutPage(page, sess.nb_pages or nb_pages)
             end
         end
         local cur_page = self.ui:getCurrentPage()
@@ -3194,10 +3248,102 @@ end
 
 -- ===== Entry point =====
 
+-- The session in progress, read from the statistics plugin BEFORE insertDB(), and then insertDB() once.
+-- insertDB() flushes page_stat to page_stat_data and resets the volatile stats (start_current_period = now,
+-- page_stat = {}). Before, the table called it in the middle of opening the map, and everything read
+-- after it (time and pages of the session, in the table and in the map) came out empty or short.
+local function snapshotSession(ui)
+    local stats = ui.statistics
+    if not (ui.document and stats) then return nil end
+    local s = {
+        start = tonumber(stats.start_current_period),
+        read_any = (tonumber(stats._total_pages) or 0) > 0,
+        start_ref = tonumber(stats._session_start_ref or stats._pending_start_ref),
+        mem_pages = {},
+    }
+    local now = os.time()
+    -- Stable pages counted in the session (the same count saved as ref_pages), when the plugin has it
+    s.ref_pages = tonumber(stats._total_pages)
+    if s.ref_pages and s.ref_pages <= 0 then s.ref_pages = nil end
+    if stats.getCurrentRefPage then
+        local ok, r = pcall(stats.getCurrentRefPage, stats)
+        if ok then s.cur_ref = tonumber(r) end
+    end
+    pcall(function() s.nb_pages = ui.document:getPageCount() end)
+    -- Progress of the book now (0..1), for the TOTAL and ΔPROG columns of today
+    pcall(function()
+        local page = ui:getCurrentPage()
+        if page and s.nb_pages and s.nb_pages > 0 then s.progress = page / s.nb_pages end
+    end)
+
+    -- Time of the session. Everything is read BEFORE insertDB(), so nothing is counted twice:
+    --   1. what was already flushed to page_stat_data since the session started
+    --   2. what is still in memory (page_stat: { {ts, duration}, ... } per page)
+    --   3. the time on the page shown now (its last tuple has duration 0 until the page is turned)
+    local db_secs = 0
+    if stats.id_curr_book then
+        pcall(function()
+            local conn = SQ3.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
+            -- Start of the session in progress: start_current_period is not enough (it can be older than the
+            -- last saved session, e.g. the book stayed open through a suspend). Then the saved sessions were
+            -- taken for the one in progress ("already stored") and nothing was added to today. What comes after
+            -- the end of the last saved session of the book is the session in progress.
+            local last_end = tonumber(conn:rowexec(string.format(
+                "SELECT max(start_time + duration) FROM wpm_stat_data WHERE id_book = %d;",
+                stats.id_curr_book)))
+            if last_end and (not s.start or last_end > s.start) then s.start = last_end end
+            if s.start then
+                db_secs = tonumber(conn:rowexec(string.format(
+                    "SELECT sum(duration) FROM page_stat_data WHERE id_book = %d AND start_time >= %d;",
+                    stats.id_curr_book, s.start))) or 0
+            end
+            conn:close()
+        end)
+    end
+    local mem_secs = 0
+    local live_secs = 0
+    local max_sec = tonumber(stats.settings and stats.settings.max_sec) or 120
+    local from = s.start or 0
+    if type(stats.page_stat) == "table" then
+        for page, list in pairs(stats.page_stat) do
+            local read = false
+            for _, tuple in ipairs(list) do
+                local d = tonumber(tuple[2]) or 0
+                -- only what was read after the last saved session
+                if d > 0 and (tonumber(tuple[1]) or 0) >= from then
+                    mem_secs = mem_secs + d
+                    read = true
+                end
+            end
+            -- Layout pages read (with time) that are only in memory
+            if read then table.insert(s.mem_pages, tonumber(page)) end
+        end
+        local cur = stats.curr_page and stats.page_stat[stats.curr_page]
+        local last = type(cur) == "table" and cur[#cur]
+        if last and (tonumber(last[2]) or 0) == 0 and tonumber(last[1]) then
+            live_secs = math.min(max_sec, math.max(0, now - math.max(last[1], from)))
+        end
+    end
+    -- A plugin that keeps its own timer of the page shown now
+    if live_secs == 0 and stats.page_start_time then
+        live_secs = math.min(max_sec, math.max(0, now - math.max(stats.page_start_time, from)))
+    end
+    s.live_seconds = live_secs
+    s.duration = db_secs + mem_secs + live_secs
+    -- Save the session in progress, so the database has it
+    if stats.insertDB then
+        local ok, err = pcall(stats.insertDB, stats)
+        if not ok then logger.warn("SessionBookMap: insertDB failed:", err) end
+    end
+    return s
+end
+
 function SessionBookMap.show(ui, opts)
     opts = opts or {}
     local t = debugTimer()
-    local data, err = loadData(ui)
+    local session = snapshotSession(ui)
+    t("snapshot of the session + insertDB")
+    local data, err = loadData(ui, session)
     if not data then
         UIManager:show(InfoMessage:new{ text = err, timeout = 3 })
         return
@@ -3213,6 +3359,7 @@ function SessionBookMap.show(ui, opts)
         data = data,
         session_wpm = opts.session_wpm,
         cached_toc = cached_toc,
+        session = session,
     }
     t("first screen built (table)")
     if DEBUG_TIMES then map._show_start = UITime.now() end
