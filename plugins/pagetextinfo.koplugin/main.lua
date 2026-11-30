@@ -41,6 +41,7 @@ local logger = require("logger")
 local util = require("util")
 -- splitToWords2 only exists in my util.lua: with the stock one, splitToWords
 local splitToWords2 = util.splitToWords2 or util.splitToWords
+
 local SQ3 = require("lua-ljsqlite3/init")
 local _ = require("gettext")
 local T = require("ffi/util").template
@@ -1762,8 +1763,11 @@ function PageTextInfo:onSwipe(arg, ges)
             -- return true
             return UIManager:sendEvent(Event:new("OpenPresetManager"))
         end
+        -- With KOReader's status bar visible the top bar modes are not cycled: the swipe goes on
+        if self.view.footer_visible then return false end
         -- Cycle the three top bar modes: full -> minimal (page + time left) -> hidden -> full ...
-        self:cycleTopBarMode()
+        -- The swipe is consumed (it used to go on to the next handlers, which could undo or override it)
+        return self:cycleTopBarMode()
     elseif direction == "south" then
 
         if self.settings:isTrue("enable_ruler") and
@@ -4239,7 +4243,7 @@ function PageTextInfo:onPrintChapterLeftFbink()
         -- output = execute:read('*a')
         -- UIManager:show(InfoMessage:new{
         --     text = T(_(output)),
-        --     face = Font:getFace("myfont"),
+        --     face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
         -- })
     else
         local text = left_chapter
@@ -4279,7 +4283,7 @@ function PageTextInfo:onPrintSessionDurationFbink()
         -- output = execute:read('*a')
         -- UIManager:show(InfoMessage:new{
         --     text = T(_(output)),
-        --     face = Font:getFace("myfont"),
+        --     face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
         -- })
     else
         local text = duration
@@ -4319,7 +4323,7 @@ function PageTextInfo:onPrintProgressBookFbink()
         -- output = execute:read('*a')
         -- UIManager:show(InfoMessage:new{
         --     text = T(_(output)),
-        --     face = Font:getFace("myfont"),
+        --     face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
         -- })
     else
         local text = percentage
@@ -4359,7 +4363,7 @@ function PageTextInfo:onPrintClockFbink()
         -- output = execute:read('*a')
         -- UIManager:show(InfoMessage:new{
         --     text = T(_(output)),
-        --     face = Font:getFace("myfont"),
+        --     face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
         -- })
     else
         local text = clock
@@ -4406,7 +4410,7 @@ function PageTextInfo:onPrintDurationChapterFbink()
         -- output = execute:read('*a')
         -- UIManager:show(InfoMessage:new{
         --     text = T(_(output)),
-        --     face = Font:getFace("myfont"),
+        --     face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
         -- })
     else
         local text = left
@@ -4457,7 +4461,7 @@ function PageTextInfo:onPrintDurationNextChapterFbink()
         -- output = execute:read('*a')
         -- UIManager:show(InfoMessage:new{
         --     text = T(_(output)),
-        --     face = Font:getFace("myfont"),
+        --     face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
         -- })
     else
         local text = sigcap2
@@ -5800,7 +5804,7 @@ function PageTextInfo:onTurnOnWifiKindle()
     execute:close()
     UIManager:show(InfoMessage:new{
         text = T(_(output)),
-        face = Font:getFace("myfont"),
+        face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
     })
 end
 
