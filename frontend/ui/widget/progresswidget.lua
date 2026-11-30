@@ -61,11 +61,6 @@ local ProgressWidget = Widget:extend{
     _orig_bordersize = nil,
     initial_pos_marker = false, -- overlay a marker at the initial percentage position
     initial_percentage = nil,
-    altbar = nil,
-    show_percentage = nil,
-    time_spent_book = nil,
-    altbar_ticks_height = 0,
-    altbar_line_thickness = 0,
     invert_direction = false, -- manually invert the direction regardless of UI mirroring
 }
 
@@ -128,7 +123,6 @@ function ProgressWidget:paintTo(bb, x, y)
         self.dimen.w = my_size.w
         self.dimen.h = my_size.h
     end
-
     if self.dimen.w == 0 or self.dimen.h == 0 then return end
 
     local _mirroredUI = BD.mirroredUILayout()
@@ -189,27 +183,11 @@ function ProgressWidget:paintTo(bb, x, y)
             fill_x = math.floor(fill_x)
         end
 
-        if self.altbar then
-            -- Fixed line
-            -- We want the line to be a third in the middle of the progress thick line
-            bb:paintRect(fill_x,
-                        math.ceil(y - self.altbar_line_thickness/2 + self.altbar_line_thickness/3),
-                        self.width,
-                        math.ceil(self.altbar_line_thickness/3),
-                        self.bordercolor)
-            -- Progress line
-            bb:paintRect(fill_x,
-                        math.ceil(y - self.altbar_line_thickness/2), -- position line
-                        math.ceil(fill_width * self.percentage),
-                        self.altbar_line_thickness,  --30, -- size line
-                        self.bordercolor)
-        else
-            bb:paintRect(fill_x,
-                        fill_y,
-                        math.ceil(fill_width * self.percentage),
-                        math.ceil(fill_height),
-                        self.fillcolor)
-        end
+        bb:paintRect(fill_x,
+                     fill_y,
+                     math.ceil(fill_width * self.percentage),
+                     math.ceil(fill_height),
+                     self.fillcolor)
 
         -- Overlay the initial position marker on top of that
         if self.initial_pos_marker and self.initial_percentage >= 0 then
@@ -239,39 +217,12 @@ function ProgressWidget:paintTo(bb, x, y)
             end
             tick_x = math.floor(tick_x)
 
-            if self.altbar then
-                local width = self.dimen.w
-                local position =  tick_x / width
-                -- if position < self.percentage then
-                if tick <= self.ui.view.footer.pageno then
-                    bb:paintRect(x + self.margin_h + self.bordersize + tick_x,
-                                math.ceil(y - self.altbar_ticks_height/2), -- position ticks
-                                self.tick_width,
-                                self.altbar_ticks_height,-- size ticks
-                                Blitbuffer.COLOR_WHITE) --self.bordercolor With Blitbuffer.COLOR_WHITE is other effect.
-                else
-                    bb:paintRect(x + self.margin_h + self.bordersize + tick_x,
-                                math.ceil(y - self.altbar_ticks_height/2),
-                                self.tick_width,
-                                self.altbar_ticks_height,
-                                self.bordercolor)
-                end
-            else
-                bb:paintRect(x + self.margin_h + self.bordersize + tick_x,
-                            fill_y,
-                            self.tick_width,
-                            math.ceil(fill_height),
-                            self.bordercolor)
-
-            end
+            bb:paintRect(x + self.margin_h + self.bordersize + tick_x,
+                         fill_y,
+                         self.tick_width,
+                         math.ceil(fill_height),
+                         self.bordercolor)
         end
-    end
-
-    if self.percentage >= 0 and self.percentage <= 1 and self.altbar and self.show_percentage then
-            local RenderText = require("ui/rendertext")
-            local Font = require("ui/font")
-            local width_text = RenderText:renderUtf8TextM(Font:getFace("myfont3", 10), self.time_spent_book, true)
-            RenderText:renderUtf8Text(bb, x + math.ceil(fill_width * self.percentage) - width_text/2, y - 4, Font:getFace("myfont3", 8), self.time_spent_book, true)
     end
 end
 
