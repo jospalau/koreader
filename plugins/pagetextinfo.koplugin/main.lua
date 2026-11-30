@@ -20,7 +20,6 @@ local VerticalSpan = require("ui/widget/verticalspan")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local LineWidget = require("ui/widget/linewidget")
 local Blitbuffer = require("ffi/blitbuffer")
-local left_container = require("ui/widget/container/leftcontainer")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local TextViewer = require("ui/widget/textviewer")
 local CrashLog = require("crashlog_overlay")
@@ -2277,145 +2276,6 @@ function PageTextInfo:init()
     -- Not needed since it is automatically available
     -- self.ui.pagetextinfo = self
 
-    self.width = 400
-    self.height = 20
-
-    self.vg1 = VerticalGroup:new{
-        left_container:new{
-            dimen = Geom:new{ w = self.width, h = self.height },
-            TextWidget:new{
-                text =  "",
-                face = Font:getFace("myfont4"),
-                fgcolor = Blitbuffer.COLOR_BLACK,
-            },
-        },
-        VerticalSpan:new{width = self.height},
-        left_container:new{
-            dimen = Geom:new{ w = self.width, h = self.height },
-            TextWidget:new{
-                text =  "",
-                face = Font:getFace("myfont4"),
-                fgcolor = Blitbuffer.COLOR_BLACK,
-            },
-        },
-        VerticalSpan:new{width = self.height},
-        left_container:new{
-            dimen = Geom:new{ w = self.width, h = self.height },
-            TextWidget:new{
-                text =  "",
-                face = Font:getFace("myfont4"),
-                fgcolor = Blitbuffer.COLOR_BLACK,
-            },
-        },
-    }
-
-    self.f1 = FrameContainer:new{
-        self.vg1,
-        background = Blitbuffer.COLOR_WHITE,
-        padding = self.height,
-        bordersize = 0,
-    }
-
-    self.vg2 = VerticalGroup:new{
-        left_container:new{
-            dimen = Geom:new{ w = self.width, h = self.height },
-            TextWidget:new{
-                text =  "",
-                face = Font:getFace("myfont4"),
-                fgcolor = Blitbuffer.COLOR_BLACK,
-            },
-        },
-        VerticalSpan:new{width = self.height},
-        left_container:new{
-            dimen = Geom:new{ w = self.width, h = self.height },
-            TextWidget:new{
-                text =  "",
-                face = Font:getFace("myfont4"),
-                fgcolor = Blitbuffer.COLOR_BLACK,
-            },
-        },
-        VerticalSpan:new{width = self.height},
-        left_container:new{
-            dimen = Geom:new{ w = self.width, h = self.height },
-            TextWidget:new{
-                text =  "",
-                face = Font:getFace("myfont4"),
-                fgcolor = Blitbuffer.COLOR_BLACK,
-            },
-        }
-    }
-
-    self.f2 = FrameContainer:new{
-        self.vg2,
-        background = Blitbuffer.COLOR_WHITE,
-        padding = self.height,
-        bordersize = 0,
-    }
-    -- self.f1 = FrameContainer:new{
-    --     left_container:new{
-    --         dimen = Geom:new{ w = 80, h = 80 },
-    --         self.test,
-    --     },
-    --     background = Blitbuffer.COLOR_WHITE,
-    --     bordersize = 0,
-    --     padding = 0,
-    --     padding_bottom = self.bottom_padding,
-    -- }
-    -- self.f2 = FrameContainer:new{
-    --     left_container:new{
-    --         dimen = Geom:new{ w = 80, h = 80 },
-    --         self.test,
-    --     },
-    --     background = Blitbuffer.COLOR_WHITE,
-    --     bordersize = 0,
-    --     padding = 0,
-    --     padding_bottom = self.bottom_padding,
-    -- }
-
-
-    -- self.f1 = FrameContainer:new{
-    --     left_container:new{
-    --         dimen = Geom:new{ w = 80, h = 80 },
-    --         self.test,
-    --     },
-    --     background = Blitbuffer.COLOR_WHITE,
-    --     bordersize = 0,
-    --     padding = 0,
-    --     padding_bottom = self.bottom_padding,
-    -- }
-    -- self.f2 = FrameContainer:new{
-    --     left_container:new{
-    --         dimen = Geom:new{ w = 80, h = 80 },
-    --         self.test,
-    --     },
-    --     background = Blitbuffer.COLOR_WHITE,
-    --     bordersize = 0,
-    --     padding = 0,
-    --     padding_bottom = self.bottom_padding,
-    -- }
-
-    -- self.vertical_frame = VerticalGroup:new{
-    --     FrameContainer:new{
-    --         left_container:new{
-    --             dimen = Geom:new{ w = 80, h = 80 },
-    --             self.test,
-    --         },
-    --         left_container:new{
-    --             dimen = Geom:new{ w = 80, h = 80 },
-    --             self.test2,
-    --         },
-    --         background = Blitbuffer.COLOR_WHITE,
-    --         bordersize = 0,
-    --         padding = 0,
-    --         padding_bottom = self.bottom_padding,
-    --     },
-    -- }
-    self.vertical_frame = VerticalGroup:new{}
-    table.insert(self.vertical_frame, self.f1)
-    table.insert(self.vertical_frame, self.f2)
-    -- local vertical_span = VerticalSpan:new{width = Size.span.vertical_default}
-    -- table.insert(self.vertical_frame, self.separator_line)
-    -- table.insert(self.vertical_frame, vertical_span)
     self.pages_notes = {}
     self.initialized = false
     -- self.ui:registerPostInitCallback(function()
@@ -3224,6 +3084,7 @@ function PageTextInfo:addToMainMenu(menu_items)
     if FileManager.instance then
         menu_items.pagetextinfo = {
             text = _("Page text info"),
+            sorting_hint = "tools",
             sub_item_table ={
                 {
                     text = _("Change bar menu"),
@@ -3662,6 +3523,7 @@ This is to be active only if the option flash buttons and menu items or the opti
     else
         menu_items.pagetextinfo = {
             text = _("Page text info"),
+            sorting_hint = "tools",
             sub_item_table ={
                 {
                     text = _("Enable"),
@@ -4265,148 +4127,9 @@ function PageTextInfo:paintTo(bb, x, y)
             separator_line:paintTo(bb, x, y + Screen:getHeight() - footer_height)
         end
     end
-    if self.is_enabled and self.vertical_frame then
+    if self.is_enabled then
         local WordCount = require("wordcount_overlay")
         WordCount.paint(self, bb, x, y)
-        -- -- This is painted before some other stuff like for instance the dogear widget. This is the way to paint it just after all in the next UI tick.
-        -- -- But we leave it commented since sometimes it is painted even over the application menus
-        -- UIManager:scheduleIn(0, function()
-        --     self.vertical_frame:paintTo(bb, x + Screen:getWidth() -  self.vertical_frame[1][1]:getSize().w - self.vertical_frame[1].padding, y)
-        --     local Screen = require("device").screen
-        --     -- self:paintTo(Screen.bb, 0, 0)
-        --     UIManager:setDirty(self, "ui")
-        -- end)
-
-        -- local times_text = TextWidget:new{
-        --     text =  "",
-        --     face = Font:getFace("myfont3", 12),
-        --     fgcolor = Blitbuffer.COLOR_BLACK,
-        --     invert = true,
-        -- }
-
-        -- local Device = require("device")
-        -- local datetime = require("datetime")
-        -- local powerd = Device:getPowerDevice()
-        -- local batt_lvl = tostring(powerd:getCapacity())
-
-
-
-        -- local time = datetime.secondsToHour(os.time(), G_reader_settings:isTrue("twelve_hour_clock"))
-
-        -- local last_file = "None"
-        -- if G_reader_settings:readSetting("lastfile") ~= nil then
-        --     last_file = G_reader_settings:readSetting("lastfile")
-        -- end
-
-
-        -- -- local time_battery_text_text = time .. "|" .. batt_lvl .. "%|" ..  last_file
-
-        -- -- times_text:setText(time_battery_text_text:reverse())
-        -- -- times_text:paintTo(bb, x - times_text:getSize().w - TopBar.MARGIN_BOTTOM - Screen:scaleBySize(12), y)
-
-        -- local Screen = Device.screen
-
-        -- local books_information = FrameContainer:new{
-        --     left_container:new{
-        --         dimen = Geom:new{ w = Screen:getWidth(), h = 12 },
-        --         TextWidget:new{
-        --             text =  "",
-        --             face = Font:getFace("myfont3", 12),
-        --             fgcolor = Blitbuffer.COLOR_BLACK,
-        --         },
-        --     },
-        --     background = Blitbuffer.COLOR_WHITE,
-        --     bordersize = 0,
-        --     padding = 0,
-        --     padding_left = Screen:scaleBySize(10),
-        --     padding_bottom = Screen:scaleBySize(6),
-        -- }
-
-        -- -- local FileManagerFileSearcher = require("apps/filemanager/filemanagerfilesearcher")
-        -- -- local _, files = self:getList("*.epub")
-        -- -- books_information[1][1]:setText("TF: " .. tostring(#files))
-
-        -- local ffiutil = require("ffi/util")
-        -- local topbar = self.ui.view[4]
-        -- if G_reader_settings:readSetting("home_dir") and ffiutil.realpath(G_reader_settings:readSetting("home_dir") .. "/stats.lua") then
-        --     local ok, stats = pcall(dofile, G_reader_settings:readSetting("home_dir") .. "/stats.lua")
-        --     local last_days = ""
-        --     for k, v in pairs(stats["stats_last_days"]) do
-        --         last_days = v > 0 and last_days .. " ● " or last_days .. " ○ "
-        --     end
-        --     -- local execute = io.popen("find " .. G_reader_settings:readSetting("home_dir") .. " -iname '*.epub' | wc -l" )
-        --     -- local execute2 = io.popen("find " .. G_reader_settings:readSetting("home_dir") .. " -iname '*.epub.lua' -exec ls {} + | wc -l")
-        --     -- books_information[1][1]:setText("TB: " .. execute:read('*a') .. "TBC: " .. execute2:read('*a'))
-
-        --     local stat_years = 0
-        --     if topbar then
-        --         stats_year = topbar:getReadThisYearSoFar()
-        --     end
-        --     if stats_year > 0 then
-        --         stats_year = "+" .. stats_year
-        --     end
-        --     books_information[1][1]:setText("B: " .. stats["total_books"]
-        --     .. ", BF: " .. stats["total_books_finished"]
-        --     .. ", BFTM: " .. stats["total_books_finished_this_month"]
-        --     .. ", BFTY: " .. stats["total_books_finished_this_year"]
-        --     .. ", BFLY: " .. stats["total_books_finished_last_year"]
-        --     .. ", BMBR: " .. stats["total_books_mbr"]
-        --     .. ", BTBR: " .. stats["total_books_tbr"]
-        --     .. ", LD: " .. last_days
-        --     .. " " .. stats_year)
-        -- else
-        --     books_information[1][1]:setText("No stats.lua file in home dir")
-        -- end
-
-        -- -- books_information:paintTo(bb, x + topbar.MARGIN_SIDES, Screen:getHeight() - topbar.MARGIN_BOTTOM)
-
-
-        -- local times = FrameContainer:new{
-        --     left_container:new{
-        --         dimen = Geom:new{ w = Screen:getWidth(), h = 12 },
-        --         TextWidget:new{
-        --             text =  "",
-        --             face = Font:getFace("myfont3", 12),
-        --             fgcolor = Blitbuffer.COLOR_BLACK,
-        --         },
-        --     },
-        --     background = Blitbuffer.COLOR_WHITE,
-        --     bordersize = 0,
-        --     padding = 0,
-        --     padding_left = Screen:scaleBySize(10),
-        --     padding_bottom = Screen:scaleBySize(11),
-        --     padding_top = Screen:scaleBySize(6),
-        -- }
-
-
-        -- -- times[1][1]:setText(time .. "|" .. batt_lvl .. "%")
-
-
-        -- -- local space = FrameContainer:new{
-        -- --     left_container:new{
-        -- --         dimen = Geom:new{ w = Screen:getWidth(), h = 12 },
-        -- --         VerticalSpan:new{width = 29, background = Blitbuffer.COLOR_WHITE},
-        -- --     },
-        -- --     background = Blitbuffer.COLOR_WHITE,
-        -- --     bordersize = 0,
-        -- --     padding = 0,
-        -- -- }
-
-        -- local total_read = ""
-        -- local total_books = ""
-        -- if topbar then
-        --     total_read = topbar:getTotalRead()
-        --     total_books = topbar:getBooksOpened()
-        -- end
-        -- self.vertical_frame2 = VerticalGroup:new{}
-        -- table.insert(self.vertical_frame2, times)
-        -- -- table.insert(self.vertical_frame2, VerticalSpan:new{width = 8}) -- We set the vertical space using padding for both of the elements that make up the vertical frame
-        -- table.insert(self.vertical_frame2, books_information)
-
-        -- -- times[1].dimen.w = self.vertical_frame2:getSize().w
-        -- times[1].dimen.wh = self.vertical_frame2:getSize().h
-        -- times[1][1]:setText("BDB: " .. total_books .. ", TR: " .. total_read .. "d")
-        -- self.vertical_frame2:paintTo(bb, x, Screen:getHeight() - self.vertical_frame2:getSize().h )
     end
 end
 

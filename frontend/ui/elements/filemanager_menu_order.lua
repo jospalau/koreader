@@ -130,7 +130,6 @@ local order = {
         "calibre",
         "exporter",
         "statistics",
-        "pagetextinfo",
         "cloudstorage",
         "move_to_archive",
         "wallabag",

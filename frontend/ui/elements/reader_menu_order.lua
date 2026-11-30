@@ -175,8 +175,6 @@ local order = {
         "calibre",
         "exporter",
         "statistics",
-        "pagetextinfo",
-        "topbar",
         "reading_ruler",
         "progress_sync",
         "cloudstorage",

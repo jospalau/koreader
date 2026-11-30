@@ -23,6 +23,10 @@ local center_container = require("ui/widget/container/centercontainer")
 local bottom_container = require("ui/widget/container/bottomcontainer")
 local LineWidget = require("ui/widget/linewidget")
 local TextWidget = require("ui/widget/textwidget")
+-- Bold markers of the PTF format. Only the modified TextWidget understands them: with the stock one they are
+-- empty, so the text is shown without bold instead of with the raw marker characters (or crashing on nil)
+local PTF_BOLD_START = TextWidget.PTF_BOLD_START and "\u{FFF2}" or ""
+local PTF_BOLD_END = TextWidget.PTF_BOLD_END and "\u{FFF3}" or ""
 local ProgressWidget = require("ui/widget/progresswidget")
 local InfoMessage = require("ui/widget/infomessage")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
@@ -804,12 +808,12 @@ function TopBar:onReaderReady()
     self.title = self.ui.document._document:getDocumentProps().title
     self.series = self.ui.document._document:getDocumentProps().series
     if self.series ~= "" then
-        self.series = " ⋅ " .. TextWidget.PTF_BOLD_START .. self.series .. TextWidget.PTF_BOLD_END
+        self.series = " ⋅ " .. PTF_BOLD_START .. self.series .. PTF_BOLD_END
     end
 
     -- if self.title:find('%[%d?.%d]') then
     --     self.series = self.title:sub(1, self.title:find('%[') - 2)
-    --     self.series = "(" .. TextWidget.PTF_BOLD_START .. self.series .. " " ..  tonumber(self.ui.document._document:getDocumentProps().title:match("%b[]"):sub(2, self.ui.document._document:getDocumentProps().title:match("%b[]"):len() - 1)) .. TextWidget.PTF_BOLD_END .. ")"
+    --     self.series = "(" .. PTF_BOLD_START .. self.series .. " " ..  tonumber(self.ui.document._document:getDocumentProps().title:match("%b[]"):sub(2, self.ui.document._document:getDocumentProps().title:match("%b[]"):len() - 1)) .. PTF_BOLD_END .. ")"
     --     self.title = self.title:sub(self.title:find('%]') + 2, self.title:len())
     -- end
     if self.initial_read_today == nil and self.initial_read_month == nil and self.initial_total_time_book == nil and self.sessions_current_book == nil and self.read_last_month == nil and self.initial_read_year == nil then
@@ -2194,11 +2198,11 @@ function TopBar:toggleBar(light_on)
         --     self.book_stats_text:setText(words .. "|" .. tostring(progress) .. "%|" .. read_book)
         --     title = title:sub(1, title:find('%(')-2, title:len())
         -- end
-        -- title = TextWidget.PTF_BOLD_START .. title .. " with " .. words .. TextWidget.PTF_BOLD_END
+        -- title = PTF_BOLD_START .. title .. " with " .. words .. PTF_BOLD_END
         -- if self.series == "" then
-        --     title = TextWidget.PTF_BOLD_START .. title .. TextWidget.PTF_BOLD_END
+        --     title = PTF_BOLD_START .. title .. PTF_BOLD_END
         -- else
-        --     title = TextWidget.PTF_BOLD_START .. title .. " (" .. self.series .. ")" .. TextWidget.PTF_BOLD_END
+        --     title = PTF_BOLD_START .. title .. " (" .. self.series .. ")" .. PTF_BOLD_END
         -- end
 
 
@@ -2276,7 +2280,7 @@ function TopBar:toggleBar(light_on)
         .. read_book)
 
         self.typography_text:setText(x_height_with_range .. ", lF: " .. leading_factor_text)
-        title = TextWidget.PTF_BOLD_START .. title .. TextWidget.PTF_BOLD_END
+        title = PTF_BOLD_START .. title .. PTF_BOLD_END
         self.title_text:setText(title)
         self.series_text:setText(self.series)
 
@@ -2284,7 +2288,7 @@ function TopBar:toggleBar(light_on)
         -- One TOC lookup instead of two
         local toc_title = self.ui.toc:getTocTitleByPage(self.view.footer.pageno)
         local chapter = toc_title ~= ""
-        and TextWidget.PTF_BOLD_START .. toc_title .. TextWidget.PTF_BOLD_END or ""
+        and PTF_BOLD_START .. toc_title .. PTF_BOLD_END or ""
 
 
         -- self.separator_line.dimen.w = self.main_progress_bar.width
@@ -3346,6 +3350,7 @@ function TopBar:addToMainMenu(menu_items)
     end
     menu_items.topbar = {
         text = _("Top bar"),
+        sorting_hint = "typeset",
         sub_item_table = {
             {
                 text = _("Show top bar"),
