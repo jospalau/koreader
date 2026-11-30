@@ -312,8 +312,12 @@ local function loadData(ui, session)
     if #data.sessions == 0 then
         return nil, "This book has no sessions with reference pages in wpm_stat_data yet."
     end
-    -- The reference total of the most recent session is the one in use
+    -- The scale in use: the reader's stable pages now (book open), else the one of the most recent
+    -- session. Sessions saved with another total are put on it (sessionRange)
     data.ref_total = data.sessions[#data.sessions].ref_total
+    if session and session.now_ref_total and session.now_ref_total > 0 then
+        data.ref_total = session.now_ref_total
+    end
     -- The session in progress is already a row of wpm_stat_data (saved by insertDB): it must not be
     -- added a second time, neither in the table nor in the map
     if session and session.start then
@@ -1669,7 +1673,7 @@ local ReadingStatsTable = (function()
             if not cols.start_time then return end
 
             local select_list = { "start_time", "date(start_time, 'unixepoch', 'localtime') AS dates" }
-            local optional = { "duration", "read_secs", "total_pages", "ref_pages", "ref_start", "ref_end", "pct_start", "pct_end" }
+            local optional = { "duration", "read_secs", "total_pages", "ref_pages", "ref_start", "ref_end", "ref_total", "pct_start", "pct_end" }
             local present = {}
             for _i, col in ipairs(optional) do
                 if cols[col] then
@@ -1698,9 +1702,19 @@ local ReadingStatsTable = (function()
             for i = 1, #results.start_time do
                 local pct_start = num("pct_start", i)
                 local pct_end = num("pct_end", i)
-                local delta
-                if pct_start and pct_end then
-                    delta = (pct_end - pct_start) / 100
+                local r_start, r_end, r_total = num("ref_start", i), num("ref_end", i), num("ref_total", i)
+                -- TOTAL and ΔPROG in stable pages when the session has them (pct_* are screen
+                -- percentages of KOReader); without them, pct_* as before. Each session uses one
+                -- scale for its start and its end, so ΔPROG never mixes the two
+                local progress, delta
+                if r_start and r_end and r_total and r_total > 0 then
+                    progress = r_end / r_total
+                    delta = (r_end - r_start) / r_total
+                else
+                    progress = pct_end and (pct_end / 100) or nil
+                    if pct_start and pct_end then
+                        delta = (pct_end - pct_start) / 100
+                    end
                 end
                 table.insert(sessions, {
                     start_time = tonumber(results.start_time[i]) or 0,
@@ -1711,7 +1725,8 @@ local ReadingStatsTable = (function()
                     pages = num("ref_pages", i),
                     first_page = num("ref_start", i),
                     last_page = num("ref_end", i),
-                    progress = pct_end and (pct_end / 100) or nil,
+                    ref_total = r_total,
+                    progress = progress,
                     delta_progress = delta,
                 })
             end
@@ -2228,6 +2243,32 @@ local ReadingStatsTable = (function()
 
         local book_id = self.stats_plugin and self.stats_plugin.id_curr_book
         local session_stats = loadSessions(book_id, 365, conn)
+        -- Every saved session on the stable scale in use now (e.g. saved with 1014 pages, read now with
+        -- another number of characters per page): PAGES, SPEED and RANGE in pages of the same size.
+        -- TOTAL and ΔPROG are shares of the book, they need no conversion
+        local target_total = session and (session.now_ref_total or session.ref_total)
+        if not (target_total and target_total > 0) then
+            for i = #session_stats, 1, -1 do
+                local rt = session_stats[i].ref_total
+                if rt and rt > 0 then target_total = rt break end
+            end
+        end
+        if target_total and target_total > 0 then
+            for _i, s in ipairs(session_stats) do
+                local rt = s.ref_total
+                if rt and rt > 0 and rt ~= target_total then
+                    local f = target_total / rt
+                    local function conv(p)
+                        if not p then return nil end
+                        return math.max(1, math.min(target_total, math.floor(p * f + 0.5)))
+                    end
+                    if s.pages then s.pages = s.pages * f end
+                    s.first_page = conv(s.first_page)
+                    s.last_page = conv(s.last_page)
+                    s.ref_total = target_total
+                end
+            end
+        end
         local daily_stats = buildDailyStats(session_stats)
 
         -- the session in progress is not stored in wpm_stat_data yet: add it to today and the book totals
@@ -2290,9 +2331,13 @@ local ReadingStatsTable = (function()
             -- Progress now: TOTAL, and its gain added to ΔPROG of today
             local progress_now = session and session.progress
             if progress_now then
+                -- ΔPROG of the session in its own scale (start and end in stable pages); only without
+                -- stable pages: progress now minus the last TOTAL
                 local before = first.progress
-                if before then
-                    first.delta_progress = (first.delta_progress or 0) + (progress_now - before)
+                local gain = session.delta
+                if gain == nil and before then gain = progress_now - before end
+                if gain then
+                    first.delta_progress = (first.delta_progress or 0) + gain
                     first.delta_duration = (first.delta_duration or 0) + session_duration
                 end
                 first.progress = progress_now
@@ -3297,20 +3342,6 @@ local function snapshotSession(ui)
             s.ref_total = tonumber(conn:rowexec(string.format(
                 "SELECT ref_total FROM wpm_stat_data WHERE id_book = %d AND ref_total > 0 ORDER BY start_time DESC LIMIT 1;",
                 stats.id_curr_book)))
-            -- Its ref_end and pct_end: pct_end is NOT ref_end / ref_total (the plugin computes it on another
-            -- scale), so the progress now is put on the scale of pct_end with this pair
-            pcall(function()
-                local st = conn:prepare([[
-                    SELECT ref_end, pct_end FROM wpm_stat_data
-                    WHERE id_book = ? AND ref_end > 0 AND pct_end IS NOT NULL
-                    ORDER BY start_time DESC LIMIT 1;]])
-                local r = st:reset():bind(stats.id_curr_book):resultset("i")
-                st:close()
-                if r and r[1] and r[1][1] then
-                    s.last_ref_end = tonumber(r[1][1])
-                    s.last_pct_end = tonumber(r[2][1])
-                end
-            end)
             if s.start then
                 db_secs = tonumber(conn:rowexec(string.format(
                     "SELECT sum(duration) FROM page_stat_data WHERE id_book = %d AND start_time >= %d;",
@@ -3353,7 +3384,9 @@ local function snapshotSession(ui)
     -- Stable pages of the session in progress, on the scale of the saved sessions (the same scale as
     -- ref_start / ref_end and pct_end = ref_end / ref_total): for the RANGE, TOTAL and ΔPROG of today.
     -- s.cur_ref / s.start_ref are kept as they are (the map puts them on its scale itself).
-    local scale_total = s.ref_total or s.now_ref_total
+    -- The scale in use now (the reader's stable pages), the saved sessions are put on it; without it,
+    -- the one of the last saved session
+    local scale_total = s.now_ref_total or s.ref_total
     local function toStable(ref)
         ref = tonumber(ref)
         if not ref or not scale_total or scale_total <= 0 then return nil end
@@ -3364,14 +3397,13 @@ local function snapshotSession(ui)
     end
     s.stable_cur = toStable(s.cur_ref)
     s.stable_start = toStable(s.start_ref)
-    -- Progress of the book now (0..1), from the stable page, as pct_end is saved.
-    -- Only without stable pages: screen pages (approximate)
+    -- Progress of the book now (0..1) in stable pages, the same as the saved sessions with stable pages
+    -- (TOTAL = ref_end / ref_total), and the gain of the session (ΔPROG = (now - start) / ref_total).
+    -- Only without stable pages: screen pages (approximate), and ΔPROG = progress now - last TOTAL
     if s.stable_cur and scale_total and scale_total > 0 then
-        if s.last_ref_end and s.last_ref_end > 0 and s.last_pct_end then
-            -- Same scale as the saved pct_end: not moved since the last session = same TOTAL, ΔPROG 0
-            s.progress = math.min(1, s.stable_cur * s.last_pct_end / 100 / s.last_ref_end)
-        else
-            s.progress = s.stable_cur / scale_total
+        s.progress = s.stable_cur / scale_total
+        if s.stable_start then
+            s.delta = (s.stable_cur - s.stable_start) / scale_total
         end
     else
         pcall(function()
