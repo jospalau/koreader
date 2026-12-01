@@ -3738,7 +3738,16 @@ function ReaderStatistics:onResume()
         self._session_start_pct = nil
         self._pending_start_pct = nil
         self._ref_mode = nil
-        self._skip_first_turn = true
+        -- The first page turn after a resume is no longer skipped.
+        -- Before: _skip_first_turn was set here, so the page on screen at the resume (P0) was never counted: its
+        --   words and time were left out of the new session, and the session started on the next page (P1). The
+        --   previous session ended on P0, so P0 belonged to neither of them (a gap of one screen, +0.07 %, between
+        --   pct_end of one session and pct_start of the next).
+        -- Now: P0 is turned to and bookmarked before suspending, and read after the resume (it is almost never read
+        --   before). Its timer starts now (resetVolatileStats above), so at the first page turn its words, time and
+        --   page are counted in the new session, and the session starts on P0, where the previous one ended.
+        -- A reload and a new day still skip the first page turn: there the page on screen may be partly read.
+        -- self._skip_first_turn = true
         self._prev_ref = self:getCurrentRefPage()
         self._prev_pct, self._prev_page = self:getCurrentProgress()
         local nbwords = select(2, self.ui.view:getCurrentPageLineWordCounts())
