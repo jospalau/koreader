@@ -819,7 +819,7 @@ local function buildRows(ui)
         { text = "▲", callback = function(u) stepLineSpacing(u,  1) end, repeatable = true },
     }
     -- Weight and contrast as a level meter: one bar per value of KOReader's bottom bar, in one row, each one taller
-    -- than the one before (like signal bars). The bars up to the value now set are black, the rest light grey, so the
+    -- than the one before (like signal bars). The bars up to the value now set are black, the rest white with a black outline, so the
     -- more black bars the more weight / contrast; the lowest value (weight -1, contrast 0.8) is one black bar. The
     -- value itself goes under the row's label.
     readBarOptions()
@@ -1342,19 +1342,28 @@ function PageTextInfo:onShowSettingsMenu()
                 if b.square then
                     -- A bar of a level meter (weight / contrast): as wide as its cell, taller the higher its value
                     -- (from a third of the height to all of it), bottom aligned, black up to the value now set and
-                    -- light grey after it. The whole cell is the tap target (hit), the bar is what changes (frame).
+                    -- white with a black outline after it. The whole cell is the tap target (hit), the bar is what
+                    -- changes (frame).
+                    -- No grey fill: on e-ink a pixel going from black to grey (or back) makes the controller use a
+                    -- flashing waveform (GC16), so the bar went white for an instant before turning grey. Black <->
+                    -- white is drawn with the fast waveform, without the flash, like the text buttons. The outline
+                    -- is always black, so its pixels never change.
                     local max_h = math.floor(cell_h * 0.78)
                     local bar_h = math.max(math.floor(max_h / 3),
                         math.floor(max_h * (1 + 2 * (b.level_k - 1) / math.max(1, b.level_n - 1)) / 3))
+                    local bar_border = math.max(1, thin)
                     local bar = FrameContainer:new{
-                        bordersize = 0,
-                        background = b.active and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_LIGHT_GRAY,
+                        bordersize = bar_border,
+                        color = Blitbuffer.COLOR_BLACK,
+                        background = b.active and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE,
                         radius = Screen:scaleBySize(3),
                         margin = 0,
                         padding = 0,
-                        HorizontalSpan:new{ width = cell_w },
+                        HorizontalSpan:new{ width = cell_w - 2 * bar_border },
                     }
-                    bar[1].getSize = function() return Geom:new{ w = cell_w, h = bar_h } end
+                    bar[1].getSize = function()
+                        return Geom:new{ w = cell_w - 2 * bar_border, h = bar_h - 2 * bar_border }
+                    end
                     local BottomContainer = require("ui/widget/container/bottomcontainer")
                     local hit = FrameContainer:new{
                         bordersize = 0, margin = 0, padding = 0,
@@ -1617,9 +1626,9 @@ function PageTextInfo:onShowSettingsMenu()
                 local on = b.active and true or false
                 if btn and btn.active ~= on and btn.frame.dimen then
                     btn.active = on
-                    local off_bg = btn.square and Blitbuffer.COLOR_LIGHT_GRAY or Blitbuffer.COLOR_WHITE
-                    btn.frame.background = on and Blitbuffer.COLOR_BLACK or off_bg
-                    btn.frame.color = on and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY
+                    btn.frame.background = on and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
+                    -- the bars of weight / contrast keep their black outline (see the bars in onShowSettingsMenu)
+                    btn.frame.color = (on or btn.square) and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY
                     if btn.text_w then btn.text_w.fgcolor = on and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK end
                     region = region and region:combine(btn.frame.dimen) or btn.frame.dimen:copy()
                 end
