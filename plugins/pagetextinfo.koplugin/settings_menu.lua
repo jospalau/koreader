@@ -470,11 +470,24 @@ local function setMargins(ui, m)
     ui.typeset:onSetPageMargins(m)
 end
 
+-- Runs fn with KOReader's Notification popups silenced. ReaderFont's handlers for weight and
+-- contrast show "Font weight set to..." / "Font gamma set to..." at the top of the screen; the
+-- menu already shows the value, and that popup is painted on top of the page and refreshed
+-- again when it goes away a moment later: that was the flicker after each change.
+local function withoutNotification(fn)
+    local okn, Notification = pcall(require, "ui/widget/notification")
+    local orig = okn and type(Notification) == "table" and Notification.notify or nil
+    if orig then Notification.notify = function() end end
+    local ok, err = pcall(fn)
+    if orig then Notification.notify = orig end
+    if not ok then error(err, 0) end
+end
+
 local function setWeight(ui, w)
     w = math.max(-3, math.min(w, 5))
     dlog("setWeight:", w)
     ui.document.configurable.font_base_weight = w
-    ui.font:onSetFontBaseWeight(w)
+    withoutNotification(function() ui.font:onSetFontBaseWeight(w) end)
 end
 
 
@@ -519,8 +532,12 @@ local function setContrast(ui, g)
     ui.document.configurable.font_gamma = g
     ui.font.configurable.font_gamma = g
 
-    -- Same call KOReader's own handler makes (also shows its notification)
-    rerenderOnce(ui, function() ui.font:onSetFontGamma(g) end)
+    -- Same call KOReader's own handler makes, without its notification. NOT batched: the
+    -- gamma only changes how the page is drawn (KOReader sends RedrawCurrentView, no
+    -- re-layout). Batching it forced a needless UpdatePos a tick later, and the menu was
+    -- then painted twice (marked in place, then rebuilt 0.2 s later): the second flicker.
+    -- Now the page and the rebuilt menu are painted and refreshed together, once.
+    withoutNotification(function() ui.font:onSetFontGamma(g) end)
 end
 
 -- Save the current font face as KOReader's default for new books (what "Reset
@@ -832,8 +849,8 @@ local function buildRows(ui)
         return row
     end
     local weight_row = levelRow(BAR_WEIGHT, "Weight", conf.font_base_weight or 0, setWeight, nil)
-    -- batched = true: laid out by rerenderOnce a tick after the callback
-    local contrast_row = levelRow(BAR_CONTRAST, "Contrast", getContrast(ui), setContrast, true)
+    -- not batched: the contrast is applied at once (no re-layout), so the menu is rebuilt in the same pass
+    local contrast_row = levelRow(BAR_CONTRAST, "Contrast", getContrast(ui), setContrast, nil)
     local hinting_now = getHinting(ui)
     local hinting_row = {
         { text = "Off",    callback = function(u) setHinting(u, 0) end, active = hinting_now == 0, batched = true },
