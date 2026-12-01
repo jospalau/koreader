@@ -214,18 +214,36 @@ local function rememberPreset(target_mm, px, face)
     _last_preset = px and { target_mm = target_mm, px = px, face = face } or nil
 end
 
--- Whether the text is now at the preset target_mm (the button shows as active): its x-height is within half a pixel
--- of it, or it is the last preset applied and the book is still at the size it chose (_last_preset). Nothing is
--- measured here (the x-height of the title is given). fallback_pt: compared with the size when the x-height cannot be
--- measured.
-local function isXHeightPreset(ui, info, target_mm, fallback_pt)
+-- Which size preset shows as active (index in presets = { { target_mm, fallback_pt }, ... }), or nil: at most ONE.
+-- Each button used to decide on its own, with two different rules (x-height within half a pixel of its target, or
+-- being the last preset applied with the book still at the px it chose), so after a change of font two of them
+-- could be true at once: the new face lands on one target, and the last preset still matches the px and face.
+-- Now: the preset whose target the x-height is within half a pixel of (the closest one if more than one); only
+-- when none is, the last preset applied if the book is still at the size it chose. Nothing is measured here (the
+-- x-height of the title is given). Without x-height: the size in pt compared with fallback_pt.
+local function activeXHeightPreset(ui, info, presets)
     local fs = ui.font.configurable.font_size
-    if not info then return fs and math.abs(fs - fallback_pt) < 0.001 end
-    if math.abs(info.mm - target_mm) <= xHeightTolerance() then return true end
+    if not info then
+        for i, p in ipairs(presets) do
+            if fs and math.abs(fs - p[2]) < 0.001 then return i end
+        end
+        return nil
+    end
+    local best, best_diff
+    local tol = xHeightTolerance()
+    for i, p in ipairs(presets) do
+        local diff = math.abs(info.mm - p[1])
+        if diff <= tol and (not best_diff or diff < best_diff) then best, best_diff = i, diff end
+    end
+    if best then return best end
     local last = _last_preset
-    if not (last and last.target_mm == target_mm) then return false end
+    if not last then return nil end
     local ok, px = pcall(function() return ui.document._document:getFontSize() end)
-    return ok and px == last.px and last.face == (ui.font and ui.font.font_face) or false
+    if not (ok and px == last.px and last.face == (ui.font and ui.font.font_face)) then return nil end
+    for i, p in ipairs(presets) do
+        if p[1] == last.target_mm then return i end
+    end
+    return nil
 end
 
 -- Line spacing presets. All my Calibre books were converted so every
@@ -751,16 +769,18 @@ local function buildRows(ui)
     }
     -- Presets by x-height (see XH_SMALL...): measured once for the three buttons
     local xh_info = xHeightInfoOf(ui)
-    for __, p in ipairs({
+    local size_presets = {
         { XH_SMALL,   PT_SMALL },
         { XH_DEFAULT, defaultFontSize() },
         { XH_BIG,     PT_BIG },
-    }) do
+    }
+    local active_preset = activeXHeightPreset(ui, xh_info, size_presets)
+    for i, p in ipairs(size_presets) do
         table.insert(font_preset_row, {
             -- label: the x-height it gives, in mm ("~1.7")
             text = string.format("~%.1f", p[1]),
             callback = function(u) setFontXHeight(u, p[1], p[2]) end,
-            active = isXHeightPreset(ui, xh_info, p[1], p[2]),
+            active = (i == active_preset),
         })
     end
     local font_step_row = {
