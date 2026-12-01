@@ -16,6 +16,7 @@ Table
   Any tap, swipe or key closes it.
 - Two fingers up or down, in the table or in the window of a day: newest first <-> oldest first. Both use
   the same order, kept while KOReader runs (it starts newest first).
+- Long press on the table: the typography window of the book (below).
 
 Grid (calendar-like)
 - One square per reference page. Its tone is the wpm of the session that read it:
@@ -53,6 +54,16 @@ Hours
 
 Fonts
 - One row per font, the fastest first: wpm bar, time, pages, sessions and average legibility.
+
+Typography (a window opened with a long press on the table, not one of the views)
+- Speed against one setting at a time; two fingers left / right (or the page keys): x-height -> characters per
+  line -> line spacing -> legibility -> font. Any tap, swipe or key closes it.
+- Numbers: a dot per session (x = the value, y = wpm, size = reading time, shade = where in the book it started:
+  light = start, black = end), a black line at the wpm of each value, one row per value (sessions, time, wpm,
+  average place @%), and a fit weighted by reading time, wpm = a + b * value + c * place in the book, so the
+  setting is not credited with the speed changing along the book. "no clear effect": within 2 standard errors.
+- Font: one row per font with its wpm at the average place in the book, ± 1 standard error (a thin line on
+  the bar), the wpm it was read at and its average place.
 
 Grid and map: tap on a page to see a card with where it is (part, chapter, section, page of the chapter) and the
 sessions that read it (date, time, pages, wpm, font...), with buttons to go to that page or to the chapter start.
@@ -335,11 +346,12 @@ local function loadData(ui, session)
         end
         local stmt = conn:prepare(string.format([[
             SELECT start_time, duration, wpm, ref_start, ref_end, ref_total, %s,
-                   %s, %s, %s, %s
+                   %s, %s, %s, %s, %s, %s, %s
             FROM   wpm_stat_data
             WHERE  id_book = ? AND ref_total > 0 AND ref_start IS NOT NULL AND ref_end IS NOT NULL
             ORDER  BY start_time;
-        ]], col("ref_pages"), col("words"), col("read_secs"), col("font_name"), col("legibility")))
+        ]], col("ref_pages"), col("words"), col("read_secs"), col("font_name"), col("legibility"),
+            col("xh_mm"), col("cpl"), col("lf")))
         local res, nb = stmt:reset():bind(id_book):resultset("i")
         stmt:close()
         if not res then nb = 0 end -- no rows: resultset() may return nothing
@@ -356,6 +368,9 @@ local function loadData(ui, session)
                 read_secs  = tonumber(res[9][i]),
                 font_name  = res[10][i],
                 legibility = tonumber(res[11][i]),
+                xh_mm      = tonumber(res[12][i]),
+                cpl        = tonumber(res[13][i]),
+                lf         = tonumber(res[14][i]),
             })
         end
         -- MD5 of the book (to find its chapters in the cache when it is not open)
@@ -674,6 +689,119 @@ local function shortDuration(secs)
     return string.format("%d min", m)
 end
 
+-- ===== Notes: the text under the charts =====
+-- A list of { kind, text }: "head" (bold, the main finding), "line" (a point, with a small square before it)
+-- or "muted" (how to read the chart, in grey). Long lines wrap. buildNotes() measures them (so the chart can
+-- leave room), paintNotes() draws them under a thin rule and frees them.
+
+local NOTE_GAP = Size.padding.small
+
+local function buildNotes(notes, width)
+    local faces = {
+        head = Font:getFace("smallinfofont", 15),
+        line = Font:getFace("smallinfofont", 13),
+        muted = Font:getFace("smallinfofont", 12),
+    }
+    local bullet = Screen:scaleBySize(5)
+    local indent = bullet + Size.padding.default
+    local items, h = {}, Size.padding.default + Size.line.thin + Size.padding.default
+    for _, n in ipairs(notes) do
+        local kind = n[1]
+        local ind = kind == "line" and indent or 0
+        local tb = TextBoxWidget:new{
+            text = n[2],
+            face = faces[kind],
+            bold = kind == "head",
+            fgcolor = kind == "muted" and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_BLACK,
+            width = width - ind,
+        }
+        local th = tb:getSize().h
+        table.insert(items, { tb = tb, kind = kind, indent = ind, h = th,
+                              line_h = TextWidget.getTextHeight("0", faces[kind]) })
+        h = h + th + NOTE_GAP
+        if kind == "head" then h = h + Size.padding.small end
+    end
+    return { items = items, h = h, bullet = bullet }
+end
+
+local function paintNotes(bb, block, x, y, width)
+    bb:paintRect(x, y + Size.padding.default, width, Size.line.thin, Blitbuffer.COLOR_LIGHT_GRAY)
+    local ty = y + Size.padding.default + Size.line.thin + Size.padding.default
+    for _, it in ipairs(block.items) do
+        if it.kind == "line" then
+            local b = block.bullet
+            bb:paintRect(x + 1, ty + math.floor((it.line_h - b) / 2), b, b, Blitbuffer.COLOR_DARK_GRAY)
+        end
+        it.tb:paintTo(bb, x + it.indent, ty)
+        it.tb:free()
+        ty = ty + it.h + NOTE_GAP
+        if it.kind == "head" then ty = ty + Size.padding.small end
+    end
+end
+
+-- ===== Figures for the notes =====
+
+-- Speed of a session and its weight: words / reading time when saved, else the wpm saved and the duration
+local function sessionSpeed(s)
+    if s.words and s.read_secs and s.read_secs > 0 and s.words > 0 then
+        return s.words * 60 / s.read_secs, s.read_secs
+    end
+    if s.wpm and s.wpm > 0 and s.duration and s.duration > 0 then
+        return s.wpm, s.duration
+    end
+end
+
+-- Weighted quantile (q in 0..1) of a list of { v, w }
+local function weightedQuantile(list, q)
+    if #list == 0 then return nil end
+    local sorted = {}
+    for i, e in ipairs(list) do sorted[i] = e end
+    table.sort(sorted, function(a, b) return a[1] < b[1] end)
+    local total = 0
+    for _, e in ipairs(sorted) do total = total + e[2] end
+    local acc = 0
+    for _, e in ipairs(sorted) do
+        acc = acc + e[2]
+        if acc >= q * total then return e[1] end
+    end
+    return sorted[#sorted][1]
+end
+
+-- Weighted line y = a + b x over a list of { x, y, w }: returns b and its standard error (nil with < 4 points)
+local function weightedSlope(list)
+    local n = #list
+    if n < 4 then return nil end
+    local sw, sx, sy = 0, 0, 0
+    for _, e in ipairs(list) do sw = sw + e[3]; sx = sx + e[1] * e[3]; sy = sy + e[2] * e[3] end
+    local mx, my = sx / sw, sy / sw
+    local sxx, sxy = 0, 0
+    for _, e in ipairs(list) do
+        local w = e[3] * n / sw
+        sxx = sxx + w * (e[1] - mx) ^ 2
+        sxy = sxy + w * (e[1] - mx) * (e[2] - my)
+    end
+    if sxx <= 0 then return nil end
+    local b = sxy / sxx
+    local rss = 0
+    for _, e in ipairs(list) do
+        local w = e[3] * n / sw
+        rss = rss + w * (e[2] - my - b * (e[1] - mx)) ^ 2
+    end
+    return b, math.sqrt(rss / (n - 2) / sxx)
+end
+
+-- "5% faster" / "5% slower" / "the same" (a against b)
+local function compareSpeed(a, b)
+    if not b or b <= 0 then return "" end
+    local d = (a - b) / b * 100
+    if math.abs(d) < 2 then return "about the same as" end
+    return string.format("%d%% %s than", math.floor(math.abs(d) + 0.5), d > 0 and "faster" or "slower")
+end
+
+local function sessionPages(s)
+    return (s.last_page or 0) - (s.first_page or 0) + 1
+end
+
 -- ===== List: one row per session, the most recent on top =====
 
 local SessionList = Widget:extend{
@@ -804,11 +932,83 @@ function SessionSpeed:init()
     self.pad = Size.padding.large
 end
 
+-- The text under the speed chart
+function SessionSpeed:getNotes()
+    local p = self.parent
+    local notes = {}
+    local list, trend = {}, {}
+    local n = 0
+    for _, s in ipairs(p.data.sessions) do
+        local v, w = sessionSpeed(s)
+        if v then
+            n = n + 1
+            table.insert(list, { v, w })
+            table.insert(trend, { 100 * ((s.first_page or 1) - 1) / math.max(1, p.ref_total), v, w })
+        end
+    end
+    if n == 0 then
+        return { { "muted", "No session of this book has a speed saved yet." } }
+    end
+    local avg = p.avg_wpm
+    local q1, q3 = weightedQuantile(list, 0.25), weightedQuantile(list, 0.75)
+    table.insert(notes, { "head", string.format("%d wpm on average over %d %s · half of your reading time between %d and %d wpm",
+        avg, n, n == 1 and "session" or "sessions", math.floor(q1 + 0.5), math.floor(q3 + 0.5)) })
+    -- The last sessions against the average
+    local k = math.min(5, n)
+    if n > k then
+        local words, secs = 0, 0
+        for i = #list - k + 1, #list do
+            words = words + list[i][1] * list[i][2]
+            secs = secs + list[i][2]
+        end
+        local recent = words / secs
+        table.insert(notes, { "line", string.format("Your last %d sessions: %d wpm, %s your average.", k,
+            math.floor(recent + 0.5), compareSpeed(recent, avg)) })
+    end
+    -- Along the book
+    local b, se = weightedSlope(trend)
+    if b then
+        local per10, se10 = b * 10, se * 10
+        if math.abs(b) > 2 * se then
+            table.insert(notes, { "line", string.format("Along the book you get %s: %+.1f ± %.1f wpm for every 10%% read.",
+                b > 0 and "faster" or "slower", per10, se10) })
+        else
+            table.insert(notes, { "line", string.format("Your speed holds along the book (%+.1f ± %.1f wpm per 10%%, within the noise).",
+                per10, se10) })
+        end
+    end
+    -- Fastest and slowest sessions of 5 minutes or more
+    local fast, slow
+    for _, s in ipairs(p.data.sessions) do
+        local v, w = sessionSpeed(s)
+        if v and (s.duration or 0) >= 300 then
+            if not fast or v > fast[1] then fast = { v, s } end
+            if not slow or v < slow[1] then slow = { v, s } end
+        end
+    end
+    if fast and slow and fast[2] ~= slow[2] then
+        local function desc(e)
+            local s = e[2]
+            return string.format("%d wpm (%s, pages %d–%d, %s)", math.floor(e[1] + 0.5), os.date("%d/%m", s.start_time),
+                s.first_page, s.last_page, shortDuration(s.duration))
+        end
+        table.insert(notes, { "line", "Fastest session: " .. desc(fast) .. " · slowest: " .. desc(slow) .. "." })
+    end
+    -- The session in progress
+    if p.nb_current > 0 and p.session_wpm and p.session_wpm > 0 then
+        table.insert(notes, { "line", string.format("This session: %d wpm so far, %s your average.", p.session_wpm,
+            compareSpeed(p.session_wpm, avg)) })
+    end
+    table.insert(notes, { "muted", "Each bar is a session, from its first to its last page, as high as its wpm. Dashed: the average · hatched: this session · triangle: where you are · ticks: parts of the book." })
+    return notes
+end
+
 function SessionSpeed:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     local p = self.parent
     local face = self.face
     local th = self.text_h
+    local notes = buildNotes(self:getNotes(), self.width - 2 * self.pad)
     -- Y scale: round up to the next 100 wpm
     local top_wpm = math.max(p.max_wpm, p.session_wpm or 0, 100)
     top_wpm = math.ceil(top_wpm / 100) * 100
@@ -816,7 +1016,7 @@ function SessionSpeed:paintTo(bb, x, y)
     local cx0 = x + self.pad + label_w           -- chart left
     local cw = self.width - 2 * self.pad - label_w -- chart width
     local cy0 = y + th                           -- chart top
-    local ch = self.height - 3 * th - 2 * Size.padding.default -- chart height
+    local ch = self.height - 3 * th - 2 * Size.padding.default - notes.h -- chart height
     local base = cy0 + ch                        -- y of 0 wpm
     local function yOf(wpm) return base - math.floor(wpm * ch / top_wpm) end
     local function xOf(page) return cx0 + math.floor((page - 1) * cw / p.ref_total) end
@@ -893,6 +1093,7 @@ function SessionSpeed:paintTo(bb, x, y)
         lx = math.max(cx0, math.min(lx, cx0 + cw - sw))
         paintText(bb, str, face, lx, ly)
     end
+    paintNotes(bb, notes, x + self.pad, ly + th, self.width - 2 * self.pad)
 end
 
 -- ===== Helpers for the progress, hours and fonts views =====
@@ -989,11 +1190,27 @@ function SessionProgress:init()
     local window = math.min(14, self.today_idx + 1)
     local from = now - window * 86400
     local pages = 0
+    self.window_secs = 0
     for _, s in ipairs(sessions) do
         if s.start_time >= from then
             pages = pages + (s.last_page - s.first_page + 1)
+            self.window_secs = self.window_secs + (s.duration or 0)
         end
     end
+    if p.nb_current > 0 and p.session then
+        self.window_secs = self.window_secs + (p.session.duration or 0)
+    end
+    -- Pages per hour of reading in the book, and the page the first session started on
+    local all_pages, all_secs = 0, 0
+    for _, s in ipairs(sessions) do
+        local secs = (s.read_secs and s.read_secs > 0) and s.read_secs or s.duration or 0
+        if secs > 0 then
+            all_pages = all_pages + (s.last_page - s.first_page + 1)
+            all_secs = all_secs + secs
+        end
+    end
+    self.pages_per_hour = all_secs > 0 and all_pages / all_secs * 3600 or nil
+    self.start_page = math.max(0, (sessions[1].first_page or 1) - 1)
     pages = pages + (p.nb_current or 0)
     self.pace = pages / window
     self.left = math.max(0, p.ref_total - p.cur_ref_page)
@@ -1003,15 +1220,69 @@ function SessionProgress:init()
     end
 end
 
+-- The text under the progress chart
+function SessionProgress:getNotes()
+    local p = self.parent
+    local notes = {}
+    local pct = p.cur_ref_page / math.max(1, p.ref_total) * 100
+    if self.left == 0 then
+        table.insert(notes, { "head", "Book finished" })
+    else
+        table.insert(notes, { "head", string.format("%.1f%% read · page %d of %d · %d pages left", pct, p.cur_ref_page,
+            p.ref_total, self.left) })
+    end
+    -- Pace and finish date
+    local window = math.min(14, self.today_idx + 1)
+    if self.left > 0 then
+        if self.finish_idx then
+            table.insert(notes, { "line", string.format("Last %d %s: %.0f pages and %s of reading a day. At this pace you finish in about %d %s, around %s.",
+                window, window == 1 and "day" or "days", self.pace, shortDuration(self.window_secs / window),
+                self.days_left, self.days_left == 1 and "day" or "days",
+                os.date("%d/%m", self.first_mid + self.finish_idx * 86400 + 43200)) })
+        else
+            table.insert(notes, { "line", "No reading in the last 14 days: there is no pace to make a forecast." })
+        end
+    end
+    -- What is left, in hours of reading at your speed in this book
+    if self.pages_per_hour and self.pages_per_hour > 0 and self.left > 0 then
+        table.insert(notes, { "line", string.format("You read %.0f pages an hour in this book: what is left is about %s of reading.",
+            self.pages_per_hour, shortDuration(self.left / self.pages_per_hour * 3600)) })
+    end
+    -- Regularity
+    local days = self.today_idx + 1
+    local read = 0
+    for d = 0, self.today_idx do if self.read_day[d] then read = read + 1 end end
+    local streak = 0
+    local d = self.read_day[self.today_idx] and self.today_idx or self.today_idx - 1
+    while d >= 0 and self.read_day[d] do streak = streak + 1; d = d - 1 end
+    local reg = string.format("Since %s: you read on %d of %d days (%d%%)", os.date("%d/%m", self.first_mid), read, days,
+        math.floor(read / days * 100 + 0.5))
+    if streak > 1 then reg = reg .. string.format(", the last %d in a row", streak) end
+    table.insert(notes, { "line", reg .. "." })
+    -- Best day
+    local best_d, best = nil, 0
+    for dd = 0, self.today_idx do
+        local gain = self.progress[dd] - (dd > 0 and self.progress[dd - 1] or self.start_page)
+        if gain > best then best_d, best = dd, gain end
+    end
+    if best_d then
+        table.insert(notes, { "line", string.format("Best day: %s, %d pages (%.1f%% of the book).",
+            os.date("%d/%m", self.first_mid + best_d * 86400 + 43200), best, best / math.max(1, p.ref_total) * 100) })
+    end
+    table.insert(notes, { "muted", "Each bar is a day: the furthest page reached by its end. Dark: you read that day · light: you did not · dashed: the forecast at the pace of the last 14 days." })
+    return notes
+end
+
 function SessionProgress:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     local p = self.parent
     local face, th = self.face, self.text_h
+    local notes = buildNotes(self:getNotes(), self.width - 2 * self.pad)
     local label_w = textWidth("0000", face) + Size.padding.small
     local cx0 = x + self.pad + label_w
     local cw = self.width - 2 * self.pad - label_w
     local cy0 = y + th
-    local ch = self.height - 5 * th - 3 * Size.padding.default
+    local ch = self.height - 3 * th - 2 * Size.padding.default - notes.h
     local base = cy0 + ch
     local last_idx = math.max(self.today_idx, self.finish_idx or 0)
     local nb_days = last_idx + 1
@@ -1064,21 +1335,7 @@ function SessionProgress:paintTo(bb, x, y)
             prev_end = lx + sw
         end
     end
-    -- Summary
-    local line
-    if self.left == 0 then
-        line = "Book finished"
-    elseif self.finish_idx then
-        line = string.format("Pace: %.0f pages/day · %d left · about %d days, around %s",
-            self.pace, self.left, self.days_left,
-            os.date("%d/%m", self.first_mid + self.finish_idx * 86400 + 43200))
-    else
-        line = string.format("%d pages left · no reading in the last 14 days", self.left)
-    end
-    paintText(bb, line, face, x + self.pad, y + self.height - 2 * th - Size.padding.default,
-              self.width - 2 * self.pad)
-    paintText(bb, "Dark bar: day with reading · light: no reading · dashed: forecast", face,
-              x + self.pad, y + self.height - th - Size.padding.small, self.width - 2 * self.pad)
+    paintNotes(bb, notes, x + self.pad, ly + th, self.width - 2 * self.pad)
 end
 
 -- ===== Hours: when you read this book, and how fast =====
@@ -1131,13 +1388,74 @@ function SessionHours:wpmColor(wpm)
     return Blitbuffer.Color8(math.floor(0xC8 * (1 - t)))
 end
 
+-- The text under the hours chart
+local DAY_PARTS = {
+    { "night", 0, 5, "at night" }, { "morning", 6, 11, "in the morning" },
+    { "afternoon", 12, 17, "in the afternoon" }, { "evening", 18, 23, "in the evening" },
+}
+
+function SessionHours:getNotes()
+    local p = self.parent
+    local notes = {}
+    if not self.most then
+        return { { "muted", "No reading saved in this book yet." } }
+    end
+    local total = 0
+    for h = 0, 23 do total = total + self.hours[h].secs end
+    local most = self.hours[self.most]
+    table.insert(notes, { "head", string.format("You read this book the most at %d h: %s, %d%% of your time", self.most,
+        shortDuration(most.secs), math.floor(most.secs / math.max(1, total) * 100 + 0.5)) })
+    -- Parts of the day: time, share and speed
+    local parts, best = {}, nil
+    for _, dp in ipairs(DAY_PARTS) do
+        local acc = newAcc()
+        for h = dp[2], dp[3] do
+            local a = self.hours[h]
+            acc.secs = acc.secs + a.secs
+            acc.words = acc.words + a.words
+            acc.read_secs = acc.read_secs + a.read_secs
+            acc.wpm_dur = acc.wpm_dur + a.wpm_dur
+            acc.dur = acc.dur + a.dur
+        end
+        if acc.secs >= 60 then
+            local wpm = accWpm(acc)
+            table.insert(parts, string.format("%s %s (%d%%)%s", dp[1], shortDuration(acc.secs),
+                math.floor(acc.secs / math.max(1, total) * 100 + 0.5), wpm > 0 and string.format(" at %d wpm", wpm) or ""))
+            -- the fastest part of the day, among those with 20 minutes or more
+            if acc.secs >= 1200 and wpm > 0 and (not best or wpm > best[2]) then best = { dp[4], wpm, acc.secs } end
+        end
+    end
+    if #parts > 0 then
+        local txt = table.concat(parts, " · ")
+        table.insert(notes, { "line", txt:sub(1, 1):upper() .. txt:sub(2) .. "." })
+    end
+    if best and p.avg_wpm > 0 then
+        table.insert(notes, { "line", string.format("You are fastest %s: %d wpm, %s your average of %d wpm.",
+            best[1], best[2], compareSpeed(best[2], p.avg_wpm), p.avg_wpm) })
+    end
+    -- Fastest and slowest hours, with how much they rest on
+    if self.fastest and self.slowest and self.fastest ~= self.slowest then
+        local function hourTxt(h, wpm)
+            local secs = self.hours[h].secs
+            local t = string.format("%d h, %d wpm in %s", h, wpm, shortDuration(secs))
+            if secs < 1200 then t = t .. " (too little to trust)" end
+            return t
+        end
+        table.insert(notes, { "line", "Fastest hour: " .. hourTxt(self.fastest, self.max_wpm) ..
+            " · slowest: " .. hourTxt(self.slowest, self.min_wpm) .. "." })
+    end
+    table.insert(notes, { "muted", "One bar per hour of the day: its height is the time read at that hour (sessions split by the hours they cover), its tone the wpm (dark = faster). Hours with less than 5 minutes do not count for speed." })
+    return notes
+end
+
 function SessionHours:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     local face, th = self.face, self.text_h
+    local notes = buildNotes(self:getNotes(), self.width - 2 * self.pad)
     local cx0 = x + self.pad
     local cw = self.width - 2 * self.pad
     local cy0 = y + th
-    local ch = self.height - 6 * th - 4 * Size.padding.default
+    local ch = self.height - 3 * th - 2 * Size.padding.default - notes.h
     local base = cy0 + ch
     local slot = cw / 24
     local gap = slot >= 6 and Screen:scaleBySize(2) or 0
@@ -1157,21 +1475,7 @@ function SessionHours:paintTo(bb, x, y)
         end
     end
     bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
-    -- Text: the most read hour, the fastest and the slowest one
-    local ty = base + th + 2 * Size.padding.default
-    local lines = {}
-    if self.most then
-        table.insert(lines, string.format("You read the most at %d h (%s in total)", self.most,
-            shortDuration(self.hours[self.most].secs)))
-    end
-    if self.fastest then
-        table.insert(lines, string.format("Fastest at %d h: %d wpm · slowest at %d h: %d wpm",
-            self.fastest, self.max_wpm, self.slowest, self.min_wpm))
-    end
-    table.insert(lines, "Height: time read · tone: wpm (dark = faster)")
-    for i, line in ipairs(lines) do
-        paintText(bb, line, face, x + self.pad, ty + (i - 1) * (th + Size.padding.small), self.width - 2 * self.pad)
-    end
+    paintNotes(bb, notes, x + self.pad, base + Size.line.thick + Size.padding.small + th, self.width - 2 * self.pad)
 end
 
 -- ===== Fonts: speed, time and pages with each font =====
@@ -1218,15 +1522,60 @@ function SessionFonts:init()
     self.row_h = math.floor(self.text_h * 2.6)
 end
 
+-- The text under the fonts
+function SessionFonts:getNotes()
+    local rows = self.rows
+    local named = {}
+    local total = 0
+    for _, acc in ipairs(rows) do
+        total = total + acc.secs
+        if acc.name ~= "—" then table.insert(named, acc) end
+    end
+    if #named == 0 then
+        return { { "muted", "The sessions of this book have no font saved." } }
+    end
+    local notes = {}
+    local most = named[1]
+    for _, acc in ipairs(named) do if acc.secs > most.secs then most = acc end end
+    if #named == 1 then
+        table.insert(notes, { "head", string.format("All this book in %s: %s at %d wpm", most.name,
+            shortDuration(most.secs), most.wpm) })
+        table.insert(notes, { "line", "With one font there is nothing to compare. Read some sessions in another font to see if it changes your speed." })
+    else
+        table.insert(notes, { "head", string.format("Mostly in %s: %s, %d%% of your time, at %d wpm", most.name,
+            shortDuration(most.secs), math.floor(most.secs / math.max(1, total) * 100 + 0.5), most.wpm) })
+        local fast, slow = named[1], named[#named] -- rows are sorted by wpm
+        if fast.wpm > 0 and slow.wpm > 0 and fast ~= slow then
+            local d = (fast.wpm - slow.wpm) / fast.wpm * 100
+            table.insert(notes, { "line", string.format("Fastest: %s at %d wpm · slowest: %s at %d wpm (%s).",
+                fast.name, fast.wpm, slow.name, slow.wpm,
+                d < 2 and "practically the same" or string.format("%d%% slower", math.floor(d + 0.5))) })
+        end
+        local short = {}
+        for _, acc in ipairs(named) do
+            if acc.secs < 1200 then table.insert(short, acc.name) end
+        end
+        if #short > 0 then
+            table.insert(notes, { "line", string.format("Less than 20 minutes in %s: too little to say much.",
+                table.concat(short, ", ")) })
+        end
+        table.insert(notes, { "line", "These are raw speeds: a font used only at the start or the end of the book, or in a few sessions, can look faster or slower than it is." })
+        table.insert(notes, { "line", "For a fair comparison (each font at the same place in the book, with its ±): long press on the reading history table, then two fingers to Font." })
+    end
+    table.insert(notes, { "muted", "One row per font, the fastest first: the bar is its wpm (the fastest font = full width); under it, the time, pages and sessions read in it and their average legibility." })
+    return notes
+end
+
 function SessionFonts:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     local face, th = self.face, self.text_h
     local W = self.width - 2 * self.pad
+    local notes = buildNotes(self:getNotes(), W)
     local name_w = math.floor(W * 0.32)
     local num_w = textWidth("000 wpm", face)
     local bar_w = W - name_w - num_w - 2 * Size.padding.default
     local bar_h = math.floor(th * 0.7)
-    local max_rows = math.max(1, math.floor((self.height - th) / self.row_h))
+    local max_rows = math.max(1, math.floor((self.height - th - notes.h) / self.row_h))
     for i = 1, math.min(#self.rows, max_rows) do
         local acc = self.rows[i]
         local ry = y + Size.padding.small + (i - 1) * self.row_h
@@ -1252,10 +1601,579 @@ function SessionFonts:paintTo(bb, x, y)
             bb:paintRect(x + self.pad, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
-    if #self.rows == 1 and self.rows[1].name == "—" then
-        paintText(bb, "The sessions of this book have no font saved.", self.small_face,
-                  x + self.pad, y + self.row_h + th, W)
+    local shown = math.min(#self.rows, max_rows)
+    paintNotes(bb, notes, x + self.pad, y + Size.padding.small + shown * self.row_h, W)
+end
+
+-- ===== Typography: speed against the x-height, the font, the line length... =====
+-- One variable at a time (TYPO_VARS). A number (x-height, characters per line, line spacing, legibility):
+--   a dot per session (x = the value, y = speed, size = time read, shade = where in the book: light at the
+--   start, black at the end), the sessions grouped by value, and a weighted fit
+--     wpm = a + b * value + c * position in the book
+--   so the effect of the variable is told apart from the speed changing along the book (both often move
+--   together: a setting is changed at some point and kept).
+-- The font (a name, not a number): one row per font, with its wpm put at the average place in the book
+--   (wpm of the font - c * (its average place - the average place of all), c = the change of speed along the
+--   book within each font), and its ± (1 standard error).
+-- Each session weighs its reading time.
+
+local TYPO_VARS = {
+    { key = "xh_mm", title = "x-height", unit = "mm", label = "%.2f mm", bin = 0.001,
+      effect = "x-height: %+.0f ± %.0f wpm per mm", scale = 1 },
+    { key = "cpl", title = "Characters per line", unit = "cpl", label = "%.0f cpl", bin = 2,
+      effect = "line length: %+.0f ± %.0f wpm per 10 characters", scale = 10 },
+    { key = "lf", title = "Line spacing", unit = "", label = "%.2f", bin = 0.02,
+      effect = "line spacing: %+.0f ± %.0f wpm per 0.1", scale = 0.1 },
+    { key = "legibility", title = "Legibility", unit = "", label = "%.0f", bin = 2,
+      effect = "legibility: %+.0f ± %.0f wpm per 10 points", scale = 10 },
+    { key = "font_name", title = "Font", categorical = true },
+}
+
+-- Solves the 3x3 system A x = v (Gauss with pivoting). Returns nil when it is singular
+local function solve3(A, v)
+    local M = {}
+    for i = 1, 3 do M[i] = { A[i][1], A[i][2], A[i][3], v[i] } end
+    for c = 1, 3 do
+        local p = c
+        for r = c + 1, 3 do
+            if math.abs(M[r][c]) > math.abs(M[p][c]) then p = r end
+        end
+        if math.abs(M[p][c]) < 1e-12 then return nil end
+        M[c], M[p] = M[p], M[c]
+        for r = 1, 3 do
+            if r ~= c then
+                local f = M[r][c] / M[c][c]
+                for k = c, 4 do M[r][k] = M[r][k] - f * M[c][k] end
+            end
+        end
     end
+    return { M[1][4] / M[1][1], M[2][4] / M[2][2], M[3][4] / M[3][3] }
+end
+
+local function inverse3(A)
+    local cols = {}
+    for j = 1, 3 do
+        local e = { 0, 0, 0 }
+        e[j] = 1
+        cols[j] = solve3(A, e)
+        if not cols[j] then return nil end
+    end
+    return { { cols[1][1], cols[2][1], cols[3][1] },
+             { cols[1][2], cols[2][2], cols[3][2] },
+             { cols[1][3], cols[2][3], cols[3][3] } }
+end
+
+-- A round step for about n ticks between lo and hi (1, 2 or 5 times a power of 10)
+local function niceStep(lo, hi, n)
+    local raw = (hi - lo) / n
+    if raw <= 0 then return 1 end
+    local mag = 10 ^ math.floor((math.log(raw) / math.log(10)))
+    for _, m in ipairs({ 1, 2, 5, 10 }) do
+        if raw <= m * mag then return m * mag end
+    end
+    return 10 * mag
+end
+
+local function tickLabel(v, step)
+    if step >= 1 then return string.format("%.0f", v) end
+    local decimals = math.max(0, math.ceil(-(math.log(step) / math.log(10)) - 1e-9))
+    return string.format("%." .. decimals .. "f", v)
+end
+
+-- "+40 ± 52": the effect, and whether it is told apart from 0 (beyond 2 standard errors)
+local function isClear(e)
+    return e[2] > 0 and math.abs(e[1]) > 2 * e[2]
+end
+
+local SessionTypo = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the SessionBookMap
+    var = nil, -- an entry of TYPO_VARS
+}
+
+function SessionTypo:init()
+    local p, var = self.parent, self.var
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.face = Font:getFace("smallinfofont", 15)
+    self.small_face = Font:getFace("smallinfofont", 12)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.small_h = TextWidget.getTextHeight("0", self.small_face)
+    self.pad = Size.padding.large
+
+    -- The sessions with a value and a speed
+    local pts = {}
+    local total = math.max(1, p.ref_total or 1)
+    for _, s in ipairs(p.data.sessions) do
+        local wpm, w
+        if s.words and s.read_secs and s.read_secs > 0 then
+            wpm, w = s.words * 60 / s.read_secs, s.read_secs
+        elseif s.wpm and s.wpm > 0 then
+            wpm, w = s.wpm, s.duration
+        end
+        local v = s[var.key]
+        if var.categorical then
+            if v == nil or v == "" then v = nil else v = tostring(v) end
+        else
+            v = tonumber(v)
+            if v and v <= 0 then v = nil end
+        end
+        if v and wpm and wpm > 0 and w and w > 0 then
+            table.insert(pts, {
+                v = v,
+                wpm = wpm,
+                w = w,
+                pos = 100 * ((s.first_page or 1) - 1) / total, -- % of the book where it started
+                s = s,
+            })
+        end
+    end
+    self.pts = pts
+    self.n = #pts
+
+    -- Groups: one per value (numbers put in bins of var.bin)
+    local by_key, groups = {}, {}
+    for _, pt in ipairs(pts) do
+        local key, gv
+        if var.categorical then
+            key, gv = pt.v, pt.v
+        else
+            gv = math.floor(pt.v / var.bin + 0.5) * var.bin
+            key = string.format("%.6f", gv)
+        end
+        local g = by_key[key]
+        if not g then
+            g = newAcc()
+            g.v = gv
+            g.pos_w, g.wpm_w, g.weight = 0, 0, 0
+            g.pts = {}
+            by_key[key] = g
+            table.insert(groups, g)
+        end
+        accAdd(g, pt.s)
+        g.sessions = g.sessions + 1
+        g.pos_w = g.pos_w + pt.pos * pt.w
+        g.wpm_w = g.wpm_w + pt.wpm * pt.w
+        g.weight = g.weight + pt.w
+        table.insert(g.pts, pt)
+    end
+    for _, g in ipairs(groups) do
+        g.wpm = accWpm(g)
+        g.pos = g.pos_w / g.weight
+        g.mean = g.wpm_w / g.weight -- weighted mean of the session speeds (for the font fit)
+    end
+    if var.categorical then
+        self:fitCategories(groups)
+        table.sort(groups, function(a, b) return (a.adj or a.wpm) > (b.adj or b.wpm) end)
+    else
+        table.sort(groups, function(a, b) return a.v < b.v end)
+        self.min_v, self.max_v, self.max_wpm = math.huge, -math.huge, 1
+        for _, pt in ipairs(pts) do
+            self.min_v = math.min(self.min_v, pt.v)
+            self.max_v = math.max(self.max_v, pt.v)
+            self.max_wpm = math.max(self.max_wpm, pt.wpm)
+        end
+        self:fit()
+    end
+    self.groups = groups
+end
+
+-- Weighted least squares of wpm on the value and the position. The weights are scaled to add up to the number
+-- of sessions, so the standard errors are those of n sessions (not of the seconds read)
+function SessionTypo:fit()
+    local pts = self.pts
+    local n = #pts
+    if n < 4 then return end
+    local values = {}
+    for _, pt in ipairs(pts) do values[string.format("%.6f", pt.v)] = true end
+    local nb_values = 0
+    for _ in pairs(values) do nb_values = nb_values + 1 end
+    if nb_values < 2 then return end
+    local sw = 0
+    for _, pt in ipairs(pts) do sw = sw + pt.w end
+    local XtX = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } }
+    local Xty = { 0, 0, 0 }
+    for _, pt in ipairs(pts) do
+        local w = pt.w * n / sw
+        local row = { 1, pt.v, pt.pos }
+        for i = 1, 3 do
+            Xty[i] = Xty[i] + w * row[i] * pt.wpm
+            for j = 1, 3 do XtX[i][j] = XtX[i][j] + w * row[i] * row[j] end
+        end
+    end
+    local beta = solve3(XtX, Xty)
+    local inv = beta and inverse3(XtX)
+    if not inv then return end
+    local rss = 0
+    for _, pt in ipairs(pts) do
+        local w = pt.w * n / sw
+        local r = pt.wpm - (beta[1] + beta[2] * pt.v + beta[3] * pt.pos)
+        rss = rss + w * r * r
+    end
+    local s2 = rss / (n - 3)
+    local scale = self.var.scale or 1
+    self.fit_v = { beta[2] * scale, math.sqrt(math.max(0, s2 * inv[2][2])) * scale }
+    self.fit_pos = { beta[3], math.sqrt(math.max(0, s2 * inv[3][3])) }
+end
+
+-- Fonts: the change of speed along the book within each font (c), then each font put at the average place
+function SessionTypo:fitCategories(groups)
+    local n = #self.pts
+    if n < 3 then return end
+    local sw, pos_all = 0, 0
+    for _, pt in ipairs(self.pts) do
+        sw = sw + pt.w
+        pos_all = pos_all + pt.pos * pt.w
+    end
+    pos_all = pos_all / sw
+    local sxy, sxx = 0, 0
+    for _, g in ipairs(groups) do
+        for _, pt in ipairs(g.pts) do
+            local w = pt.w * n / sw
+            sxy = sxy + w * (pt.pos - g.pos) * (pt.wpm - g.mean)
+            sxx = sxx + w * (pt.pos - g.pos) ^ 2
+        end
+    end
+    local c = sxx > 0 and sxy / sxx or 0
+    local rss = 0
+    for _, g in ipairs(groups) do
+        for _, pt in ipairs(g.pts) do
+            local w = pt.w * n / sw
+            local r = pt.wpm - g.mean - c * (pt.pos - g.pos)
+            rss = rss + w * r * r
+        end
+    end
+    local dof = n - #groups - (sxx > 0 and 1 or 0)
+    local s2 = dof > 0 and rss / dof or nil
+    for _, g in ipairs(groups) do
+        g.adj = g.mean - c * (g.pos - pos_all)
+        local wn = g.weight * n / sw
+        if s2 and wn > 0 then
+            -- the uncertainty of the mean of the font and of moving it along the book
+            local var_adj = s2 / wn + (sxx > 0 and (g.pos - pos_all) ^ 2 * s2 / sxx or 0)
+            g.adj_se = math.sqrt(var_adj)
+        end
+    end
+    if sxx > 0 and s2 then
+        self.fit_pos = { c, math.sqrt(s2 / sxx) }
+    end
+    self.pos_all = pos_all
+end
+
+-- Weighted correlation of the value and the place in the book (do they move together?)
+function SessionTypo:valuePlaceCorrelation()
+    local sw, sv, sp = 0, 0, 0
+    for _, pt in ipairs(self.pts) do sw = sw + pt.w; sv = sv + pt.v * pt.w; sp = sp + pt.pos * pt.w end
+    if sw <= 0 then return nil end
+    local mv, mp = sv / sw, sp / sw
+    local cvv, cpp, cvp = 0, 0, 0
+    for _, pt in ipairs(self.pts) do
+        cvv = cvv + pt.w * (pt.v - mv) ^ 2
+        cpp = cpp + pt.w * (pt.pos - mp) ^ 2
+        cvp = cvp + pt.w * (pt.v - mv) * (pt.pos - mp)
+    end
+    if cvv <= 0 or cpp <= 0 then return nil end
+    return cvp / math.sqrt(cvv * cpp)
+end
+
+local function placeNote(fit_pos)
+    if not fit_pos then return nil end
+    if isClear(fit_pos) then
+        return string.format("Along the book you get %s: %+.1f ± %.1f wpm for every 1%% read. That is taken out of the comparison, so a setting used later in the book is not credited with it.",
+            fit_pos[1] > 0 and "faster" or "slower", fit_pos[1], fit_pos[2])
+    end
+    return string.format("Your speed does not change clearly along the book (%+.1f ± %.1f wpm per 1%%), so the place in the book hardly bends the comparison.",
+        fit_pos[1], fit_pos[2])
+end
+
+-- The text under a number (x-height, line length...)
+function SessionTypo:getNotes()
+    local var = self.var
+    local notes = {}
+    local secs = 0
+    for _, pt in ipairs(self.pts) do secs = secs + (pt.s.duration or 0) end
+    if not self.fit_v then
+        table.insert(notes, { "head", "Not enough to tell its effect yet" })
+        table.insert(notes, { "line", string.format("It needs 4 or more sessions with 2 or more different values; this book has %d %s and %d %s.",
+            self.n, self.n == 1 and "session" or "sessions", #self.groups, #self.groups == 1 and "value" or "values") })
+    else
+        local e = self.fit_v
+        local name = var.title:lower()
+        if isClear(e) then
+            table.insert(notes, { "head", string.format("More %s, %s: " .. var.effect:gsub("^[^:]*: ", ""),
+                name, e[1] > 0 and "faster" or "slower", e[1], e[2]) })
+        else
+            table.insert(notes, { "head", string.format("No clear effect of the %s on your speed (" ..
+                var.effect:gsub("^[^:]*: ", "") .. ")", name, e[1], e[2]) })
+        end
+        -- What it means between the smallest and the biggest value you used
+        local span = self.max_v - self.min_v
+        if span > 0 then
+            local d, dse = e[1] / (var.scale or 1) * span, e[2] / (var.scale or 1) * span
+            if math.abs(d) < 0.5 then d = 0 end
+            table.insert(notes, { "line", string.format("From the lowest (%s) to the highest (%s) you used, that would be %+.0f ± %.0f wpm%s.",
+                string.format(var.label, self.min_v), string.format(var.label, self.max_v), d, dse,
+                isClear(e) and "" or ", which could be nothing") })
+        end
+        local pl = placeNote(self.fit_pos)
+        if pl then table.insert(notes, { "line", pl }) end
+        -- Do the value and the place in the book move together?
+        local r = self:valuePlaceCorrelation()
+        if r and math.abs(r) >= 0.5 then
+            table.insert(notes, { "line", string.format("Careful: you changed it as the book went on (correlation %.2f with the place in the book), so the two are hard to tell apart and the ± is wide. The raw rows above mostly show the book, not the %s.",
+                r, name) })
+        elseif r and math.abs(r) >= 0.3 then
+            table.insert(notes, { "line", string.format("The values are partly tied to the place in the book (correlation %.2f): the fit takes it out, at the cost of a wider ±.", r) })
+        elseif r then
+            table.insert(notes, { "line", string.format("The values are spread over the book (correlation %.2f with the place in it), so the comparison is a fair one.", r) })
+        end
+        if not isClear(e) then
+            table.insert(notes, { "line", "To find out: change only this, alternating two values session by session, with sessions of 10 minutes or more." ..
+                ((var.key == "xh_mm" or var.key == "cpl") and " The font size moves the x-height and the line length together: to change only the line length, change the margins." or "") })
+        end
+        table.insert(notes, { "line", string.format("%d sessions, %s, %d %s. Each one weighs its reading time; ± is 1 standard error, and an effect is clear beyond 2 of them.",
+            self.n, shortDuration(secs), #self.groups, #self.groups == 1 and "value" or "values") })
+    end
+    table.insert(notes, { "muted", "Dots: one per session (bigger = longer; light = early in the book, black = late). Black line: the wpm of each value. @ = average place in the book of its sessions." })
+    return notes
+end
+
+-- The text under the fonts
+function SessionTypo:getCategoryNotes()
+    local notes = {}
+    local groups = self.groups
+    local secs = 0
+    for _, pt in ipairs(self.pts) do secs = secs + (pt.s.duration or 0) end
+    local a, b = groups[1], groups[2] -- sorted by wpm at the average place
+    if not b then
+        table.insert(notes, { "head", string.format("All in %s: nothing to compare", a.v) })
+        table.insert(notes, { "line", "Read some sessions in another font, ideally alternating the two, to see if it changes your speed." })
+    elseif a.adj and b.adj and a.adj_se and b.adj_se then
+        local diff = a.adj - b.adj
+        local se = math.sqrt(a.adj_se ^ 2 + b.adj_se ^ 2)
+        if diff > 2 * se then
+            table.insert(notes, { "head", string.format("%s is faster than %s: %+.0f ± %.0f wpm at the same place in the book",
+                a.v, b.v, diff, se) })
+        else
+            table.insert(notes, { "head", string.format("No clear difference between %s and %s (%+.0f ± %.0f wpm)",
+                a.v, b.v, diff, se) })
+        end
+    else
+        table.insert(notes, { "head", "Not enough sessions to compare the fonts yet" })
+    end
+    -- The biggest change from the raw speed to the speed at the average place
+    local moved
+    for _, g in ipairs(groups) do
+        if g.adj and (not moved or math.abs(g.adj - g.mean) > math.abs(moved.adj - moved.mean)) then moved = g end
+    end
+    if moved and math.abs(moved.adj - moved.mean) >= 5 and self.pos_all then
+        table.insert(notes, { "line", string.format("%s was read %s in the book (@%d%%, the average is @%d%%): its raw %d wpm becomes %d wpm at the same place as the others.",
+            moved.v, moved.pos < self.pos_all and "earlier" or "later", math.floor(moved.pos + 0.5),
+            math.floor(self.pos_all + 0.5), math.floor(moved.mean + 0.5), math.floor(moved.adj + 0.5)) })
+    end
+    local pl = placeNote(self.fit_pos)
+    if pl then table.insert(notes, { "line", pl }) end
+    local short = {}
+    for _, g in ipairs(groups) do if g.secs < 1200 then table.insert(short, g.v) end end
+    if #short > 0 then
+        table.insert(notes, { "line", string.format("Less than 20 minutes in %s: its ± is wide, too little to say much.",
+            table.concat(short, ", ")) })
+    end
+    table.insert(notes, { "line", string.format("%d sessions, %s, %d %s. Each one weighs its reading time; ± is 1 standard error. Two fonts differ when their ± lines do not overlap.",
+        self.n, shortDuration(secs), #groups, #groups == 1 and "font" or "fonts") })
+    table.insert(notes, { "muted", "Bar: the wpm of the font at the average place in the book, with its ± as a thin line. Under it: time, sessions, the speed it was really read at, and @ = the average place of its sessions." })
+    return notes
+end
+
+function SessionTypo:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local W = self.width - 2 * self.pad
+    local left = x + self.pad
+    if #self.pts == 0 then
+        paintText(bb, string.format("No session of this book has its %s saved.", self.var.title:lower()),
+                  self.small_face, left, y + self.text_h, W)
+        return
+    end
+    if self.var.categorical then
+        return self:paintCategories(bb, x, y)
+    end
+    local var = self.var
+    local face, small, th, sh = self.face, self.small_face, self.text_h, self.small_h
+
+    local notes = buildNotes(self:getNotes(), W)
+    -- Space: the plot on top, the groups and the notes under it
+    local nb_groups = #self.groups
+    local row_h = th + Size.padding.small
+    local below_h = row_h * nb_groups + notes.h + Size.padding.default
+    local plot_h = math.max(math.floor(self.height * 0.35), self.height - below_h - Size.padding.default)
+    plot_h = math.min(plot_h, math.floor(self.height * 0.55))
+
+    -- ===== Plot =====
+    local axis_w = textWidth("000", small) + Size.padding.small
+    local px, py = left + axis_w, y + Size.padding.default
+    local pw, ph = W - axis_w, plot_h - sh - 2 * Size.padding.small
+    local x_lo, x_hi = self.min_v, self.max_v
+    local min_span = var.bin * 20
+    if x_hi - x_lo < min_span then
+        local mid = (x_lo + x_hi) / 2
+        x_lo, x_hi = mid - min_span / 2, mid + min_span / 2
+    end
+    local margin = (x_hi - x_lo) * 0.06
+    x_lo, x_hi = x_lo - margin, x_hi + margin
+    local y_hi = math.ceil(self.max_wpm * 1.08 / 50) * 50
+    local function sx(v) return px + math.floor((v - x_lo) / (x_hi - x_lo) * pw) end
+    local function sy(v) return py + ph - math.floor(v / y_hi * ph) end
+
+    -- Grid and axis labels
+    local step = y_hi > 300 and 100 or 50
+    for v = 0, y_hi, step do
+        local gy = sy(v)
+        bb:paintRect(px, gy, pw, 1, v == 0 and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_LIGHT_GRAY)
+        local label = tostring(v)
+        paintText(bb, label, small, px - Size.padding.small - textWidth(label, small), gy - math.floor(sh / 2))
+    end
+    local xstep = niceStep(x_lo, x_hi, 6)
+    local t = math.ceil(x_lo / xstep) * xstep
+    local unit_w = var.unit ~= "" and textWidth(var.unit, small) + Size.padding.default or 0
+    while t <= x_hi + 1e-9 do
+        local gx = sx(t)
+        bb:paintRect(gx, py, 1, ph, Blitbuffer.COLOR_LIGHT_GRAY)
+        local label = tickLabel(t, xstep)
+        local lw = textWidth(label, small)
+        if gx + math.floor(lw / 2) < px + pw - unit_w then
+            paintText(bb, label, small, gx - math.floor(lw / 2), py + ph + Size.padding.small)
+        end
+        t = t + xstep
+    end
+    if var.unit ~= "" then
+        paintText(bb, var.unit, small, px + pw - textWidth(var.unit, small), py + ph + Size.padding.small)
+    end
+
+    -- Dots: the longest sessions are the biggest; light gray at the start of the book, black at the end
+    local max_w = 1
+    for _, pt in ipairs(self.pts) do max_w = math.max(max_w, pt.w) end
+    local min_r, max_r = Screen:scaleBySize(2), Screen:scaleBySize(7)
+    local shades = { Blitbuffer.COLOR_LIGHT_GRAY, Blitbuffer.COLOR_GRAY, Blitbuffer.COLOR_DARK_GRAY,
+                     Blitbuffer.COLOR_BLACK }
+    -- The short sessions on top, so a long one does not hide them
+    local order = {}
+    for i, pt in ipairs(self.pts) do order[i] = pt end
+    table.sort(order, function(a, b) return a.w > b.w end)
+    for _, pt in ipairs(order) do
+        local r = math.floor(min_r + (max_r - min_r) * math.sqrt(pt.w / max_w))
+        local shade = shades[math.min(#shades, math.floor(pt.pos / 100 * #shades) + 1)]
+        local cx, cy = sx(pt.v), sy(math.min(pt.wpm, y_hi))
+        bb:paintRect(cx - r, cy - r, 2 * r + 1, 2 * r + 1, shade)
+        bb:paintBorder(cx - r, cy - r, 2 * r + 1, 2 * r + 1, 1, Blitbuffer.COLOR_BLACK)
+    end
+    -- The speed of each group: a short black line across its dots
+    local tick = Screen:scaleBySize(10)
+    for _, g in ipairs(self.groups) do
+        if g.wpm > 0 then
+            bb:paintRect(sx(g.v) - tick, sy(math.min(g.wpm, y_hi)) - 1, 2 * tick + 1, 3, Blitbuffer.COLOR_BLACK)
+        end
+    end
+
+    -- ===== Groups =====
+    local ty = y + plot_h + Size.padding.default
+    local max_label = ""
+    for _, g in ipairs(self.groups) do
+        local l = string.format(var.label, g.v)
+        if #l > #max_label then max_label = l end
+    end
+    local c1 = textWidth(max_label, face) + Size.padding.default
+    local c2 = textWidth("00 ses", face) + Size.padding.default
+    local c3 = textWidth("00h00", face) + Size.padding.default
+    local c5 = textWidth("000 wpm", face)
+    local c6 = textWidth("@100%", small) + Size.padding.default
+    local bar_w = W - c1 - c2 - c3 - c5 - c6 - Size.padding.default
+    local max_g = 1
+    for _, g in ipairs(self.groups) do max_g = math.max(max_g, g.wpm) end
+    local bar_h = math.floor(th * 0.6)
+    -- Room for the rows: what is left over the note and the fit lines
+    local rows_bottom = y + self.height - notes.h
+    local shown = 0
+    for _, g in ipairs(self.groups) do
+        if ty + row_h > rows_bottom then
+            paintText(bb, string.format("+ %d more", nb_groups - shown), small, left, ty, W)
+            ty = ty + row_h
+            break
+        end
+        shown = shown + 1
+        local cx = left
+        paintText(bb, string.format(var.label, g.v), face, cx, ty)
+        cx = cx + c1
+        paintText(bb, string.format("%d ses", g.sessions), face, cx, ty)
+        cx = cx + c2
+        paintText(bb, shortDuration(g.secs), face, cx, ty)
+        cx = cx + c3
+        if bar_w > 0 then
+            local by = ty + math.floor((th - bar_h) / 2)
+            bb:paintBorder(cx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
+            local ww = math.floor(g.wpm * bar_w / max_g)
+            if ww > 0 then bb:paintRect(cx, by, ww, bar_h, Blitbuffer.COLOR_DARK_GRAY) end
+            cx = cx + bar_w + Size.padding.default
+        end
+        paintText(bb, string.format("%d wpm", g.wpm), face, cx, ty)
+        cx = cx + c5 + Size.padding.default
+        paintText(bb, string.format("@%d%%", math.floor(g.pos + 0.5)), small, cx, ty + th - sh)
+        ty = ty + row_h
+    end
+    paintNotes(bb, notes, left, ty, W)
+end
+
+-- Fonts: one row per font (two lines), the fastest at the average place in the book first
+function SessionTypo:paintCategories(bb, x, y)
+    local face, small, th, sh = self.face, self.small_face, self.text_h, self.small_h
+    local W = self.width - 2 * self.pad
+    local left = x + self.pad
+    local name_w = math.floor(W * 0.32)
+    local num_w = textWidth("000 ± 00 wpm", face)
+    local bar_w = W - name_w - num_w - 2 * Size.padding.default
+    local bar_h = math.floor(th * 0.7)
+    local row_h = math.floor(th * 2.6)
+    local max_wpm = 1
+    for _, g in ipairs(self.groups) do max_wpm = math.max(max_wpm, (g.adj or g.wpm) + (g.adj_se or 0)) end
+    local notes = buildNotes(self:getCategoryNotes(), W)
+    local rows_bottom = y + self.height - notes.h
+    local ty = y + Size.padding.small
+    local shown = 0
+    for i, g in ipairs(self.groups) do
+        if ty + row_h > rows_bottom then
+            paintText(bb, string.format("+ %d more", #self.groups - shown), small, left, ty, W)
+            ty = ty + sh + Size.padding.default
+            break
+        end
+        shown = shown + 1
+        local value = g.adj or g.wpm
+        local cx = left
+        paintText(bb, g.v, face, cx, ty, name_w - Size.padding.small)
+        cx = cx + name_w
+        local by = ty + math.floor((th - bar_h) / 2)
+        bb:paintBorder(cx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
+        local ww = math.floor(math.max(0, value) * bar_w / max_wpm)
+        if ww > 0 then
+            bb:paintRect(cx, by, ww, bar_h, i == 1 and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY)
+        end
+        if g.adj_se then
+            -- the ± as a thin line across the end of the bar
+            local x1 = cx + math.floor(math.max(0, value - g.adj_se) * bar_w / max_wpm)
+            local x2 = cx + math.min(bar_w, math.floor((value + g.adj_se) * bar_w / max_wpm))
+            bb:paintRect(x1, by + math.floor(bar_h / 2) - 1, math.max(1, x2 - x1), 3, Blitbuffer.COLOR_BLACK)
+        end
+        cx = cx + bar_w + Size.padding.default
+        local num = g.adj_se and string.format("%d ± %d wpm", math.floor(value + 0.5), math.floor(g.adj_se + 0.5))
+                    or string.format("%d wpm", math.floor(value + 0.5))
+        paintText(bb, num, face, cx, ty)
+        local details = string.format("%s · %d %s · read at %d wpm · @%d%%", shortDuration(g.secs), g.sessions,
+            g.sessions == 1 and "session" or "sessions", g.wpm, math.floor(g.pos + 0.5))
+        paintText(bb, details, small, left + name_w, ty + th + Size.padding.small, bar_w + num_w)
+        ty = ty + row_h
+        if i < #self.groups then
+            bb:paintRect(left, ty - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    paintNotes(bb, notes, left, ty, W)
 end
 
 -- ===== Header: the totals of the book as a row of tiles =====
@@ -1466,6 +2384,102 @@ local VIEW_CLASSES = {
     fonts = SessionFonts,
 }
 
+-- ===== Typography window: speed against the x-height, the line length, the font... of the book =====
+-- Opened with a long press on the table, full screen over it. Two fingers left / right: next / previous
+-- variable (TYPO_VARS). Any tap, swipe or key closes it.
+
+local _typo_index = 1 -- the variable shown, kept while KOReader runs
+
+local TypoWindow = InputContainer:extend{
+    map = nil, -- the SessionBookMap (its data must be ready: ensureMapReady)
+}
+
+function TypoWindow:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+    self.covers_fullscreen = true
+    if Device:isTouchDevice() then
+        local range = self.dimen
+        self.ges_events = {
+            TapClose = { GestureRange:new{ ges = "tap", range = range } },
+            SwipeClose = { GestureRange:new{ ges = "swipe", range = range } },
+            HoldClose = { GestureRange:new{ ges = "hold", range = range } },
+            TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = range } },
+        }
+    end
+    if Device:hasKeys() then
+        self.key_events = {
+            Close = { { Device.input.group.Back } },
+            NextVar = { { Device.input.group.PgFwd } },
+            PrevVar = { { Device.input.group.PgBack } },
+        }
+    end
+    self:build()
+end
+
+function TypoWindow:build()
+    local map = self.map
+    local var = TYPO_VARS[_typo_index]
+    local title_bar = TitleBar:new{
+        fullscreen = true,
+        title = string.format("%s  (%d/%d)", var.title, _typo_index, #TYPO_VARS),
+        subtitle = map.book_title,
+        close_callback = function() self:onClose() end,
+        show_parent = self,
+    }
+    local view = SessionTypo:new{
+        width = self.dimen.w,
+        height = self.dimen.h - title_bar:getHeight() - Size.padding.large - Size.margin.small,
+        parent = map,
+        var = var,
+    }
+    self[1] = FrameContainer:new{
+        width = self.dimen.w,
+        height = self.dimen.h,
+        padding = 0,
+        margin = 0,
+        bordersize = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        VerticalGroup:new{
+            align = "left",
+            title_bar,
+            VerticalSpan:new{ width = Size.padding.large },
+            view,
+        },
+    }
+end
+
+function TypoWindow:switch(dir)
+    _typo_index = (_typo_index - 1 + dir) % #TYPO_VARS + 1
+    self:build()
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+function TypoWindow:onNextVar() return self:switch(1) end
+function TypoWindow:onPrevVar() return self:switch(-1) end
+
+-- Two fingers left: next variable; right: previous one (a slanted swipe counts too). Up / down: nothing
+function TypoWindow:onTwoFingerSwipe(_, ges)
+    local d = ges and ges.direction or ""
+    if d:find("west") then return self:switch(1) end
+    if d:find("east") then return self:switch(-1) end
+    return true
+end
+
+function TypoWindow:onShow()
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+function TypoWindow:onClose()
+    UIManager:close(self)
+    UIManager:setDirty(nil, "ui")
+    return true
+end
+TypoWindow.onTapClose = TypoWindow.onClose
+TypoWindow.onSwipeClose = TypoWindow.onClose
+TypoWindow.onHoldClose = TypoWindow.onClose
+
 -- ===== Reading History Popup Table Plus (embedded) =====
 -- The code of reading_history_popup_table_plus.lua (version 2.13.0), inside this file so nothing has
 -- to be loaded: it is the first view of the session map. Its own Dispatcher action and ReaderUI
@@ -1519,6 +2533,7 @@ local ReadingStatsTable = (function()
             ["Med session"] = "Med session",
             ["Summary"] = "Summary",
             ["PAGES and SPEED count stable pages"] = "PAGES and SPEED count stable pages",
+            ["x-height"] = "x-height",
             ["Pages per hour"] = "Stable pages / hour",
             ["Pages per session"] = "Stable pages / session",
             ["Progress per hour"] = "Progress / hour",
@@ -1550,8 +2565,6 @@ local ReadingStatsTable = (function()
 
     local stats_db_path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
     local ROWS_PER_PAGE = 7
-    local SPEED_MIN_DURATION_SECONDS = 120
-    local SPEED_MIN_PAGES = 3
     local _current_page = 1
     -- Order of the days in the table and of the sessions in the window of a day: false = newest first, true =
     -- oldest first. Shared by both and kept while KOReader runs; two fingers up or down toggle it
@@ -1689,8 +2702,11 @@ local ReadingStatsTable = (function()
         return string.format("%.1f%%", value * 100)
     end
 
+    -- Stable pages per hour. No minimum of pages or time here: the statistics plugin only saves valid sessions
+    -- (MIN_TIME_VALID_SESSION and MIN_PAGES_VALID_SESSION, counted in screens), so every row already passed it.
+    -- Before, a second minimum of 3 STABLE pages and 120 s hid the speed of valid sessions of 1 or 2 stable pages
     local function formatSpeed(pages, seconds)
-        if not pages or pages < SPEED_MIN_PAGES or not seconds or seconds < SPEED_MIN_DURATION_SECONDS then
+        if not pages or pages <= 0 or not seconds or seconds <= 0 then
             return "-"
         end
         local pph = (pages * 3600) / seconds
@@ -2092,7 +3108,7 @@ local ReadingStatsTable = (function()
                 secs = secs + row.read_secs
             end
         end
-        if pages < SPEED_MIN_PAGES or secs < SPEED_MIN_DURATION_SECONDS then
+        if pages <= 0 or secs <= 0 then
             return nil
         end
         return (pages * 3600) / secs
@@ -2761,6 +3777,7 @@ local ReadingStatsTable = (function()
             VerticalSpan:new{ height = Size.padding.tiny or 2 },
             note_widget,
         }
+        local xh_button_w -- no x-height button (the window opens with a long press on the table)
 
         local header = buildTableHeader(self.fonts, self.layout)
         local rows, row_hits = buildTableRows(stats_data, self.fonts, self.layout)
@@ -2804,6 +3821,18 @@ local ReadingStatsTable = (function()
         end
 
         self._chart_hit = nil
+
+        -- The x-height button: the right end of the summary row
+        if xh_button_w then
+            local summary_top = rows_top - Size.padding.small + rows_frame:getSize().h
+            self._xh_hit = {
+                x_min = self.layout.full_width - self.layout.padding_h - xh_button_w - Size.padding.default,
+                y_min = summary_top,
+                y_max = summary_top + summary_frame:getSize().h,
+            }
+        else
+            self._xh_hit = nil
+        end
 
         if has_pagination then
             local sep_line = LineWidget:new{
@@ -2875,6 +3904,12 @@ local ReadingStatsTable = (function()
         UIManager:setDirty(self, function()
             return "ui", self.dimen
         end)
+    end
+
+    -- true when (x, y) is on the x-height button
+    function ReadingStatsTable:isXHeightButtonAt(x, y)
+        local h = self._xh_hit
+        return h and x >= h.x_min and y >= h.y_min and y < h.y_max or false
     end
 
     -- Day ("YYYY-MM-DD") of the table row at screen y, or nil
@@ -2960,7 +3995,8 @@ end)()
 function SessionBookMap:showTable(target_page)
     if not self.history_table then
         -- Always start on the first page of the table (it remembers the last page used otherwise)
-        local ok2, tbl = xpcall(function() return ReadingStatsTable:new{ ui = self.ui, start_page = 1, session = self.session } end,
+        local ok2, tbl = xpcall(function() return ReadingStatsTable:new{ ui = self.ui, start_page = 1, session = self.session,
+                                                      on_xheight = function() self:showXHeight() end } end,
             debug and debug.traceback or tostring)
         if not ok2 or not tbl then
             error(tbl or "ReadingStatsTable:new returned nothing", 0)
@@ -3783,6 +4819,12 @@ function PageDetailsDialog:onClose()
     return true
 end
 
+-- The typography window of this book (its sessions need the data of the other views)
+function SessionBookMap:showXHeight()
+    if not self:ensureMapReady() then return end
+    UIManager:show(TypoWindow:new{ map = self })
+end
+
 function SessionBookMap:showPageDetails(page)
     UIManager:show(PageDetailsDialog:new{ map = self, page = page })
 end
@@ -3796,8 +4838,13 @@ function SessionBookMap:onTap(_, ges)
             self:showTable(target)
             return true
         end
-        -- Tap on a day: its sessions, in a window over the table
         local tbl = self.history_table
+        -- The x-height button, under the table
+        if tbl and tbl:isXHeightButtonAt(ges.pos.x, ges.pos.y) then
+            self:showXHeight()
+            return true
+        end
+        -- Tap on a day: its sessions, in a window over the table
         local day = tbl and tbl:getDayAt(ges.pos.y)
         if day then
             tbl:showDaySessions(day, function()
@@ -3886,8 +4933,12 @@ function SessionBookMap:onTwoFingerSwipe(_, ges)
     return true
 end
 
--- Long press in the book map: one more chapter level (after the deepest, none)
+-- Long press in the table: the typography window. In the book map: one more chapter level (after the deepest, none)
 function SessionBookMap:onHold()
+    if self.view_mode == "table" then
+        self:showXHeight()
+        return true
+    end
     if self.view_mode == "map" and not self.view_widget then
         local depth = self.toc_depth + 1
         if depth > self.max_toc_depth then depth = 0 end

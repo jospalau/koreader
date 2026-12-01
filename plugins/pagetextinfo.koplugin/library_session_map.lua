@@ -40,6 +40,10 @@ Fonts
 In every view: swipe up or two fingers left = next page of the view, two fingers right = previous page.
 Swipe down, any multiswipe or the close button: close. Taps never change the view.
 
+Under each chart (months, speed, hours, fonts): the main finding in bold, a few points of analysis (against
+the last month or weeks, the trend over time, the parts of the day, how far a figure can be trusted...) and, in
+grey, how to read the chart.
+
 Usage: copy this file to the pagetextinfo plugin folder and add to main.lua, next to the other modules:
     require("library_session_map")(PageTextInfo)
 Then the file manager calls self.pagetextinfo:onShowLibrarySessionMap() (two fingers down).
@@ -127,6 +131,122 @@ local function accWpm(acc)
         return math.floor(acc.wpm_dur / acc.dur)
     end
     return 0
+end
+
+-- ===== Notes: the text under the charts =====
+-- A list of { kind, text }: "head" (bold, the main finding), "line" (a point, with a small square before it)
+-- or "muted" (how to read the chart, in grey). Long lines wrap. buildNotes() measures them (so the chart can
+-- leave room), paintNotes() draws them under a thin rule and frees them.
+
+local NOTE_GAP = Size.padding.small
+
+local function buildNotes(notes, width)
+    local faces = {
+        head = Font:getFace("smallinfofont", 15),
+        line = Font:getFace("smallinfofont", 13),
+        muted = Font:getFace("smallinfofont", 12),
+    }
+    local bullet = Screen:scaleBySize(5)
+    local indent = bullet + Size.padding.default
+    local items, h = {}, Size.padding.default + Size.line.thin + Size.padding.default
+    for _, n in ipairs(notes) do
+        local kind = n[1]
+        local ind = kind == "line" and indent or 0
+        local tb = TextBoxWidget:new{
+            text = n[2],
+            face = faces[kind],
+            bold = kind == "head",
+            fgcolor = kind == "muted" and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_BLACK,
+            width = width - ind,
+        }
+        local th = tb:getSize().h
+        table.insert(items, { tb = tb, kind = kind, indent = ind, h = th,
+                              line_h = TextWidget.getTextHeight("0", faces[kind]) })
+        h = h + th + NOTE_GAP
+        if kind == "head" then h = h + Size.padding.small end
+    end
+    return { items = items, h = h, bullet = bullet }
+end
+
+local function paintNotes(bb, block, x, y, width)
+    bb:paintRect(x, y + Size.padding.default, width, Size.line.thin, Blitbuffer.COLOR_LIGHT_GRAY)
+    local ty = y + Size.padding.default + Size.line.thin + Size.padding.default
+    for _, it in ipairs(block.items) do
+        if it.kind == "line" then
+            local b = block.bullet
+            bb:paintRect(x + 1, ty + math.floor((it.line_h - b) / 2), b, b, Blitbuffer.COLOR_DARK_GRAY)
+        end
+        it.tb:paintTo(bb, x + it.indent, ty)
+        it.tb:free()
+        ty = ty + it.h + NOTE_GAP
+        if it.kind == "head" then ty = ty + Size.padding.small end
+    end
+end
+
+-- ===== Figures for the notes =====
+
+-- Speed of a session and its weight: words / reading time when saved, else the wpm saved and the duration
+local function sessionSpeed(s)
+    if s.words and s.read_secs and s.read_secs > 0 and s.words > 0 then
+        return s.words * 60 / s.read_secs, s.read_secs
+    end
+    if s.wpm and s.wpm > 0 and s.duration and s.duration > 0 then
+        return s.wpm, s.duration
+    end
+end
+
+-- Weighted quantile (q in 0..1) of a list of { v, w }
+local function weightedQuantile(list, q)
+    if #list == 0 then return nil end
+    local sorted = {}
+    for i, e in ipairs(list) do sorted[i] = e end
+    table.sort(sorted, function(a, b) return a[1] < b[1] end)
+    local total = 0
+    for _, e in ipairs(sorted) do total = total + e[2] end
+    local acc = 0
+    for _, e in ipairs(sorted) do
+        acc = acc + e[2]
+        if acc >= q * total then return e[1] end
+    end
+    return sorted[#sorted][1]
+end
+
+-- Weighted line y = a + b x over a list of { x, y, w }: returns b and its standard error (nil with < 4 points)
+local function weightedSlope(list)
+    local n = #list
+    if n < 4 then return nil end
+    local sw, sx, sy = 0, 0, 0
+    for _, e in ipairs(list) do sw = sw + e[3]; sx = sx + e[1] * e[3]; sy = sy + e[2] * e[3] end
+    local mx, my = sx / sw, sy / sw
+    local sxx, sxy = 0, 0
+    for _, e in ipairs(list) do
+        local w = e[3] * n / sw
+        sxx = sxx + w * (e[1] - mx) ^ 2
+        sxy = sxy + w * (e[1] - mx) * (e[2] - my)
+    end
+    if sxx <= 0 then return nil end
+    local b = sxy / sxx
+    local rss = 0
+    for _, e in ipairs(list) do
+        local w = e[3] * n / sw
+        rss = rss + w * (e[2] - my - b * (e[1] - mx)) ^ 2
+    end
+    return b, math.sqrt(rss / (n - 2) / sxx)
+end
+
+-- "5% faster than" / "5% slower than" / "about the same as" (a against b)
+local function compareSpeed(a, b)
+    if not b or b <= 0 then return "" end
+    local d = (a - b) / b * 100
+    if math.abs(d) < 2 then return "about the same as" end
+    return string.format("%d%% %s than", math.floor(math.abs(d) + 0.5), d > 0 and "faster" or "slower")
+end
+
+-- Height of the notes (built and freed: for the views that need it before painting)
+local function notesHeight(notes, width)
+    local block = buildNotes(notes, width)
+    for _, it in ipairs(block.items) do it.tb:free() end
+    return block.h
 end
 
 -- Local midnight of a timestamp, and day index between 2 midnights (safe with DST changes)
@@ -762,12 +882,12 @@ end
 -- ===== Bars over time (months and weeks), shared by the Months and Speed views =====
 
 -- buckets: list (oldest first) of { label = , acc = , key = }
-local function paintBars(self, bb, x, y, buckets, value_of, max_value, tone_of, under_label, avg_value)
+local function paintBars(self, bb, x, y, buckets, value_of, max_value, tone_of, under_label, avg_value, notes_h)
     local face, th = self.face, self.text_h
     local cx0 = x + self.pad
     local cw = self.width - 2 * self.pad
     local cy0 = y + th + Size.padding.default
-    local ch = self.height - 7 * th - 6 * Size.padding.default
+    local ch = self.height - 2 * th - 3 * Size.padding.default - (notes_h or 0)
     local base = cy0 + ch
     local n = math.max(1, #buckets)
     local slot = cw / n
@@ -868,31 +988,13 @@ function LibraryMonths:paintTo(bb, x, y)
     for key = newest - self.nb + 1, newest do
         table.insert(buckets, { key = key, acc = self.months[key], label = keyLabel(key) })
     end
+    local W = self.width - 2 * self.pad
+    local notes = buildNotes(self:getNotes(), W)
     local ty = paintBars(self, bb, x, y, buckets,
         function(bk) return bk.acc and bk.acc.secs end, self.max_secs,
         function(bk) return toneColor(bk.acc.wpm, self.min_wpm, self.max_wpm) end,
-        function(bk) return string.format("%dh", math.floor(bk.acc.secs / 3600 + 0.5)) end)
-    local face, th = self.face, self.text_h
-    local function monthLine(key, name)
-        local acc = self.months[key]
-        if not acc then return string.format("%s: nothing read", name) end
-        local nb_books = 0
-        for _ in pairs(acc.books) do nb_books = nb_books + 1 end
-        return string.format("%s: %s · %d pages · %d wpm · %d %s", name, longDuration(acc.secs), acc.pages,
-            acc.wpm, nb_books, nb_books == 1 and "book" or "books")
-    end
-    local lines = {
-        monthLine(self.last_key, "This month"),
-        monthLine(self.last_key - 1, "Last month"),
-    }
-    if self.best_key then
-        table.insert(lines, string.format("Most read month: %s %d (%s)", MONTH_NAMES[self.best_key % 12 + 1],
-            math.floor(self.best_key / 12), shortDuration(self.months[self.best_key].secs)))
-    end
-    table.insert(lines, "Height: time read · tone: wpm (dark = faster)")
-    for i, line in ipairs(lines) do
-        paintText(bb, line, face, x + self.pad, ty + (i - 1) * (th + Size.padding.small), self.width - 2 * self.pad)
-    end
+        function(bk) return string.format("%dh", math.floor(bk.acc.secs / 3600 + 0.5)) end, nil, notes.h)
+    paintNotes(bb, notes, x + self.pad, ty - Size.padding.default, W)
 end
 
 -- ===== Speed: wpm per week =====
@@ -963,28 +1065,14 @@ function LibrarySpeed:paintTo(bb, x, y)
         prev_month = m
         table.insert(buckets, { key = w, acc = self.weeks[w], label = label })
     end
+    local W = self.width - 2 * self.pad
+    local notes = buildNotes(self:getNotes(), W)
     local ty = paintBars(self, bb, x, y, buckets,
         function(bk) return bk.acc and bk.acc.wpm end, self.top,
         function(bk) return toneColor(bk.acc.wpm, self.min_wpm, self.max_wpm) end,
         function(bk) return tostring(bk.acc.wpm) end,
-        data.total.wpm)
-    local face, th = self.face, self.text_h
-    local lines = {
-        string.format("Average: %d wpm (dashed line) · scale up to %d wpm", data.total.wpm, self.top),
-    }
-    local this = self.weeks[self.this_week]
-    if this and this.wpm > 0 then
-        table.insert(lines, string.format("This week: %d wpm in %s", this.wpm, shortDuration(this.secs)))
-    end
-    if self.best_week then
-        table.insert(lines, string.format("Fastest week: %s (%d wpm) · slowest: %s (%d wpm)",
-            os.date("%d/%m/%y", self.best_week), self.max_wpm,
-            os.date("%d/%m/%y", self.worst_week), self.min_wpm))
-    end
-    table.insert(lines, "One bar per week (from 10 min read) · tone: wpm (dark = faster)")
-    for i, line in ipairs(lines) do
-        paintText(bb, line, face, x + self.pad, ty + (i - 1) * (th + Size.padding.small), self.width - 2 * self.pad)
-    end
+        data.total.wpm, notes.h)
+    paintNotes(bb, notes, x + self.pad, ty - Size.padding.default, W)
 end
 
 -- ===== Hours: time read at each hour of the day, in all the books =====
@@ -1032,8 +1120,9 @@ function LibraryHours:paintTo(bb, x, y)
     local face, th = self.face, self.text_h
     local cx0 = x + self.pad
     local cw = self.width - 2 * self.pad
+    local notes = buildNotes(self:getNotes(), cw)
     local cy0 = y + th
-    local ch = self.height - 6 * th - 4 * Size.padding.default
+    local ch = self.height - 3 * th - 2 * Size.padding.default - notes.h
     local base = cy0 + ch
     local slot = cw / 24
     local gap = slot >= 6 and Screen:scaleBySize(2) or 0
@@ -1053,20 +1142,7 @@ function LibraryHours:paintTo(bb, x, y)
         end
     end
     bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
-    local ty = base + th + 2 * Size.padding.default
-    local lines = {}
-    if self.most then
-        table.insert(lines, string.format("You read the most at %d h (%s in total)", self.most,
-            shortDuration(self.hours[self.most].secs)))
-    end
-    if self.fastest then
-        table.insert(lines, string.format("Fastest at %d h: %d wpm · slowest at %d h: %d wpm",
-            self.fastest, self.max_wpm, self.slowest, self.min_wpm))
-    end
-    table.insert(lines, "Height: time read · tone: wpm (dark = faster)")
-    for i, line in ipairs(lines) do
-        paintText(bb, line, face, x + self.pad, ty + (i - 1) * (th + Size.padding.small), self.width - 2 * self.pad)
-    end
+    paintNotes(bb, notes, cx0, base + Size.line.thick + Size.padding.small + th, cw)
 end
 
 -- ===== Fonts: speed, time and pages with each font, in all the books =====
@@ -1115,7 +1191,8 @@ function LibraryFonts:init()
     table.sort(order, function(a, b) return a.wpm > b.wpm end)
     self.rows = order
     self.row_h = math.floor(self.text_h * 2.6)
-    self.rows_per_screen = math.max(1, math.floor((self.height - self.text_h) / self.row_h))
+    self.notes_h = notesHeight(self:getNotes(), self.width - 2 * self.pad)
+    self.rows_per_screen = math.max(1, math.floor((self.height - self.text_h - self.notes_h) / self.row_h))
     self.first = 1
 end
 
@@ -1160,6 +1237,251 @@ function LibraryFonts:paintTo(bb, x, y)
             bb:paintRect(x + self.pad, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
+    -- The notes, under the rows (always at the same height, whatever the screen of rows shown)
+    paintNotes(bb, buildNotes(self:getNotes(), W), x + self.pad,
+               y + Size.padding.small + self.rows_per_screen * self.row_h, W)
+end
+
+-- ===== The text under the Months view =====
+function LibraryMonths:getNotes()
+    local data = self.parent.data
+    local notes = {}
+    local function nbBooks(acc)
+        local n = 0
+        for _ in pairs(acc.books) do n = n + 1 end
+        return n
+    end
+    local this, last = self.months[self.last_key], self.months[self.last_key - 1]
+    -- This month, and against the last one
+    if this then
+        local head = string.format("This month: %s · %d pages · %d wpm · %d %s", shortDuration(this.secs), this.pages,
+            this.wpm, nbBooks(this), nbBooks(this) == 1 and "book" or "books")
+        table.insert(notes, { "head", head })
+        -- The same days of the last month, to compare a month in progress fairly
+        local day = tonumber(os.date("%d"))
+        if last then
+            local t = os.date("*t")
+            local from = os.time{ year = t.year, month = t.month - 1, day = 1, hour = 0 }
+            local to = os.time{ year = t.year, month = t.month - 1, day = day + 1, hour = 0 }
+            local same = 0
+            for _, s in ipairs(data.sessions) do
+                if s.start_time >= from and s.start_time < to then same = same + s.duration end
+            end
+            local txt = string.format("Last month: %s at %d wpm.", shortDuration(last.secs), last.wpm)
+            if same > 0 and day >= 5 then -- the first days of a month say little
+                local d = (this.secs - same) / same * 100
+                txt = txt .. string.format(" By day %d of it you had read %s: this month you are %s.", day,
+                    shortDuration(same), math.abs(d) < 5 and "at the same pace"
+                    or string.format("%d%% %s", math.floor(math.abs(d) + 0.5), d > 0 and "ahead" or "behind"))
+            end
+            table.insert(notes, { "line", txt })
+        end
+    else
+        table.insert(notes, { "head", "Nothing read this month yet" })
+    end
+    -- The average month and the most read one
+    local nb, secs = 0, 0
+    for _, acc in pairs(self.months) do nb = nb + 1; secs = secs + acc.secs end
+    if nb > 1 and self.best_key then
+        table.insert(notes, { "line", string.format("In the %d months with reading you read %s a month on average. The most: %s %d, with %s.",
+            nb, shortDuration(secs / nb), MONTH_NAMES[self.best_key % 12 + 1], math.floor(self.best_key / 12),
+            shortDuration(self.months[self.best_key].secs)) })
+    end
+    -- Speed month after month (months with 30 minutes or more)
+    local pts = {}
+    for key, acc in pairs(self.months) do
+        if acc.secs >= 1800 and acc.wpm > 0 then table.insert(pts, { key, acc.wpm, acc.secs }) end
+    end
+    local b, se = weightedSlope(pts)
+    if b then
+        if math.abs(b) > 2 * se then
+            table.insert(notes, { "line", string.format("Your speed %s month after month: %+.1f ± %.1f wpm a month. The books you read weigh on this too.",
+                b > 0 and "rises" or "drops", b, se) })
+        else
+            table.insert(notes, { "line", string.format("Your speed holds from month to month (%+.1f ± %.1f wpm a month, within the noise).", b, se) })
+        end
+    end
+    table.insert(notes, { "muted", "One bar per month: its height is the time read, its tone the wpm (dark = faster; months under 30 minutes do not set the scale). The number on top: hours read. Swipe up: earlier months." })
+    return notes
+end
+
+-- ===== The text under the Speed view =====
+function LibrarySpeed:getNotes()
+    local data = self.parent.data
+    local notes = {}
+    local avg = data.total.wpm
+    local list = {}
+    for _, s in ipairs(data.sessions) do
+        local v, w = sessionSpeed(s)
+        if v then table.insert(list, { v, w }) end
+    end
+    if #list == 0 or avg <= 0 then
+        return { { "muted", "No session has a speed saved yet." } }
+    end
+    table.insert(notes, { "head", string.format("%d wpm on average · half of your reading time between %d and %d wpm",
+        avg, math.floor(weightedQuantile(list, 0.25) + 0.5), math.floor(weightedQuantile(list, 0.75) + 0.5)) })
+    -- This week, and the last 4 weeks against the 4 before
+    local this = self.weeks[self.this_week]
+    local parts = {}
+    if this and this.wpm > 0 then
+        table.insert(parts, string.format("This week: %d wpm in %s, %s your average.", this.wpm,
+            shortDuration(this.secs), compareSpeed(this.wpm, avg)))
+    end
+    local function span(from_i, to_i)
+        local acc = newAcc()
+        for i = from_i, to_i do
+            local w = self.weeks[weeksBefore(self.this_week, i)]
+            if w then
+                acc.words = acc.words + w.words; acc.read_secs = acc.read_secs + w.read_secs
+                acc.wpm_dur = acc.wpm_dur + w.wpm_dur; acc.dur = acc.dur + w.dur; acc.secs = acc.secs + w.secs
+            end
+        end
+        return acc
+    end
+    local recent, before = span(0, 3), span(4, 7)
+    if recent.secs >= 1800 and before.secs >= 1800 then
+        local r, b = accWpm(recent), accWpm(before)
+        table.insert(parts, string.format("Last 4 weeks: %d wpm, %s the 4 before (%d wpm).", r, compareSpeed(r, b), b))
+    end
+    if #parts > 0 then table.insert(notes, { "line", table.concat(parts, " ") }) end
+    -- Week after week
+    local pts = {}
+    for w, acc in pairs(self.weeks) do
+        if acc.wpm > 0 then table.insert(pts, { w / (30.44 * 86400), acc.wpm, acc.secs }) end
+    end
+    local b, se = weightedSlope(pts)
+    if b then
+        if math.abs(b) > 2 * se then
+            table.insert(notes, { "line", string.format("Over time your speed %s: %+.1f ± %.1f wpm a month.",
+                b > 0 and "rises" or "drops", b, se) })
+        else
+            table.insert(notes, { "line", string.format("Over time your speed holds (%+.1f ± %.1f wpm a month, within the noise).", b, se) })
+        end
+    end
+    if self.best_week and self.worst_week and self.best_week ~= self.worst_week then
+        table.insert(notes, { "line", string.format("Fastest week: %s, %d wpm in %s · slowest: %s, %d wpm in %s.",
+            os.date("%d/%m/%y", self.best_week), self.max_wpm, shortDuration(self.weeks[self.best_week].secs),
+            os.date("%d/%m/%y", self.worst_week), self.min_wpm, shortDuration(self.weeks[self.worst_week].secs)) })
+    end
+    -- The book matters: fastest and slowest books (1 hour or more)
+    local fast, slow
+    for _, book in ipairs(data.book_list) do
+        if book.secs >= 3600 and book.wpm > 0 then
+            if not fast or book.wpm > fast.wpm then fast = book end
+            if not slow or book.wpm < slow.wpm then slow = book end
+        end
+    end
+    if fast and slow and fast ~= slow then
+        table.insert(notes, { "line", string.format("The book weighs a lot: %s at %d wpm, %s at %d wpm (books with 1 hour or more).",
+            fast.title, fast.wpm, slow.title, slow.wpm) })
+    end
+    table.insert(notes, { "muted", string.format("One bar per week (weeks with 10 minutes or more), its height the wpm, up to %d. Dashed: the average · tone: dark = faster. Swipe up: earlier weeks.", self.top) })
+    return notes
+end
+
+-- ===== The text under the Hours view =====
+local DAY_PARTS = {
+    { "night", 0, 5, "at night" }, { "morning", 6, 11, "in the morning" },
+    { "afternoon", 12, 17, "in the afternoon" }, { "evening", 18, 23, "in the evening" },
+}
+
+function LibraryHours:getNotes()
+    local data = self.parent.data
+    local notes = {}
+    if not self.most then
+        return { { "muted", "No reading saved yet." } }
+    end
+    local total = 0
+    for h = 0, 23 do total = total + self.hours[h].secs end
+    local most = self.hours[self.most]
+    table.insert(notes, { "head", string.format("You read the most at %d h: %s, %d%% of all your reading", self.most,
+        shortDuration(most.secs), math.floor(most.secs / math.max(1, total) * 100 + 0.5)) })
+    local parts, best = {}, nil
+    for _, dp in ipairs(DAY_PARTS) do
+        local acc = newAcc()
+        for h = dp[2], dp[3] do
+            local a = self.hours[h]
+            acc.secs = acc.secs + a.secs
+            acc.words = acc.words + a.words
+            acc.read_secs = acc.read_secs + a.read_secs
+            acc.wpm_dur = acc.wpm_dur + a.wpm_dur
+            acc.dur = acc.dur + a.dur
+        end
+        if acc.secs >= 60 then
+            local wpm = accWpm(acc)
+            table.insert(parts, string.format("%s %s (%d%%)%s", dp[1], shortDuration(acc.secs),
+                math.floor(acc.secs / math.max(1, total) * 100 + 0.5), wpm > 0 and string.format(" at %d wpm", wpm) or ""))
+            if acc.secs >= 1200 and wpm > 0 and (not best or wpm > best[2]) then best = { dp[4], wpm } end
+        end
+    end
+    if #parts > 0 then
+        local txt = table.concat(parts, " · ")
+        table.insert(notes, { "line", txt:sub(1, 1):upper() .. txt:sub(2) .. "." })
+    end
+    local avg = data.total.wpm
+    if best and avg > 0 then
+        table.insert(notes, { "line", string.format("You are fastest %s: %d wpm, %s your average of %d wpm.",
+            best[1], best[2], compareSpeed(best[2], avg), avg) })
+    end
+    if self.fastest and self.slowest and self.fastest ~= self.slowest then
+        local function hourTxt(h, wpm)
+            local secs = self.hours[h].secs
+            local t = string.format("%d h, %d wpm in %s", h, wpm, shortDuration(secs))
+            if secs < 1200 then t = t .. " (too little to trust)" end
+            return t
+        end
+        table.insert(notes, { "line", "Fastest hour: " .. hourTxt(self.fastest, self.max_wpm) ..
+            " · slowest: " .. hourTxt(self.slowest, self.min_wpm) .. "." })
+    end
+    table.insert(notes, { "muted", "One bar per hour of the day, all the books together: its height is the time read at that hour (sessions split by the hours they cover), its tone the wpm (dark = faster). Hours with less than 5 minutes do not count for speed." })
+    return notes
+end
+
+-- ===== The text under the Fonts view =====
+function LibraryFonts:getNotes()
+    local named, total = {}, 0
+    for _, acc in ipairs(self.rows) do
+        total = total + acc.secs
+        if acc.name ~= "—" then table.insert(named, acc) end
+    end
+    if #named == 0 then
+        return { { "muted", "No session has a font saved." } }
+    end
+    local notes = {}
+    local most = named[1]
+    for _, acc in ipairs(named) do if acc.secs > most.secs then most = acc end end
+    if #named == 1 then
+        table.insert(notes, { "head", string.format("Everything in %s: %s at %d wpm", most.name,
+            shortDuration(most.secs), most.wpm) })
+        table.insert(notes, { "line", "With one font there is nothing to compare." })
+    else
+        table.insert(notes, { "head", string.format("Mostly in %s: %s, %d%% of your time, at %d wpm in %d %s",
+            most.name, shortDuration(most.secs), math.floor(most.secs / math.max(1, total) * 100 + 0.5), most.wpm,
+            most.nb_books, most.nb_books == 1 and "book" or "books") })
+        local fast, slow = named[1], named[#named]
+        if fast.wpm > 0 and slow.wpm > 0 and fast ~= slow then
+            local d = (fast.wpm - slow.wpm) / fast.wpm * 100
+            table.insert(notes, { "line", string.format("Fastest: %s at %d wpm · slowest: %s at %d wpm (%s).",
+                fast.name, fast.wpm, slow.name, slow.wpm,
+                d < 2 and "practically the same" or string.format("%d%% slower", math.floor(d + 0.5))) })
+        end
+        local short, one_book = {}, {}
+        for _, acc in ipairs(named) do
+            if acc.secs < 1200 then table.insert(short, acc.name)
+            elseif acc.nb_books == 1 then table.insert(one_book, acc.name) end
+        end
+        if #short > 0 then
+            table.insert(notes, { "line", string.format("Less than 20 minutes in %s: too little to say much.",
+                table.concat(short, ", ")) })
+        end
+        if #one_book > 0 then
+            table.insert(notes, { "line", string.format("Only one book in %s: its speed is mostly that book's.",
+                table.concat(one_book, ", ")) })
+        end
+        table.insert(notes, { "line", "These are raw speeds over different books: a font used with easier books looks faster than it is. For a fair comparison, open a book's session map, long press on its table and go to Font (each font at the same place in the same book)." })
+    end
+    table.insert(notes, { "muted", "One row per font, the fastest first: the bar is its wpm (the fastest font = full width); under it, the time, pages, sessions and books read in it and their average legibility." })
+    return notes
 end
 
 -- ===== Header: the totals of the library as a row of tiles =====
