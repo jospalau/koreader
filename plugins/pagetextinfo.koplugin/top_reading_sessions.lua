@@ -1354,15 +1354,29 @@ local function loadSummaryData()
             -- reference pages, or saved before they existed). A session belongs to the period where it started.
             local t_pages = Perf.start()
             pcall(function()
-                local has_ref = false
+                local has_ref, has_ref_total = false, false
                 local info = conn:prepare("PRAGMA table_info(wpm_stat_data)")
                 local col = {}
                 while info:step(col) do
                     if tostring(col[2]) == "ref_pages" then has_ref = true end
+                    if tostring(col[2]) == "ref_total" then has_ref_total = true end
                 end
                 info:close()
+                -- The session in progress, read BEFORE insertDB() (see ShowLongestSessionsWindow.snapshotSession).
+                -- Only a snapshot taken today is used.
+                local snap = ShowLongestSessionsWindow.session_snap
+                if snap and os.date("%Y-%m-%d", snap.taken) ~= os.date("%Y-%m-%d", now) then snap = nil end
+                -- The saved sessions of the open book are put on the stable scale in use now, as the
+                -- sessions table does (a session saved with another ref_total has pages of another size)
+                local ref_expr = "ref_pages"
+                local scale = snap and (snap.now_ref_total or snap.ref_total)
+                if has_ref_total and snap and snap.book and scale and scale > 0 then
+                    ref_expr = string.format(
+                        "CASE WHEN id_book = %d AND ref_total > 0 AND ref_total <> %d THEN ref_pages * %d.0 / ref_total ELSE ref_pages END",
+                        snap.book, scale, scale)
+                end
                 local expr = has_ref
-                    and "CASE WHEN ref_pages IS NOT NULL THEN ref_pages ELSE COALESCE(total_pages, 0) END"
+                    and ("CASE WHEN ref_pages IS NOT NULL THEN " .. ref_expr .. " ELSE COALESCE(total_pages, 0) END")
                     or "COALESCE(total_pages, 0)"
                 local stmt = conn:prepare("SELECT COALESCE(SUM(" .. expr
                     .. "), 0) FROM wpm_stat_data WHERE start_time >= ? AND start_time <= ?")
@@ -1381,6 +1395,33 @@ local function loadSummaryData()
                     year      = pages(year_start, now),
                 }
                 stmt:close()
+
+                -- insertDB() does not save the session in progress while it is not valid (too few pages or
+                -- minutes), so it is not in wpm_stat_data: add its pages to today, as the sessions table does.
+                -- If a row of the book starts at or after the start of the session, insertDB() saved it: skip.
+                if snap and snap.book and snap.start then
+                    local q = conn:prepare("SELECT COUNT(*) FROM wpm_stat_data WHERE id_book = ? AND start_time >= ?")
+                    local row = q:bind(snap.book, snap.start):step()
+                    local stored = (tonumber(row[1]) or 0) > 0
+                    q:close()
+                    if not stored then
+                        local add = 0
+                        if snap.cur_ref then
+                            -- stable pages: as the plugin saves ref_pages, ref_end - ref_start (no +1)
+                            if snap.read_any and snap.start_ref then
+                                add = math.abs(snap.cur_ref - snap.start_ref)
+                            end
+                        else
+                            -- a book without reference pages: its screens, as the saved sessions without them
+                            add = snap.screens or 0
+                        end
+                        if add > 0 then
+                            for _i, k in ipairs({ "today", "week", "month", "year" }) do
+                                out.pages[k] = out.pages[k] + add
+                            end
+                        end
+                    end
+                end
             end)
             Perf.log("  loadSummaryData: pages", t_pages)
 
@@ -1435,6 +1476,45 @@ local function getSessionInfo()
         saved = rows and rows[1] or 0
     end
     return session, session + saved
+end
+
+-- The session in progress, read from the statistics plugin BEFORE insertDB() (the same snapshot as the sessions
+-- table, session_book_map.lua): insertDB() resets the volatile stats, and while the session is not valid it is not
+-- saved in wpm_stat_data, so read after it the pages of the session are lost. Kept in
+-- ShowLongestSessionsWindow.session_snap (no new top-level local: the file is at Lua's limit of 200).
+function ShowLongestSessionsWindow.snapshotSession(ui)
+    local stats = ui and ui.statistics
+    if not (stats and ui.document) then return nil end
+    local s = {
+        taken = os.time(),
+        book = tonumber(stats.id_curr_book),
+        start = tonumber(stats.start_current_period),
+        read_any = (tonumber(stats._total_pages) or 0) > 0,
+        screens = tonumber(stats._total_pages) or 0,
+        start_ref = tonumber(stats._session_start_ref or stats._pending_start_ref),
+    }
+    if stats.getCurrentRefPage then
+        local ok, r = pcall(stats.getCurrentRefPage, stats)
+        if ok then s.cur_ref = tonumber(r) end
+    end
+    -- reference total of the reader now (the scale of cur_ref / start_ref)
+    pcall(function() s.now_ref_total = tonumber(ui.pagemap:getLastPageLabel(true)) end)
+    if s.book then
+        -- start_current_period can be older than the last saved session (the book stayed open through a
+        -- suspend): what comes after the end of the last saved session of the book is the session in progress
+        local rows = queryAll(string.format(
+            "SELECT MAX(start_time + duration) FROM wpm_stat_data WHERE id_book = %d", s.book),
+            function(row) return tonumber(row[1]) or false end)
+        local last_end = rows and rows[1]
+        if last_end and (not s.start or last_end > s.start) then s.start = last_end end
+        -- reference total of the most recent saved session (used when the reader gives none); the column
+        -- may not exist: then the query fails and it stays nil
+        rows = queryAll(string.format(
+            "SELECT ref_total FROM wpm_stat_data WHERE id_book = %d AND ref_total > 0 ORDER BY start_time DESC LIMIT 1",
+            s.book), function(row) return tonumber(row[1]) or false end)
+        s.ref_total = rows and rows[1] or nil
+    end
+    return s
 end
 
 -- ── Cards ────────────────────────────────────────────────────────────────────
@@ -4472,6 +4552,8 @@ end
 function ShowLongestSessionsWindow:onClose()
     local frame_dimen = self[1] and self[1][1] and self[1][1].dimen
     UIManager:close(self, "ui", frame_dimen)
+    -- the snapshot of the session in progress only lives while the window is open
+    ShowLongestSessionsWindow.session_snap = nil
     -- Come back to where the window was opened from, if it says so (see
     -- PageTextInfo:showReadingSummary). Swiping between views does not come here.
     local back = ShowLongestSessionsWindow.on_close
@@ -4898,6 +4980,8 @@ return function(PageTextInfo)
     -- uses it to come back to the menu. Returns true if the window was shown.
     function PageTextInfo:showReadingSummary(on_close)
         Perf.open_t0 = Perf.start()
+        -- the session in progress BEFORE insertDB() (its pages are lost after it while it is not valid)
+        ShowLongestSessionsWindow.session_snap = ShowLongestSessionsWindow.snapshotSession(self.ui)
         -- save the session in progress first, so it is in the lists
         if self.ui and self.ui.statistics then
             self.ui.statistics:insertDB()
@@ -4916,6 +5000,8 @@ return function(PageTextInfo)
     function PageTextInfo:onShowLongestSessions()
         Perf.open_t0 = Perf.start()
         local t_total = Perf.open_t0
+        -- the session in progress BEFORE insertDB() (its pages are lost after it while it is not valid)
+        ShowLongestSessionsWindow.session_snap = ShowLongestSessionsWindow.snapshotSession(self.ui)
         -- save the session in progress first, so it is in the lists
         if self.ui and self.ui.statistics then
             local t_db = Perf.start()
@@ -4933,6 +5019,7 @@ return function(PageTextInfo)
     function FileManager:onShowLongestSessions()
         Perf.open_t0 = Perf.start()
         local t_total = Perf.open_t0
+        ShowLongestSessionsWindow.session_snap = nil   -- no book open: no session in progress
         showWindow()
         Perf.log("onShowLongestSessions TOTAL (sync, FM)", t_total)
         return true
