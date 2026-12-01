@@ -419,6 +419,9 @@ function DeviceListener:onSwapPageTurnButtons(side)
         end
     end
     Notification:notify(new_text)
+    if self.view then
+        self.view.footer:maybeUpdateFooter({ "page_turning_inverted" })
+    end
     return true
 end
 
@@ -491,9 +494,9 @@ function DeviceListener:onRequestPowerOff()
 end
 
 function DeviceListener:onFullRefresh()
-    if self.ui and self.ui.view then
-        self.ui:handleEvent(Event:new("UpdateFooter", self.ui.view.footer_visible))
-        if self.ui.view.topbar then self.ui.view.topbar:toggleBar() end
+    if self.view then
+        self.view.footer:maybeUpdateFooter()
+        if self.view.topbar then self.view.topbar:toggleBar() end
     end
     if not require("apps/reader/readerui").instance then
         require("apps/filemanager/filemanager").instance.file_chooser:refreshPath()
