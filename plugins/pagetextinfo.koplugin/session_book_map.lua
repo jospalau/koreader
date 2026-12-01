@@ -17,7 +17,8 @@ Grid (calendar-like)
 - One square per reference page. Its tone is the wpm of the session that read it:
   light grey = slowest session of the book, black = fastest one. Empty squares: not read.
 - Hatched: pages of the session in progress (not saved yet in wpm_stat_data).
-- Thick frame: current position. Thin bar in the gap before a square: start of a part (black, full height) or a chapter (grey, half height).
+- Thick frame: current position. Black bar on the left edge of a square: a part starts on that page (full
+  height) or a chapter (half height, at the top).
 - Rows of 10 pages when possible. Swipe up: next screen if the book does not fit in one (after the last, the first).
 
 Map (like the KOReader book map)
@@ -49,7 +50,9 @@ Hours
 Fonts
 - One row per font, the fastest first: wpm bar, time, pages, sessions and average legibility.
 
-Grid and map: tap on a page to see the sessions that read it (date, time, pages, wpm, font...).
+Grid and map: tap on a page to see a card with where it is (part, chapter, section, page of the chapter) and the
+sessions that read it (date, time, pages, wpm, font...), with buttons to go to that page or to the chapter start.
+Chapters are put on the stable pages with the reader's page map (the page where each one really starts).
 In every view: swipe up or two fingers left = next screen (next table page...), two fingers right =
 previous screen. Swipe down, any multiswipe or the close button: close.
 
@@ -63,6 +66,15 @@ Then onTwoFingerSwipe in main.lua calls self:onShowSessionBookMap() for the two 
 
 local Blitbuffer = require("ffi/blitbuffer")
 local BookMapWidget = require("ui/widget/bookmapwidget")
+local ButtonTable = require("ui/widget/buttontable")
+local CenterContainer = require("ui/widget/container/centercontainer")
+local Event = require("ui/event")
+local HorizontalGroup = require("ui/widget/horizontalgroup")
+local HorizontalSpan = require("ui/widget/horizontalspan")
+local LeftContainer = require("ui/widget/container/leftcontainer")
+local LineWidget = require("ui/widget/linewidget")
+local RightContainer = require("ui/widget/container/rightcontainer")
+local VerticalSpan = require("ui/widget/verticalspan")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Font = require("ui/font")
@@ -87,18 +99,18 @@ local Screen = Device.screen
 local BookMapRow = BookMapWidget.BookMapRow
 
 -- ===== Debug timing =====
--- true: print (stdout, so also crash.log) how long each step of opening the map takes:
+-- true: log (logger.dbg, crash.log with debug logging on) how long each step of opening the map takes:
 -- the data check, the table (save of the session, queries, layout) and the other views (TOC, header...)
 local DEBUG_TIMES = false
 
 local UITime = require("ui/time")
 
--- Starts a timer; call the returned function with a label to print the ms since the start
+-- Starts a timer; call the returned function with a label to log the ms since the start
 local function debugTimer()
     if not DEBUG_TIMES then return function() end end
     local start = UITime.now()
     return function(label)
-        print(string.format("SessionBookMap: %s %.1f ms", label, UITime.to_ms(UITime.since(start))))
+        logger.dbg(string.format("SessionBookMap: %s %.1f ms", label, UITime.to_ms(UITime.since(start))))
     end
 end
 
@@ -121,6 +133,69 @@ local function layoutToRef(page, nb_pages, ref_total)
     first = math.max(1, math.min(first, ref_total))
     last = math.max(1, math.min(last, ref_total))
     return first, last
+end
+
+-- Stable (reference) page label where a TOC item starts, as the reader numbers them (the same numbers as
+-- ref_start / ref_end), or nil when the book has no page map or the label is not a number (roman numerals
+-- of the front matter...). Before, the chapters were put on the stable pages in proportion to the layout
+-- pages (layoutToRef), but stable pages count characters and layout pages screens, so they are not
+-- proportional: chapters came out several pages off, and more so the shorter they were.
+local function tocItemStableLabel(ui, item, offset)
+    if not (ui and ui.pagemap and ui.document) then return nil end
+    local label
+    -- The label the reader shows on the chapter's first screen. When a screen has the end of one stable page
+    -- and the start of the next, KOReader shows the LAST one (getPageMapCurrentPageLabel, getPageLastLabel),
+    -- and the statistics plugin saves the sessions and the position with that same label (getCurrentRefPage).
+    pcall(function()
+        if item.page and ui.pagemap.getPageLastLabel then
+            label = tonumber((ui.pagemap:getPageLastLabel(item.page)))
+        end
+    end)
+    if not label then
+        pcall(function()
+            local xp = item.xpointer
+            if not xp and item.page and ui.document.getPageXPointer then
+                xp = ui.document:getPageXPointer(item.page)
+            end
+            if xp then label = tonumber(ui.pagemap:getXPointerPageLabel(xp, true)) end
+        end)
+    end
+    if label then label = label + (offset or 0) end
+    return label
+end
+
+-- The sessions (ref_start, ref_end) and the current position use the numbers of the statistics plugin
+-- (getCurrentRefPage); the chapters use the labels of the page map. If the plugin counts the pages another way
+-- (their position in the page map instead of their label, front matter in roman numerals...), both are off by
+-- a constant: it is measured here at the current position (the plugin's number minus the page map label of
+-- the same place) and added to every chapter, so chapters and sessions use the same numbers.
+local function refLabelOffset(ui)
+    local offset = 0
+    pcall(function()
+        local stats = ui and ui.statistics
+        if not (stats and stats.getCurrentRefPage and ui.pagemap) then return end
+        local plugin_ref = tonumber(stats:getCurrentRefPage())
+        local label = tonumber(ui.pagemap:getCurrentPageLabel(true))
+        if plugin_ref and label then offset = plugin_ref - label end
+    end)
+    -- A difference of one page is not a different numbering: the screen shows the end of one stable page and
+    -- the start of the next, and the plugin and the page map each take a different one of the two. A real difference in numbering (index instead of label, roman front matter) is several pages.
+    if math.abs(offset) <= 1 then offset = 0 end
+    return offset
+end
+
+-- debug: logs every chapter with logger.dbg ([SBM-TOC]): layout page, page map label, plugin offset and the
+-- stable page used. On together with DEBUG_TIMES
+local DEBUG_TOC = DEBUG_TIMES
+
+-- Pages of a TOC never go back: an item that falls before the previous one (a label that could not be
+-- read, numbering that restarts) is put on the previous one, so the chapter spans never get reversed
+local function makeMonotonic(toc)
+    local prev = 1
+    for _, item in ipairs(toc) do
+        if item.page < prev then item.page = prev end
+        prev = item.page
+    end
 end
 
 -- ===== Chapter cache =====
@@ -165,26 +240,31 @@ function TocCache.save(ui, fill, only_if_changed)
         local nb_pages = ui.document:getPageCount()
         if not nb_pages or nb_pages <= 0 then return end
         local items = {}
+        local ref_total
+        pcall(function() ref_total = tonumber(ui.pagemap:getLastPageLabel(true)) end)
+        local offset = refLabelOffset(ui)
         for _, item in ipairs(ui.toc.toc or {}) do
             if item.page and item.depth then
                 table.insert(items, {
                     title = ui.toc:cleanUpTocTitle(item.title, true),
                     pos = (item.page - 1) / nb_pages,
                     depth = item.depth,
+                    -- the real stable page where it starts (pos is only the fallback)
+                    ref = ref_total and tocItemStableLabel(ui, item, offset) or nil,
                 })
             end
         end
-        local entry = { items = items, depth = ui.toc.toc_depth or 0, saved = os.time() }
+        local entry = { items = items, depth = ui.toc.toc_depth or 0, saved = os.time(), ref_total = ref_total }
         local st = TocCache.open()
         local md5 = ui.doc_settings and ui.doc_settings:readSetting("partial_md5_checksum")
         local id = ui.statistics and ui.statistics.id_curr_book
         if only_if_changed then
             local old = TocCache.get(md5, id)
-            if old and old.depth == entry.depth and #old.items == #items then
+            if old and old.depth == entry.depth and old.ref_total == entry.ref_total and #old.items == #items then
                 local same = true
                 for i, item in ipairs(items) do
                     local o = old.items[i]
-                    if not o or o.title ~= item.title or o.depth ~= item.depth
+                    if not o or o.title ~= item.title or o.depth ~= item.depth or o.ref ~= item.ref
                        or math.abs((tonumber(o.pos) or -1) - item.pos) > 1e-6 then
                         same = false
                         break
@@ -506,18 +586,15 @@ function SessionGrid:paintTo(bb, x, y)
                 bb:hatchRect(cx, cy, s, s, stripe, Blitbuffer.COLOR_BLACK)
             end
             if self.chapter_start[page] then
-                -- Chapter start: a thin bar in the white gap before the square, so it can be seen
-                -- whatever the tone of the squares around it, without standing out too much.
-                -- First TOC level (parts): black, as tall as the square. Second level (chapters):
-                -- dark grey, half the height of the square, at its top.
+                -- Chapter start: a black bar on the left edge INSIDE the square of the page where it starts
+                -- (in the gap between two squares it looked like it belonged to the one before or after),
+                -- with a white line next to it so it stands out on dark squares too.
+                -- First TOC level (parts): as tall as the square. Second level (chapters): half, at its top.
                 local level = self.chapter_start[page]
-                local bw = math.max(2, self.gap - 1)
-                local bx = cx - math.floor((self.gap + bw) / 2)
-                if level == 1 then
-                    bb:paintRect(bx, cy, bw, s, Blitbuffer.COLOR_BLACK)
-                else
-                    bb:paintRect(bx, cy, bw, math.ceil(s / 2), Blitbuffer.COLOR_DARK_GRAY)
-                end
+                local bw = math.max(2, math.floor(s / 6))
+                local bh = (level == 1) and s or math.ceil(s / 2)
+                bb:paintRect(cx, cy, bw, bh, Blitbuffer.COLOR_BLACK)
+                bb:paintRect(cx + bw, cy, math.max(1, math.floor(bw / 2)), bh, Blitbuffer.COLOR_WHITE)
             end
             if page == p.cur_ref_page then
                 -- Current position: a thick frame around the square
@@ -2761,10 +2838,10 @@ function SessionBookMap:paintTo(bb, x, y)
     if not DEBUG_TIMES then return InputContainer.paintTo(self, bb, x, y) end
     local start = UITime.now()
     InputContainer.paintTo(self, bb, x, y)
-    print(string.format("SessionBookMap: paint (%s) %.1f ms", self.view_mode,
+    logger.dbg(string.format("SessionBookMap: paint (%s) %.1f ms", self.view_mode,
         UITime.to_ms(UITime.since(start))))
     if self._show_start then
-        print(string.format("SessionBookMap: from show() to the end of the first paint %.1f ms",
+        logger.dbg(string.format("SessionBookMap: from show() to the end of the first paint %.1f ms",
             UITime.to_ms(UITime.since(self._show_start))))
         self._show_start = nil
     end
@@ -2854,18 +2931,31 @@ function SessionBookMap:prepareData()
         -- Chapters: the ones the reader saved for this book (nothing if it was never opened since)
         self.toc = {}
         local seq = {}
+        local cache_total = self.cached_toc and tonumber(self.cached_toc.ref_total)
         for _, item in ipairs(self.cached_toc and self.cached_toc.items or {}) do
             local pos = tonumber(item.pos)
             if pos and item.depth then
                 seq[item.depth] = (seq[item.depth] or 0) + 1
+                -- the stable page saved by the reader; the share of the book only for old entries
+                local page
+                local ref = tonumber(item.ref)
+                if ref and cache_total and cache_total > 0 then
+                    page = ref
+                    if cache_total ~= ref_total then
+                        page = math.floor((ref - 1) * ref_total / cache_total) + 1
+                    end
+                else
+                    page = math.floor(pos * ref_total) + 1
+                end
                 table.insert(self.toc, {
                     title = item.title or "",
-                    page = math.max(1, math.min(ref_total, math.floor(pos * ref_total) + 1)),
+                    page = math.max(1, math.min(ref_total, page)),
                     depth = item.depth,
                     seq_in_level = seq[item.depth],
                 })
             end
         end
+        makeMonotonic(self.toc)
         return
     end
 
@@ -2932,18 +3022,34 @@ function SessionBookMap:prepareData()
     self.ui.toc:fillToc()
     self.toc = {}
     local seq = {}
+    local offset = refLabelOffset(self.ui)
+    if DEBUG_TOC then
+        local cur_label
+        pcall(function() cur_label = self.ui.pagemap:getCurrentPageLabel(true) end)
+        logger.dbg(string.format("SessionBookMap: [SBM-TOC] ref_total %s, plugin page %s, page map label %s, offset %d, layout page %s/%s",
+            tostring(ref_total), tostring(sess.cur_ref), tostring(cur_label), offset,
+            tostring(self.ui:getCurrentPage()), tostring(nb_pages)))
+    end
     for _, item in ipairs(self.ui.toc.toc or {}) do
         if item.page and item.depth then
-            local ref = (layoutToRef(item.page, nb_pages, ref_total))
+            -- the stable page where the chapter really starts (page map), the proportion only without it
+            local label = tocItemStableLabel(self.ui, item, offset)
+            local ref = stableRef(label) or (layoutToRef(item.page, nb_pages, ref_total))
+            if DEBUG_TOC then
+                logger.dbg(string.format("SessionBookMap: [SBM-TOC] d%d layout %d label %s -> ref %d  %s", item.depth, item.page,
+                    tostring(label), ref, tostring(item.title)))
+            end
             seq[item.depth] = (seq[item.depth] or 0) + 1
             table.insert(self.toc, {
                 title = self.ui.toc:cleanUpTocTitle(item.title, true),
                 page = ref,
                 depth = item.depth,
                 seq_in_level = seq[item.depth],
+                layout_page = item.page, -- to go to the start of the chapter exactly
             })
         end
     end
+    makeMonotonic(self.toc)
 end
 
 -- The tiles of the header: sessions, time, wpm, how much of the book is read, and the session in
@@ -3113,48 +3219,355 @@ function SessionBookMap:getRowAtScreenY(y)
 end
 
 -- ===== Page details =====
+-- A card over the map: the page and where it is in the book (the whole book as a bar, the chapter shaded, the
+-- page as a mark), the chapters it belongs to (part › chapter › section), how far into its chapter it is, the
+-- sessions that read it (newest first, with a wpm bar), and buttons to go to the page or to the start of its
+-- chapter in the book.
+
+local MAX_DETAIL_SESSIONS = 5
+
+-- Thin bar of the whole book: the chapter shaded, the read pages dark, the page as a tall mark
+local PositionBar = Widget:extend{
+    width = 0,
+    height = 0,
+    total = 1,
+    page = 1,
+    span_first = nil, -- chapter of the page (shaded)
+    span_last = nil,
+}
+
+function PositionBar:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+end
+
+function PositionBar:getSize()
+    return self.dimen
+end
+
+function PositionBar:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local track_h = math.max(4, math.floor(self.height / 2))
+    local ty = y + math.floor((self.height - track_h) / 2)
+    local function xOf(p) return x + math.floor((p - 1) * self.width / self.total) end
+    bb:paintRoundedRect(x, ty, self.width, track_h, Blitbuffer.Color8(0xE6), math.floor(track_h / 2))
+    if self.span_first and self.span_last then
+        local sx = xOf(self.span_first)
+        local sw = math.max(2, xOf(self.span_last + 1) - sx)
+        bb:paintRect(sx, ty, sw, track_h, Blitbuffer.Color8(0x99))
+    end
+    local mw = math.max(3, Screen:scaleBySize(3))
+    local mx = math.max(x, math.min(x + self.width - mw, xOf(self.page) - math.floor(mw / 2)))
+    bb:paintRect(mx, y, mw, self.height, Blitbuffer.COLOR_BLACK)
+end
+
+-- wpm bar of a session: the fastest session of the book = the whole width
+local WpmBar = Widget:extend{
+    width = 0,
+    height = 0,
+    ratio = 0,
+    hatched = false,
+}
+
+function WpmBar:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+end
+
+function WpmBar:getSize()
+    return self.dimen
+end
+
+function WpmBar:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local r = math.floor(self.height / 2)
+    bb:paintRoundedRect(x, y, self.width, self.height, Blitbuffer.Color8(0xE6), r)
+    local w = math.floor(self.width * math.max(0, math.min(1, self.ratio)))
+    if w > 0 then
+        w = math.max(w, self.height)
+        if self.hatched then
+            bb:hatchRect(x, y, w, self.height, math.max(1, math.floor(self.height / 3)), Blitbuffer.COLOR_BLACK)
+        else
+            bb:paintRoundedRect(x, y, w, self.height, Blitbuffer.COLOR_DARK_GRAY, r)
+        end
+    end
+end
+
+-- The chapters a page belongs to, from the top level down: { item, ... } (each item of self.toc), and for the
+-- innermost one, the page where it ends (the page before the next item of its level or a higher one)
+function SessionBookMap:getPageChapters(page)
+    local crumbs, deepest = {}, 0
+    local last_idx
+    for i, item in ipairs(self.toc or {}) do
+        if item.page > page then break end
+        crumbs[item.depth] = item
+        for d = item.depth + 1, deepest do crumbs[d] = nil end
+        deepest = item.depth
+        last_idx = i
+    end
+    local list = {}
+    for d = 1, deepest do
+        if crumbs[d] then table.insert(list, crumbs[d]) end
+    end
+    local inner = list[#list]
+    local inner_end = self.ref_total
+    if inner and last_idx then
+        for i = last_idx + 1, #self.toc do
+            local item = self.toc[i]
+            if item.depth <= inner.depth and item.page > inner.page then
+                inner_end = math.max(inner.page, item.page - 1)
+                break
+            end
+        end
+    end
+    return list, inner, inner_end
+end
+
+-- Goes to a stable page (on the scale of the map) in the book: closes the map first. The reader's page map gives
+-- the layout page of the label; without it, the same proportion as the map uses
+function SessionBookMap:goToRefPage(ref)
+    local ui = self.ui
+    if not (ui and ui.document) then return end
+    local now_total
+    pcall(function() now_total = tonumber(ui.pagemap:getLastPageLabel(true)) end)
+    local label = ref
+    if now_total and now_total > 0 and now_total ~= self.ref_total then
+        label = math.floor((ref - 1) * now_total / self.ref_total) + 1
+    end
+    -- The screen where that stable page starts (KOReader's page map: label -> rendered page)
+    local number
+    if ui.pagemap and ui.pagemap.getPageLabelProps then
+        pcall(function()
+            local _idx, rendered = ui.pagemap:getPageLabelProps(tostring(label))
+            number = tonumber(rendered)
+        end)
+    end
+    if not number then
+        local nb = ui.document:getPageCount()
+        number = math.max(1, math.min(nb, math.floor((ref - 1) * nb / self.ref_total) + 1))
+    end
+    self:goToLayoutPage(number)
+end
+
+function SessionBookMap:goToLayoutPage(number)
+    local ui = self.ui
+    self:onClose()
+    -- so the Back of the reader comes back here
+    pcall(function() ui.link:addCurrentLocationToStack() end)
+    ui:handleEvent(Event:new("GotoPage", number))
+end
+
+local PageDetailsDialog = InputContainer:extend{
+    modal = true,
+    map = nil,  -- the SessionBookMap
+    page = nil, -- stable page, on the scale of the map
+}
+
+function PageDetailsDialog:init()
+    local map, page = self.map, self.page
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local w = math.floor(math.min(sw, sh) * 0.9)
+    local pad = Size.padding.large
+    local border = Size.border.window
+    local inner = w - 2 * (pad + border)
+
+    local f_title = Font:getFace("cfont", 26)
+    local f_sub = Font:getFace("cfont", 16)
+    local f_head = Font:getFace("cfont", 17)
+    local f_text = Font:getFace("smallinfofont", 16)
+    local f_small = Font:getFace("smallinfofont", 14)
+    local MUTED = Blitbuffer.COLOR_DARK_GRAY
+
+    local vg = VerticalGroup:new{ align = "left" }
+    local function add(widget) vg[#vg + 1] = widget end
+    local function space(h) add(VerticalSpan:new{ width = h }) end
+    local function rule(color, h)
+        add(LineWidget:new{ background = color or Blitbuffer.COLOR_LIGHT_GRAY,
+                            dimen = Geom:new{ w = inner, h = h or Size.line.thin } })
+    end
+    -- a line with something on the left and something on the right
+    local function sides(left, right)
+        local rw = right and right:getSize().w or 0
+        local h = math.max(left:getSize().h, right and right:getSize().h or 0)
+        local hg = HorizontalGroup:new{ align = "center",
+            LeftContainer:new{ dimen = Geom:new{ w = inner - rw, h = h }, left } }
+        if right then hg[2] = RightContainer:new{ dimen = Geom:new{ w = rw, h = h }, right } end
+        return hg
+    end
+
+    -- Header: "Page 123" and "of 456 · 27%"
+    local pct = math.floor(page * 100 / map.ref_total + 0.5)
+    add(sides(
+        TextWidget:new{ text = string.format("Page %d", page), face = f_title, bold = true },
+        TextWidget:new{ text = string.format("of %d  ·  %d%%", map.ref_total, pct), face = f_sub, fgcolor = MUTED }))
+    space(Size.padding.default)
+
+    -- Chapters
+    local chapters, inner_ch, inner_end = map:getPageChapters(page)
+    add(PositionBar:new{
+        width = inner, height = Screen:scaleBySize(12), total = map.ref_total, page = page,
+        span_first = inner_ch and inner_ch.page, span_last = inner_ch and inner_end,
+    })
+    space(Size.padding.large)
+    if #chapters > 0 then
+        local indent = Screen:scaleBySize(14)
+        for i, item in ipairs(chapters) do
+            local is_inner = (i == #chapters)
+            local text = (item.title ~= "" and item.title) or "–"
+            local lead = (i - 1) * indent
+            add(HorizontalGroup:new{
+                HorizontalSpan:new{ width = lead },
+                TextBoxWidget:new{
+                    text = (i > 1 and "\xE2\x80\xBA " or "") .. text,
+                    face = is_inner and f_head or f_text,
+                    bold = is_inner,
+                    fgcolor = is_inner and Blitbuffer.COLOR_BLACK or MUTED,
+                    width = inner - lead,
+                },
+            })
+            if i < #chapters then space(Size.padding.small) end
+        end
+        if inner_ch then
+            local len = inner_end - inner_ch.page + 1
+            local at = page - inner_ch.page + 1
+            space(Size.padding.small)
+            add(TextWidget:new{
+                text = string.format("Page %d of %d of this chapter  ·  pages %d–%d", at, len, inner_ch.page, inner_end),
+                face = f_small, fgcolor = MUTED, max_width = inner,
+            })
+        end
+        space(Size.padding.large)
+    end
+
+    -- Sessions that read the page, newest first
+    local sessions = {}
+    for i = #map.data.sessions, 1, -1 do
+        local s = map.data.sessions[i]
+        if page >= s.first_page and page <= s.last_page then table.insert(sessions, s) end
+    end
+    local current = map.current_pages[page]
+    local nb = #sessions + (current and 1 or 0)
+    rule(Blitbuffer.COLOR_BLACK, Size.line.medium)
+    space(Size.padding.default)
+    add(TextWidget:new{
+        text = nb == 0 and "Not read yet" or (nb == 1 and "Read in 1 session" or string.format("Read in %d sessions", nb)),
+        face = f_head, bold = true, fgcolor = nb == 0 and MUTED or Blitbuffer.COLOR_BLACK, max_width = inner,
+    })
+
+    local max_wpm = math.max(map.max_wpm or 0, map.session_wpm or 0, 1)
+    local bar_h = Screen:scaleBySize(6)
+    local function sessionBlock(title, wpm, details, hatched)
+        space(Size.padding.default)
+        rule()
+        space(Size.padding.default)
+        add(sides(
+            TextWidget:new{ text = title, face = f_text, bold = true, max_width = math.floor(inner * 0.7) },
+            TextWidget:new{ text = (wpm and wpm > 0) and string.format("%d wpm", wpm) or "– wpm", face = f_text, bold = true }))
+        space(Size.padding.small)
+        add(TextBoxWidget:new{ text = details, face = f_small, fgcolor = MUTED, width = inner })
+        space(Size.padding.small)
+        add(WpmBar:new{ width = inner, height = bar_h, ratio = (wpm or 0) / max_wpm, hatched = hatched })
+    end
+    if current then
+        local d = { "In progress" }
+        local sess = map.session
+        if sess and sess.duration and sess.duration > 0 then table.insert(d, formatDuration(sess.duration)) end
+        if map.nb_current > 0 then table.insert(d, string.format("%d pages so far", map.nb_current)) end
+        sessionBlock("Now · this session", map.session_wpm, table.concat(d, "  ·  "), true)
+    end
+    for i, s in ipairs(sessions) do
+        if i > MAX_DETAIL_SESSIONS then break end
+        local d = {
+            s.first_page == s.last_page and string.format("page %d", s.first_page)
+                or string.format("pages %d–%d (%d)", s.first_page, s.last_page, s.last_page - s.first_page + 1),
+            formatDuration(s.duration),
+        }
+        if s.font_name and s.font_name ~= "" then table.insert(d, s.font_name) end
+        if s.legibility then table.insert(d, "legibility " .. s.legibility) end
+        sessionBlock(os.date("%a %d %b %Y  ·  %H:%M", s.start_time), s.wpm, table.concat(d, "  ·  "), false)
+    end
+    if #sessions > MAX_DETAIL_SESSIONS then
+        space(Size.padding.default)
+        add(TextWidget:new{
+            text = string.format("+ %d earlier sessions", #sessions - MAX_DETAIL_SESSIONS),
+            face = f_small, fgcolor = MUTED, max_width = inner,
+        })
+    end
+
+    -- Buttons: close, start of the chapter, go to the page (only with the book open)
+    local row = { { text = "Close", callback = function() self:onClose() end } }
+    if map.ui.document then
+        if inner_ch and inner_ch.layout_page and inner_ch.page < page then
+            table.insert(row, {
+                text = "Chapter start",
+                callback = function()
+                    self:onClose()
+                    map:goToLayoutPage(inner_ch.layout_page)
+                end,
+            })
+        end
+        table.insert(row, {
+            text = string.format("Go to page %d", page),
+            is_enter_default = true,
+            callback = function()
+                self:onClose()
+                map:goToRefPage(page)
+            end,
+        })
+    end
+    local buttons = ButtonTable:new{ width = inner, buttons = { row }, zero_sep = true, show_parent = self }
+
+    -- The content scrolls when it does not fit (the buttons always stay)
+    local max_h = math.floor(sh * 0.85) - 2 * (pad + border) - buttons:getSize().h - Size.padding.large
+    local body = vg
+    if vg:getSize().h > max_h then
+        body = ScrollableContainer:new{
+            dimen = Geom:new{ w = inner, h = max_h },
+            show_parent = self,
+            vg,
+        }
+    end
+    self.frame = FrameContainer:new{
+        radius = Size.radius.window,
+        bordersize = border,
+        padding = pad,
+        margin = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        VerticalGroup:new{
+            align = "left",
+            body,
+            VerticalSpan:new{ width = Size.padding.large },
+            buttons,
+        },
+    }
+    self.dimen = Geom:new{ x = 0, y = 0, w = sw, h = sh }
+    self[1] = CenterContainer:new{ dimen = self.dimen, self.frame }
+    if Device:isTouchDevice() then
+        self.ges_events.TapClose = { GestureRange:new{ ges = "tap", range = self.dimen } }
+    end
+    if Device:hasKeys() then
+        self.key_events.Close = { { Device.input.group.Back } }
+    end
+end
+
+function PageDetailsDialog:onShow()
+    UIManager:setDirty(self, function() return "ui", self.frame.dimen end)
+    return true
+end
+
+-- A tap outside the card closes it (the buttons get their taps first)
+function PageDetailsDialog:onTapClose(_, ges)
+    if ges.pos:notIntersectWith(self.frame.dimen) then
+        self:onClose()
+    end
+    return true
+end
+
+function PageDetailsDialog:onClose()
+    UIManager:close(self, "ui", self.frame.dimen)
+    return true
+end
 
 function SessionBookMap:showPageDetails(page)
-    local lines = {}
-    local chapter
-    for _, item in ipairs(self.toc) do
-        if item.page <= page then chapter = item.title else break end
-    end
-    table.insert(lines, string.format("Page %d of %d", page, self.ref_total))
-    if chapter and chapter ~= "" then
-        table.insert(lines, chapter)
-    end
-    table.insert(lines, "")
-    local found = false
-    for _, s in ipairs(self.data.sessions) do
-        if page >= s.first_page and page <= s.last_page then
-            found = true
-            local line = string.format("%s · %s\n   pages %d–%d (%d) · %d wpm",
-                os.date("%d/%m/%y %H:%M", s.start_time),
-                formatDuration(s.duration),
-                s.first_page, s.last_page, s.last_page - s.first_page + 1,
-                s.wpm)
-            local extra = {}
-            if s.font_name and s.font_name ~= "" then table.insert(extra, s.font_name) end
-            if s.legibility then table.insert(extra, "legibility " .. s.legibility) end
-            if #extra > 0 then
-                line = line .. " · " .. table.concat(extra, " · ")
-            end
-            table.insert(lines, line)
-        end
-    end
-    if self.current_pages[page] then
-        found = true
-        local line = "Current session"
-        if self.session_wpm and self.session_wpm > 0 then
-            line = line .. string.format(" · %d wpm", self.session_wpm)
-        end
-        table.insert(lines, line)
-    end
-    if not found then
-        table.insert(lines, "Not read")
-    end
-    UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n") })
+    UIManager:show(PageDetailsDialog:new{ map = self, page = page })
 end
 
 -- ===== Gestures =====
