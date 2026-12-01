@@ -307,8 +307,17 @@ local function readBarOptions()
     if not ok or type(opts) ~= "table" then return end
     for __, section in ipairs(opts) do
         for __, o in ipairs(section.options or {}) do
-            local values = o.values or o.args
-            if type(values) == "table" and #values > 0 then
+            -- only the two options used here: the others (margins...) can have tables as values, and formatting
+            -- those as numbers raised an error that broke the menu
+            local wanted = o.name == "font_base_weight" or o.name == "font_gamma"
+            local values = wanted and (o.values or o.args)
+            local numeric = type(values) == "table" and #values > 0
+            if numeric then
+                for __, v in ipairs(values) do
+                    if type(v) ~= "number" then numeric = false break end
+                end
+            end
+            if numeric then
                 local labels = {}
                 local src = o.toggle or o.labels
                 for k, v in ipairs(values) do
@@ -792,28 +801,39 @@ local function buildRows(ui)
         { text = "▼", callback = function(u) stepLineSpacing(u, -1) end, repeatable = true },
         { text = "▲", callback = function(u) stepLineSpacing(u,  1) end, repeatable = true },
     }
-    -- Weight and contrast as in KOReader's bottom bar: one button per value, the current one active.
-    -- Several rows of at most 4 (the rows after the first have no title: they continue it)
+    -- Weight and contrast as a level meter: one bar per value of KOReader's bottom bar, in one row, each one taller
+    -- than the one before (like signal bars). The bars up to the value now set are black, the rest light grey, so the
+    -- more black bars the more weight / contrast; the lowest value (weight -1, contrast 0.8) is one black bar. The
+    -- value itself goes under the row's label.
     readBarOptions()
-    local function choiceRows(bar, now, set, batched)
-        local out, row = {}, nil
-        for k, v in ipairs(bar.values) do
-            if not row or #row >= 4 then
-                row = {}
-                table.insert(out, row)
+    local function levelRow(bar, name, now, set, batched)
+        -- the value now set, or the closest one when it is not one of the bar's (set elsewhere)
+        local cur, cur_diff
+        if now ~= nil then
+            for k, v in ipairs(bar.values) do
+                local d = math.abs(now - v)
+                if not cur_diff or d < cur_diff then cur, cur_diff = k, d end
             end
+        end
+        local row = {}
+        for k, v in ipairs(bar.values) do
             table.insert(row, {
-                text = bar.labels[k],
+                square = true,
+                level_k = k,
+                level_n = #bar.values,
+                text = bar.labels[k],   -- not drawn: for the log and the remembered taps
                 callback = function(u) set(u, v) end,
-                active = now ~= nil and math.abs(now - v) < 0.001,
+                active = cur ~= nil and k <= cur,
                 batched = batched,
             })
         end
-        return out
+        row.title = name
+        if cur then row.value = (cur_diff > 0.001 and "~" or "") .. bar.labels[cur] end
+        return row
     end
-    local weight_rows = choiceRows(BAR_WEIGHT, conf.font_base_weight or 0, setWeight, nil)
+    local weight_row = levelRow(BAR_WEIGHT, "Weight", conf.font_base_weight or 0, setWeight, nil)
     -- batched = true: laid out by rerenderOnce a tick after the callback
-    local contrast_rows = choiceRows(BAR_CONTRAST, getContrast(ui), setContrast, true)
+    local contrast_row = levelRow(BAR_CONTRAST, "Contrast", getContrast(ui), setContrast, true)
     local hinting_now = getHinting(ui)
     local hinting_row = {
         { text = "Off",    callback = function(u) setHinting(u, 0) end, active = hinting_now == 0, batched = true },
@@ -834,8 +854,8 @@ local function buildRows(ui)
         spacing_step_row,
         margins_row,
     }
-    for __, r in ipairs(weight_rows) do table.insert(rows, r) end
-    for __, r in ipairs(contrast_rows) do table.insert(rows, r) end
+    table.insert(rows, weight_row)
+    table.insert(rows, contrast_row)
     table.insert(rows, hinting_row)
     -- Section labels, shown to the left of each row (a row without a title
     -- gets none: it continues the one above)
@@ -844,8 +864,6 @@ local function buildRows(ui)
     spacing_row.title = "Line spacing"
     spacing_step_row.title = "Fine spacing"
     margins_row.title = "Margins"
-    weight_rows[1].title = "Weight"
-    contrast_rows[1].title = "Contrast"
     hinting_row.title = "Hinting"
 
     local ls = conf.line_spacing
@@ -1218,7 +1236,8 @@ function PageTextInfo:onShowSettingsMenu()
         if n > 0 then
             local max_w = math.floor((buttons_w - gap * (n - 1)) / n) - 2 * Size.padding.small
             for __, b in ipairs(row_def) do
-                while btn_size > BTN_FONT_MIN do
+                -- the squares of weight / contrast have no text to fit
+                while not b.square and btn_size > BTN_FONT_MIN do
                     if textWidth(b.text, btn_size, true) <= max_w then break end
                     btn_size = btn_size - 1
                 end
@@ -1267,16 +1286,33 @@ function PageTextInfo:onShowSettingsMenu()
 
             -- Section label on the left (blank when the row continues the one above)
             if row_def.title then
+                -- The value of a level row (weight / contrast) goes after its name on the same line, in the same
+                -- font but black, so it reads as "Weight 0" without making the row taller than its bars.
+                local value_w
+                if row_def.value then
+                    value_w = TextWidget:new{ text = row_def.value, face = label_face,
+                        fgcolor = Blitbuffer.COLOR_BLACK }
+                end
+                local value_space = value_w and (value_w:getSize().w + Screen:scaleBySize(6)) or 0
+                local label = TextWidget:new{
+                    text = row_def.title,
+                    face = label_face,
+                    fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+                    max_width = math.max(1, label_w - gap - value_space),
+                }
+                if value_w then
+                    label = HorizontalGroup:new{
+                        align = "center",
+                        label,
+                        HorizontalSpan:new{ width = Screen:scaleBySize(6) },
+                        value_w,
+                    }
+                end
                 table.insert(row, LeftContainer:new{
                     dimen = Geom:new{ w = label_w, h = cell_h },
                     HorizontalGroup:new{
                         HorizontalSpan:new{ width = gap },
-                        TextWidget:new{
-                            text = row_def.title,
-                            face = label_face,
-                            fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-                            max_width = label_w - gap,
-                        },
+                        label,
                     },
                 })
             else
@@ -1286,6 +1322,34 @@ function PageTextInfo:onShowSettingsMenu()
 
             for j, b in ipairs(row_def) do
                 if j > 1 then table.insert(row, HorizontalSpan:new{ width = gap }) end
+                if b.square then
+                    -- A bar of a level meter (weight / contrast): as wide as its cell, taller the higher its value
+                    -- (from a third of the height to all of it), bottom aligned, black up to the value now set and
+                    -- light grey after it. The whole cell is the tap target (hit), the bar is what changes (frame).
+                    local max_h = math.floor(cell_h * 0.78)
+                    local bar_h = math.max(math.floor(max_h / 3),
+                        math.floor(max_h * (1 + 2 * (b.level_k - 1) / math.max(1, b.level_n - 1)) / 3))
+                    local bar = FrameContainer:new{
+                        bordersize = 0,
+                        background = b.active and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_LIGHT_GRAY,
+                        radius = Screen:scaleBySize(3),
+                        margin = 0,
+                        padding = 0,
+                        HorizontalSpan:new{ width = cell_w },
+                    }
+                    bar[1].getSize = function() return Geom:new{ w = cell_w, h = bar_h } end
+                    local BottomContainer = require("ui/widget/container/bottomcontainer")
+                    local hit = FrameContainer:new{
+                        bordersize = 0, margin = 0, padding = 0,
+                        CenterContainer:new{
+                            dimen = Geom:new{ w = cell_w, h = cell_h },
+                            BottomContainer:new{ dimen = Geom:new{ w = cell_w, h = max_h }, bar },
+                        },
+                    }
+                    table.insert(row, hit)
+                    table.insert(buttons, { frame = bar, hit = hit, square = true, callback = b.callback,
+                        text = b.text, batched = b.batched, active = b.active and true or false })
+                else
                 -- Rounded buttons. The active one is inverted (white text on black),
                 -- which reads much better on e-ink than a thicker border.
                 -- Shrink the font of a button whose text doesn't fit its cell, so
@@ -1324,6 +1388,7 @@ function PageTextInfo:onShowSettingsMenu()
                     open_fonts = b.open_fonts, rotate = b.rotate, batched = b.batched,
                     repeatable = b.repeatable, no_remember = b.no_remember,
                     text_w = text_w, active = b.active and true or false })
+                end
             end
             table.insert(grid, row)
             table.insert(grid, VerticalSpan:new{ width = gap })
@@ -1432,7 +1497,8 @@ function PageTextInfo:onShowSettingsMenu()
         end
 
         for __, b in ipairs(buttons) do
-            if b.frame.dimen and ges.pos:intersectWith(b.frame.dimen) then
+            local area = (b.hit or b.frame).dimen
+            if area and ges.pos:intersectWith(area) then
                 -- Font face: swap this window for the fonts menu
                 if b.open_fonts then
                     local plugin = self.plugin
@@ -1534,9 +1600,10 @@ function PageTextInfo:onShowSettingsMenu()
                 local on = b.active and true or false
                 if btn and btn.active ~= on and btn.frame.dimen then
                     btn.active = on
-                    btn.frame.background = on and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
+                    local off_bg = btn.square and Blitbuffer.COLOR_LIGHT_GRAY or Blitbuffer.COLOR_WHITE
+                    btn.frame.background = on and Blitbuffer.COLOR_BLACK or off_bg
                     btn.frame.color = on and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY
-                    btn.text_w.fgcolor = on and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
+                    if btn.text_w then btn.text_w.fgcolor = on and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK end
                     region = region and region:combine(btn.frame.dimen) or btn.frame.dimen:copy()
                 end
             end
