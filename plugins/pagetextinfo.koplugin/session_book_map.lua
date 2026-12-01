@@ -12,6 +12,10 @@ Taps never change the view; a tap outside the table window closes. It always ope
 Table
 - The Reading History Popup Table Plus (its code is inside this file), full screen, as it is.
   Its page bar works with taps; swipe up: next page of the table (after the last, the first).
+- Tap on a day: its sessions, one row each (start time instead of the date), in a window over the table.
+  Any tap, swipe or key closes it.
+- Two fingers up or down, in the table or in the window of a day: newest first <-> oldest first. Both use
+  the same order, kept while KOReader runs (it starts newest first).
 
 Grid (calendar-like)
 - One square per reference page. Its tone is the wpm of the session that read it:
@@ -1494,6 +1498,10 @@ local ReadingStatsTable = (function()
     local PATCH_L10N = {
         en = {
             ["DATE"] = "DATE",
+            ["START"] = "START",
+            ["Now"] = "Now",
+            ["session"] = "session",
+            ["sessions"] = "sessions",
             ["TIME"] = "TIME",
             ["PAGES"] = "PAGES",
             ["SPEED"] = "SPEED",
@@ -1545,6 +1553,17 @@ local ReadingStatsTable = (function()
     local SPEED_MIN_DURATION_SECONDS = 120
     local SPEED_MIN_PAGES = 3
     local _current_page = 1
+    -- Order of the days in the table and of the sessions in the window of a day: false = newest first, true =
+    -- oldest first. Shared by both and kept while KOReader runs; two fingers up or down toggle it
+    local _oldest_first = false
+
+    -- A list that is newest first, in the order in use (a copy when it has to be reversed)
+    local function inOrder(list)
+        if not _oldest_first then return list end
+        local out = {}
+        for i = #list, 1, -1 do out[#out + 1] = list[i] end
+        return out
+    end
 
     -- Colours: black for what matters, grey for labels and secondary text
     local COLOR_TEXT  = Blitbuffer.COLOR_BLACK
@@ -2119,8 +2138,8 @@ local ReadingStatsTable = (function()
         }
     end
 
-    local function buildTableHeader(fonts, layout)
-        local headers = { _("DATE"), _("TIME"), _("PAGES"), _("SPEED"), _("DELTA"), _("TOTAL"), _("RANGE") }
+    local function buildTableHeader(fonts, layout, headers)
+        headers = headers or { _("DATE"), _("TIME"), _("PAGES"), _("SPEED"), _("DELTA"), _("TOTAL"), _("RANGE") }
         local header_row = HorizontalGroup:new{ align = "center" }
         for i, header_text in ipairs(headers) do
             local header_widget = TextWidget:new{ text = header_text, face = fonts.header, fgcolor = COLOR_MUTED }
@@ -2150,11 +2169,13 @@ local ReadingStatsTable = (function()
     local function buildTableRows(stats_data, fonts, layout)
         local rows = VerticalGroup:new{ align = "left" }
         local today_iso = os.date("%Y-%m-%d")
-        local highlight_latest = stats_data[1] and stats_data[1].date == today_iso
         local gap = HorizontalSpan:new{ width = 2 * layout.column_gap }
         local pad = Size.padding.small or 4
+        -- Where each row is, from the top of the rows (y_min .. y_max), so a tap can find its day
+        local hits, y = {}, 0
         for idx, item in ipairs(stats_data) do
-            local is_today = highlight_latest and idx == 1
+            -- today in bold, wherever it is (first or last row, by the order in use)
+            local is_today = item.date == today_iso
             local value_face = (is_today and (fonts.cell_bold or fonts.cell)) or fonts.cell
             local function cell(text, face, color)
                 return fixedCol(TextWidget:new{ text = text, face = face, fgcolor = color or COLOR_TEXT }, layout.col_width)
@@ -2174,12 +2195,154 @@ local ReadingStatsTable = (function()
             table.insert(rows, VerticalSpan:new{ height = pad })
             table.insert(rows, row)
             table.insert(rows, VerticalSpan:new{ height = pad })
+            local row_h = 2 * pad + row:getSize().h
+            table.insert(hits, { y_min = y, y_max = y + row_h, date = item.date })
+            y = y + row_h
             if idx < #stats_data then
+                local sep = buildRowSeparator(layout.full_width - 2 * layout.padding_h)
+                table.insert(rows, sep)
+                y = y + sep:getSize().h
+            end
+        end
+        return rows, hits
+    end
+
+    -- Rows of the sessions of one day: the same columns as the days, with the start time instead of the date
+    local function buildSessionRows(sessions, fonts, layout)
+        local rows = VerticalGroup:new{ align = "left" }
+        local gap = HorizontalSpan:new{ width = 2 * layout.column_gap }
+        local pad = Size.padding.small or 4
+        for idx, s in ipairs(sessions) do
+            local face = s.current and (fonts.cell_bold or fonts.cell) or fonts.cell
+            local function cell(text, color)
+                return fixedCol(TextWidget:new{ text = text, face = face, fgcolor = color or COLOR_TEXT }, layout.col_width)
+            end
+            local row = HorizontalGroup:new{
+                align = "center",
+                cell(s.current and _("Now") or os.date("%H:%M", s.start_time), COLOR_MUTED), gap,
+                cell(formatDurationCompact(s.duration)), gap,
+                cell(s.pages and (formatPages(s.pages) .. "pg") or "-"), gap,
+                cell(formatSpeed(s.pages, s.read_secs or s.duration)), gap,
+                cell(formatProgressDelta(s.delta_progress)), gap,
+                cell(formatProgressTotal(s.progress), COLOR_MUTED), gap,
+                cell(formatRange(s.first_page, s.last_page, nil), COLOR_MUTED),
+            }
+            table.insert(rows, VerticalSpan:new{ height = pad })
+            table.insert(rows, row)
+            table.insert(rows, VerticalSpan:new{ height = pad })
+            if idx < #sessions then
                 table.insert(rows, buildRowSeparator(layout.full_width - 2 * layout.padding_h))
             end
         end
         return rows
     end
+
+    -- The sessions of one day, in a window over the table (a tap on a day of the table opens it).
+    -- Any tap, swipe or key closes it
+    local DaySessions = InputContainer:extend{
+        modal = true,
+        date = nil,     -- "YYYY-MM-DD"
+        sessions = nil, -- the sessions of that day, newest first (shown in the order in use)
+        fonts = nil,
+        close_callback = nil, -- called after it is closed
+    }
+
+    function DaySessions:init()
+        local sw, sh = Screen:getWidth(), Screen:getHeight()
+        self.dimen = Geom:new{ x = 0, y = 0, w = sw, h = sh }
+        self:build()
+        if Device:isTouchDevice() then
+            self.ges_events = {
+                TapClose = { GestureRange:new{ ges = "tap", range = self.dimen } },
+                SwipeClose = { GestureRange:new{ ges = "swipe", range = self.dimen } },
+                TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = self.dimen } },
+            }
+        end
+        if Device:hasKeys() then
+            self.key_events = { AnyKeyPressed = { { Device.input.group.Any } } }
+        end
+    end
+
+    function DaySessions:build()
+        local sw, sh = Screen:getWidth(), Screen:getHeight()
+        local border = Size.border.window
+        local layout = buildLayout(sw - 2 * Size.margin.default - 2 * border, Size.padding.default, Screen:scaleBySize(4))
+        local fonts = self.fonts
+        local n = #self.sessions
+        -- Totals of the day
+        local dur, pages, delta = 0, nil, nil
+        for _i, s in ipairs(self.sessions) do
+            dur = dur + (s.duration or 0)
+            if s.pages then pages = (pages or 0) + s.pages end
+            if s.delta_progress then delta = (delta or 0) + s.delta_progress end
+        end
+        local totals = formatDurationCompact(dur)
+        if pages then totals = totals .. " · " .. formatPages(pages) .. "pg" end
+        if delta then totals = totals .. " · " .. formatProgressDelta(delta) end
+        local headers = { _("START"), _("TIME"), _("PAGES"), _("SPEED"), _("DELTA"), _("TOTAL"), _("RANGE") }
+        local content = VerticalGroup:new{
+            align = "left",
+            FrameContainer:new{
+                bordersize = 0,
+                padding_top = Size.padding.default,
+                padding_bottom = Size.padding.default,
+                padding_left = layout.padding_h,
+                padding_right = layout.padding_h,
+                VerticalGroup:new{
+                    align = "left",
+                    TextWidget:new{
+                        text = string.format("%s · %d %s", formatDate(self.date), n, n == 1 and _("session") or _("sessions")),
+                        face = fonts.title_main, fgcolor = COLOR_TEXT,
+                    },
+                    VerticalSpan:new{ height = Size.padding.tiny or 2 },
+                    TextWidget:new{ text = totals, face = fonts.title_author, fgcolor = COLOR_MUTED },
+                },
+            },
+            buildTableHeader(fonts, layout, headers),
+            FrameContainer:new{
+                bordersize = 0,
+                padding_top = Size.padding.small,
+                padding_bottom = Size.padding.small,
+                padding_left = layout.padding_h,
+                padding_right = layout.padding_h,
+                buildSessionRows(inOrder(self.sessions), fonts, layout),
+            },
+        }
+        self.frame = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE,
+            bordersize = border,
+            padding = 0,
+            content,
+        }
+        self[1] = CenterContainer:new{ dimen = Geom:new{ w = sw, h = sh }, self.frame }
+    end
+
+    -- Two fingers up or down: newest first <-> oldest first (here and in the table). Left / right: nothing
+    function DaySessions:onTwoFingerSwipe(_, ges)
+        if ges.direction == "north" or ges.direction == "south" then
+            _oldest_first = not _oldest_first
+            local old = self.frame.dimen
+            self:build()
+            -- the old frame area too: the new one has the same size, but it is cheap and safe
+            UIManager:setDirty("all", "ui", old)
+        end
+        return true
+    end
+
+    function DaySessions:onShow()
+        UIManager:setDirty(self, function()
+            return "ui", self.frame.dimen or self.dimen
+        end)
+        return true
+    end
+
+    function DaySessions:onTapClose()
+        UIManager:close(self, "ui", self.frame.dimen or self.dimen)
+        if self.close_callback then self.close_callback() end
+        return true
+    end
+    DaySessions.onSwipeClose = DaySessions.onTapClose
+    DaySessions.onAnyKeyPressed = DaySessions.onTapClose
 
     local function buildPaginationBar(fonts, layout, current_page, total_pages)
         local bar_h  = Screen:scaleBySize(44)
@@ -2420,7 +2583,9 @@ local ReadingStatsTable = (function()
                 first.progress = progress_now
             end
             -- also in the session list (pages per session, avg / median session, pages per hour)
+            -- (current, progress and delta_progress: for its row in the sessions of the day)
             table.insert(session_stats, {
+                current = true,
                 start_time = period_start or os.time(),
                 date = today,
                 duration = session_duration,
@@ -2428,6 +2593,8 @@ local ReadingStatsTable = (function()
                 pages = cur_pages,
                 first_page = cur_first,
                 last_page = cur_last,
+                progress = session and session.progress,
+                delta_progress = session and session.delta,
             })
         end
 
@@ -2465,7 +2632,9 @@ local ReadingStatsTable = (function()
 
         local all_stats = daily_stats
 
-        local display_stats = all_stats
+        -- the rows in the order in use (all_stats stays newest first: the summary reads its first day)
+        local display_stats = inOrder(all_stats)
+        self._built_oldest_first = _oldest_first
 
         local total_rows = #display_stats
         -- rows per page: at most ROWS_PER_PAGE, fewer when they do not fit on the screen (see below)
@@ -2594,7 +2763,7 @@ local ReadingStatsTable = (function()
         }
 
         local header = buildTableHeader(self.fonts, self.layout)
-        local rows = buildTableRows(stats_data, self.fonts, self.layout)
+        local rows, row_hits = buildTableRows(stats_data, self.fonts, self.layout)
 
         local table_content = VerticalGroup:new{ align = "left" }
 
@@ -2625,6 +2794,14 @@ local ReadingStatsTable = (function()
 
         local current_y = title_frame:getSize().h + stats_frame:getSize().h
             + session_frame:getSize().h + header:getSize().h + rows_frame:getSize().h + summary_frame:getSize().h
+
+        -- The day rows on the screen (the table is drawn from the top of the screen), for a tap on a day
+        local rows_top = title_frame:getSize().h + stats_frame:getSize().h + session_frame:getSize().h
+            + header:getSize().h + Size.padding.small -- the padding_top of rows_frame
+        self._row_hits = {}
+        for _i, hit in ipairs(row_hits) do
+            table.insert(self._row_hits, { y_min = rows_top + hit.y_min, y_max = rows_top + hit.y_max, date = hit.date })
+        end
 
         self._chart_hit = nil
 
@@ -2700,6 +2877,38 @@ local ReadingStatsTable = (function()
         end)
     end
 
+    -- Day ("YYYY-MM-DD") of the table row at screen y, or nil
+    function ReadingStatsTable:getDayAt(y)
+        for _i, hit in ipairs(self._row_hits or {}) do
+            if y >= hit.y_min and y < hit.y_max then return hit.date end
+        end
+    end
+
+    -- Shows the sessions of a day over the table, newest first (the session in progress included).
+    -- false when the day has none
+    -- close_callback (optional): called after the window is closed (the table can then follow a change of order
+    -- made in it, see orderChanged)
+    function ReadingStatsTable:showDaySessions(date, close_callback)
+        local list = {}
+        for _i, s in ipairs(self._data and self._data.session_stats or {}) do
+            if s.date == date then table.insert(list, 1, s) end
+        end
+        if #list == 0 then return false end
+        UIManager:show(DaySessions:new{ date = date, sessions = list, fonts = self.fonts, close_callback = close_callback })
+        return true
+    end
+
+    -- Newest first <-> oldest first; the table is built again from its first page
+    function ReadingStatsTable:toggleOrder()
+        _oldest_first = not _oldest_first
+        self:goToPage(1)
+    end
+
+    -- true when the order was changed (in the window of a day) after the table was built
+    function ReadingStatsTable:orderChanged()
+        return self._built_oldest_first ~= _oldest_first
+    end
+
     function ReadingStatsTable:onTapClose(arg, ges_ev)
         if ges_ev and ges_ev.pos then
             local tx = ges_ev.pos.x
@@ -2707,6 +2916,14 @@ local ReadingStatsTable = (function()
 
             local bar_y = self._pagination_bar_y or 0
             local popup_bot = self._popup_bottom_y or 0
+
+            local day = self:getDayAt(ty)
+            if day then
+                self:showDaySessions(day, function()
+                    if self:orderChanged() then self:goToPage(1) end
+                end)
+                return true
+            end
 
             if ty <= popup_bot then
                 if ty >= bar_y and self._pagination_hits then
@@ -3579,6 +3796,19 @@ function SessionBookMap:onTap(_, ges)
             self:showTable(target)
             return true
         end
+        -- Tap on a day: its sessions, in a window over the table
+        local tbl = self.history_table
+        local day = tbl and tbl:getDayAt(ges.pos.y)
+        if day then
+            tbl:showDaySessions(day, function()
+                -- order changed in the window: the table follows it, from its first page
+                if tbl:orderChanged() then
+                    tbl:goToPage(1)
+                    self:showTable()
+                end
+            end)
+            return true
+        end
         -- Tap outside the table (below its bottom line): close
         local bottom = self.history_table and self.history_table._popup_bottom_y
         if bottom and ges.pos.y > bottom then
@@ -3638,6 +3868,12 @@ function SessionBookMap:onTwoFingerSwipe(_, ges)
         return self:onScrollPageDown()
     elseif direction == "east" then
         return self:onScrollPageUp()
+    elseif (direction == "north" or direction == "south") and self.view_mode == "table" then
+        -- Newest day first <-> oldest day first (the window of a day uses the same order)
+        if self.history_table then
+            self.history_table:toggleOrder()
+            self:showTable()
+        end
     elseif (direction == "north" or direction == "south") and self.view_mode == "map" and not self.view_widget then
         local new = direction == "north" and math.ceil(self.pages_per_row * 1.5)
                                           or math.floor(self.pages_per_row / 1.5)
