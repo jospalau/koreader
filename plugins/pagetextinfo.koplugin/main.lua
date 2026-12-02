@@ -4475,7 +4475,8 @@ local function convertSizeTo(px, format)
     end
 
     --  Screen:scaleBySize(px) returns real pixels from the number used in KOReader after scalating it taking into account device resolution and software dpi if set
-    local display_dpi = Device:getDeviceScreenDPI() or Screen:getDPI() -- use device hardcoded dpi if available
+    -- real ppi of the panel (the DPI the system reports is not it, see physical_dpi.lua)
+    local display_dpi = require("physical_dpi")()
     return Screen:scaleBySize(px) / display_dpi * 25.4 * format_factor
 
 end

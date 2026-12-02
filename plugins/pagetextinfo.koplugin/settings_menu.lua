@@ -121,7 +121,7 @@ end
 -- Half a pixel of the screen, in mm: an x-height closer than this to the target is already the target (the text is
 -- drawn in whole pixels, so it cannot get any closer)
 local function xHeightTolerance()
-    local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
+    local dpi = require("physical_dpi")()   -- real ppi of the panel
     return 25.4 / dpi / 2
 end
 
@@ -420,7 +420,7 @@ local function stepFontSize(ui, dir)
     if ctx then
         local now_mm = ctx.info.mm
         -- a tenth of a pixel row: the same rows give the same figure
-        local eps = 25.4 / ctx.dpi / 10
+        local eps = 25.4 / require("physical_dpi")() / 10   -- ctx.dpi is the one for pt -> px
         for k = 1, MAX_STEP_PX do
             local px = ctx.px_now + dir * k
             if px < 4 then break end
@@ -1114,9 +1114,9 @@ end
 local function leadingText(ui, face, info)
     if not (info and info.mm and info.mm > 0) then return "n/a" end
     local conf = ui.document.configurable
-    local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
+    local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()   -- pt -> px: the DPI KOReader draws with
     local size_px = math.floor(dpi * conf.font_size / 72 + 0.5)
-    local x_height = info.mm * dpi / 25.4
+    local x_height = info.mm * require("physical_dpi")() / 25.4   -- mm -> px: real ppi of the panel
     -- info.mm already has the rem factor of the book (the text is drawn that much smaller), and so has the 1.2 em
     -- line: both are multiplied by it, as the top bar does (without it the lF of rem books came out 1/rem too big)
     local topbar = ui.view and ui.view.topbar and ui.view.topbar.legi

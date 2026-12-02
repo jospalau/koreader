@@ -2829,7 +2829,8 @@ function TopBar:toggleBar(light_on)
         local legi = self.legi
         local current_face = (legi and legi:getFaceName())
             or (font_face:gsub("%s+", "") .. "-Regular")
-        local display_dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
+        local display_dpi = Device:getDeviceScreenDPI() or Screen:getDPI()   -- pt -> px: the DPI KOReader draws with
+        local mm_dpi = require("physical_dpi")()                             -- px <-> mm: real ppi of the panel
         -- Rounded to an integer px, same as ptToPx() in the popup
         local size_px = math.floor(display_dpi * self.ui.document.configurable.font_size / 72 + 0.5)
         -- Configured pt used directly (going through the rounded px would shift it slightly)
@@ -2847,7 +2848,7 @@ function TopBar:toggleBar(light_on)
             local xh = face_base.ftsize:getXHeight()
             x_height = (xh < 1) and (xh * size_px) or xh
             -- Unrounded; getXHeightRangeLabel already formats with %.2f
-            x_height_mm = x_height * 25.4 / display_dpi
+            x_height_mm = x_height * 25.4 / mm_dpi
 
             -- Same x-height calculation as the fonts menu (font_selection_menu.lua:
             -- getFontXHeightInfo for the font in use), so the top bar and that menu agree.
@@ -2855,7 +2856,7 @@ function TopBar:toggleBar(light_on)
             local xi = legi and self.ui.font and legi:getFontXHeightInfo(self.ui.font.font_face)
             if xi and xi.mm then
                 x_height_mm = xi.mm
-                x_height = xi.mm * display_dpi / 25.4  -- keep the leading factor consistent
+                x_height = xi.mm * mm_dpi / 25.4  -- keep the leading factor consistent
             end
 
             -- Previous version: EFFECTIVE x-height (font x book font-size factor, e.g. rem)

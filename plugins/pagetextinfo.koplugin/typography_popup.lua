@@ -606,7 +606,8 @@ local function gatherData(ui)
 
     local doc          = ui.document
     local configurable = doc.configurable
-    local display_dpi  = Device:getDeviceScreenDPI() or Screen:getDPI()
+    local display_dpi  = Device:getDeviceScreenDPI() or Screen:getDPI()   -- pt -> px: the DPI KOReader draws with
+    local mm_dpi       = require("physical_dpi")()                         -- px <-> mm: real ppi of the panel
 
     -- Font
     data.font_face = doc._document:getFontFace() or "?"
@@ -633,7 +634,7 @@ local function gatherData(ui)
     data.font_size_px    = px
     data.font_size_didot = string.format("%.2fp", pt * PT_TO_DIDOT)
     data.font_weight     = 400 + configurable.font_base_weight * 100
-    data.display_dpi     = display_dpi
+    data.display_dpi     = mm_dpi
 
     -- x-height
     -- Only the ascender / descender still come from a face of the font (for Leading)
@@ -692,7 +693,7 @@ local function gatherData(ui)
             end
         end
 
-        local xh_mm = xh_px * 25.4 / display_dpi            -- unrounded
+        local xh_mm = xh_px * 25.4 / mm_dpi                 -- unrounded
         local angle = arcminutes_from_mm(xh_mm, READING_DISTANCE_MM)
 
         -- x-height scales linearly with font size: mm of x-height per pt of

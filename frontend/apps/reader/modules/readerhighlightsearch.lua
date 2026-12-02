@@ -232,7 +232,7 @@ local function sizeForXHeight(font_file, target_mm)
     if not font_file or not target_mm then return nil end
     local Device = require("device")
     local Font = require("ui/font")
-    local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
+    local dpi = require("physical_dpi")()   -- mm -> px: real ppi of the panel, not the system DPI
     if not dpi or dpi <= 0 then return nil end
     local ratio = xheight_ratio[font_file]
     if not ratio then
