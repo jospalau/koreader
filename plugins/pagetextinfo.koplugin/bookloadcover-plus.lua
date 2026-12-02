@@ -24,7 +24,7 @@ local _ = require("gettext")
 
 local PLUGIN_NAME = "BookLoadCover Plus"
 local LOG_PREFIX = PLUGIN_NAME .. " patch:"
-local PATCH_VERSION = "v1.6.15"
+local PATCH_VERSION = "v1.6.16"
 
 local function pluginName()
 	return _("BookLoadCover Plus")
@@ -91,6 +91,7 @@ local LayoutMode = {
 	fit_white = "fit_white",
 	fill_zoom = "fill_zoom",
 	centered_card = "centered_card",
+	stretched_card = "stretched_card",
 }
 
 local DEFAULT_OPEN_MODE = Mode.cover_only
@@ -129,6 +130,7 @@ local LAYOUT_MODE_ORDER = {
 	LayoutMode.fit_white,
 	LayoutMode.fill_zoom,
 	LayoutMode.centered_card,
+	LayoutMode.stretched_card,
 }
 
 local VALID_LAYOUT_MODES = {
@@ -137,6 +139,7 @@ local VALID_LAYOUT_MODES = {
 	[LayoutMode.fit_white] = true,
 	[LayoutMode.fill_zoom] = true,
 	[LayoutMode.centered_card] = true,
+	[LayoutMode.stretched_card] = true,
 }
 
 local function modeLabel(mode)
@@ -164,6 +167,7 @@ local function layoutModeLabel(mode)
 		[LayoutMode.fit_white] = _("Fit to screen (white background)"),
 		[LayoutMode.fill_zoom] = _("Fill screen (zoom/crop)"),
 		[LayoutMode.centered_card] = _("Centered card"),
+		[LayoutMode.stretched_card] = _("Centered card (stretched)"),
 	}
 	return labels[mode] or labels[LayoutMode.stretch]
 end
@@ -879,7 +883,7 @@ local function makeStretchCoverWidget(cover_bb, screen_w, screen_h)
 	)
 end
 
-local function makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w, screen_h)
+local function makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w, screen_h, stretch)
 	local percent = getCardSizePercent() / 100
 	local card_w = math.max(1, math.floor(screen_w * percent))
 	local card_h = math.max(1, math.floor(screen_h * percent))
@@ -887,14 +891,38 @@ local function makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w,
 	local padding = Screen:scaleBySize(10)
 	local inner_w = math.max(1, card_w - (padding + border_size) * 2)
 	local inner_h = math.max(1, card_h - (padding + border_size) * 2)
-	local scale_factor = math.min(inner_w / cover_w, inner_h / cover_h)
-
-	local image = ImageWidget:new({
-		image = cover_bb,
-		scale_factor = scale_factor,
-		alpha = true,
-		image_disposable = false,
-	})
+	local image
+	if stretch then
+		-- Stretch the cover to EXACTLY fill the card interior (aspect ratio is not kept).
+		local image_bb = cover_bb
+		local RenderImage = safeRequire("ui/renderimage")
+		if RenderImage and RenderImage.scaleBlitBuffer then
+			local ok, scaled = pcall(RenderImage.scaleBlitBuffer, RenderImage, cover_bb, inner_w, inner_h, false)
+			if ok and scaled then
+				State.stretched_bb = scaled
+				image_bb = scaled
+			else
+				warn("failed to pre-scale card cover, using ImageWidget scaling", scaled)
+			end
+		end
+		image = ImageWidget:new({
+			image = image_bb,
+			width = inner_w,
+			height = inner_h,
+			scale_factor = State.stretched_bb and 1 or 0,
+			alpha = true,
+			dithered = getDitheredOption(),
+			image_disposable = false,
+		})
+	else
+		local scale_factor = math.min(inner_w / cover_w, inner_h / cover_h)
+		image = ImageWidget:new({
+			image = cover_bb,
+			scale_factor = scale_factor,
+			alpha = true,
+			image_disposable = false,
+		})
+	end
 
 	local card = FrameContainer:new({
 		dimen = { w = card_w, h = card_h },
@@ -930,7 +958,11 @@ local function makeCoverImageWidget(cover_bb)
 	end
 
 	if layout_mode == LayoutMode.centered_card then
-		return makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w, screen_h)
+		return makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w, screen_h, false)
+	end
+
+	if layout_mode == LayoutMode.stretched_card then
+		return makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w, screen_h, true)
 	end
 
 	local scale_factor
@@ -1481,7 +1513,8 @@ function BookLoadCoverMenu:addToMainMenu(menu_items)
 					{
 						text = _("Centered card"),
 						enabled_func = function()
-							return getCoverLayoutMode() == LayoutMode.centered_card
+							local mode = getCoverLayoutMode()
+							return mode == LayoutMode.centered_card or mode == LayoutMode.stretched_card
 						end,
 						keep_menu_open = true,
 						sub_item_table = {
