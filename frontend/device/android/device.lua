@@ -87,7 +87,12 @@ local Device = Generic:extend{
     canSuspend = no,
     firmware_rev = android.app.activity.sdkVersion,
     home_dir = android.getExternalStoragePath(),
-    display_dpi = android.lib.AConfiguration_getDensity(android.app.config),
+    display_dpi = (function()
+        -- Xiaomi 14T Pro: Android reports 520, the real ppi of the panel is 446
+        local ok, model = pcall(function() return android.prop.model:lower() end)
+        if ok and model == "2407fpn8eg" then return 446 end
+        return android.lib.AConfiguration_getDensity(android.app.config)
+    end)(),
     isHapticFeedbackEnabled = yes,
     isDefaultFullscreen = function() return android.app.activity.sdkVersion >= 19 end,
     hasClipboard = yes,
