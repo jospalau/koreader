@@ -1483,6 +1483,39 @@ local function loadSummaryData()
                 end
             end)
             Perf.log("  loadSummaryData: page_stat_data", t_page)
+
+            -- Reading streak: consecutive days (ending today, or yesterday if today has not reached the minimum yet)
+            -- with at least MIN_DAY_SECONDS of reading. Today uses out.today, which already has the session in progress.
+            out.streak = 0
+            pcall(function()
+                local days = {}
+                local stmt = conn:prepare(string.format([[
+                    SELECT strftime('%%Y-%%m-%%d', start_time, 'unixepoch', 'localtime') AS day
+                    FROM wpm_stat_data
+                    WHERE start_time >= %d
+                    GROUP BY day
+                    HAVING SUM(duration) >= %d
+                    ORDER BY day DESC
+                    LIMIT 250
+                ]], day_start - 200 * SECONDS_PER_DAY, MIN_DAY_SECONDS))   -- only the last 200 days: the streak stops there
+                local row = {}
+                local ok_rows, err_rows = pcall(function()
+                    while stmt:step(row) do days[tostring(row[1])] = true end
+                end)
+                stmt:close()
+                if not ok_rows then error(err_rows, 0) end
+                -- noon timestamps, so daylight saving changes never skip or repeat a day
+                local d = day_start + 12 * 3600
+                local function key(ts) return os.date("%Y-%m-%d", ts) end
+                if (out.today or 0) >= MIN_DAY_SECONDS then days[key(d)] = true end
+                if not days[key(d)] then d = d - SECONDS_PER_DAY end
+                local n = 0
+                while days[key(d)] do
+                    n = n + 1
+                    d = d - SECONDS_PER_DAY
+                end
+                out.streak = n
+            end)
         end)
         conn:close()
         if not ok_q then error(err_q, 0) end
@@ -1741,6 +1774,7 @@ local function buildBreakdownCard(w_width, data)
         { (delta > 0 and "+" or "") .. tostring(delta), DELTA_L .. " " .. formatPace(pace) },
         { secondsToShortHM(data.today),                  _("Today"),      pagesText(pg.today) },
         { secondsToBreakdownTime(data.yesterday),        _("Yesterday"),  pagesText(pg.yesterday) },
+        { string.format("%dd", data.streak or 0),        _("Streak") },
     }
     local right_rows = {
         { data.week and secondsToStatsTime(data.week) or "-", _("This week"), pagesText(pg.week) },
@@ -2492,7 +2526,9 @@ end
 -- number of sessions, wpm of the sessions and pages per day read.
 local function buildBookCard(w_width, session, book)
     local right_rows
-    cover_cache.card_file = nil   -- the book of the left card (set by leftContent): a tap on the card opens its complexity
+    -- { value, caption } lines of the left card: "this book" above the title, "left in book" below it (reading only)
+    local top_stat, bottom_stat, book_pct, chapter_stat
+    cover_cache.card_file = nil -- the book of the left card (set by leftContent): a tap on the card opens its complexity
     summary_book_reading = session ~= nil
     if session then
         -- reading: this book, the session in progress, its wpm and its pages
@@ -2500,12 +2536,85 @@ local function buildBookCard(w_width, session, book)
         local wpm = readWpmSession()
         local pages = getSessionPages(os.time() - session)
         Perf.log("    session wpm + pages", t_r)
+        top_stat = { book and secondsToShortHM(book) or "-", _("Total read") }   -- [3]: progress, set below
         right_rows = {
-            { book and secondsToShortHM(book) or "-",       _("This book") },
             { secondsToShortHM(session),                    _("Session") },
             { tostring(wpm),                                _("wpm") },
-            { tostring(pages),                              _("pages (screen)") },
+            -- words per hour: the same figure as the wpm, times 60
+            { groupThousands((tonumber(wpm) or 0) * 60),    _("wph") },
         }
+        -- time left in the book: the words still to read (from the progress) at the wpm of this session
+        local left_dbg = {}
+        local ok_left, secs_left = pcall(function()
+            left_dbg.wpm = wpm
+            local ui = getReaderUI()
+            local stats = ui and ui.statistics
+            -- progress of the book in percent (0-100). The parentheses keep only the first value, so tonumber never
+            -- gets a second argument (it would be taken as a base).
+            local pct
+            if stats and stats.getCurrentProgress then
+                local ok_p, p = pcall(function() return (stats:getCurrentProgress()) end)
+                if ok_p then pct = tonumber(p) end
+            end
+            left_dbg.stats_pct = pct
+            -- fallback: the page the reader is on over the total pages of the document
+            if not pct or pct < 0 or pct > 100 then
+                pct = nil
+                local doc = ui and ui.document
+                if doc then
+                    local ok_d, cur, total = pcall(function()
+                        return doc:getCurrentPage(), doc:getPageCount()
+                    end)
+                    cur, total = tonumber(cur), tonumber(total)
+                    if ok_d and cur and total and total > 0 then pct = cur * 100 / total end
+                end
+            end
+            left_dbg.pct = pct
+            if not pct or pct < 0 or pct > 100 then return nil end
+            book_pct = pct   -- shown next to the time read, even when the wpm is not known yet
+            if not (wpm and wpm > 0) then return nil end
+            local topbar = ui.view and ui.view.topbar
+            local words = tonumber(topbar and topbar.total_words) or 0
+            if words <= 0 then
+                local file = ui.document and ui.document.file
+                local crow = file and ShowLongestSessionsWindow.calibreRow(file)
+                words = tonumber(crow and crow.words) or 0
+            end
+            if words <= 0 then
+                local file = ui.document and ui.document.file
+                local entry = file and ShowLongestSessionsWindow.complexityOf(file)
+                words = tonumber(type(entry) == "table" and entry.words_calc) or 0
+            end
+            left_dbg.words = words
+            if words <= 0 then return nil end
+            -- time left in the chapter: the pages to the next chapter, as a share of the pages of the book, times the
+            -- words of the book (an estimate: it assumes every page has the same amount of text)
+            pcall(function()
+                local doc, toc = ui.document, ui.toc
+                if not (doc and toc and type(toc.toc) == "table" and #toc.toc > 0) then return end
+                local total, cur = tonumber(doc:getPageCount()), tonumber(doc:getCurrentPage())
+                if not (total and total > 0 and cur) then return end
+                local pages_left = toc:getChapterPagesLeft(cur)
+                if not tonumber(pages_left) then pages_left = total - cur end   -- last chapter: up to the end
+                pages_left = math.max(0, tonumber(pages_left))
+                left_dbg.chapter_pages = pages_left
+                chapter_stat = {
+                    secondsToShortHM(words * (pages_left / total) / wpm * 60), _("left in chapter"),
+                }
+            end)
+            return words * (1 - pct / 100) / wpm * 60
+        end)
+        if not (ok_left and secs_left) then
+            -- why the row is missing: grep LS-LEFT crash.log
+            logger.info(string.format("[LS-LEFT] no row: ok=%s err=%s wpm=%s stats_pct=%s pct=%s words=%s",
+                tostring(ok_left), ok_left and "-" or tostring(secs_left), tostring(left_dbg.wpm),
+                tostring(left_dbg.stats_pct), tostring(left_dbg.pct), tostring(left_dbg.words)))
+        end
+        if book_pct then top_stat[3] = string.format("%.0f%%", book_pct) end
+        if ok_left and secs_left then
+            bottom_stat = { secondsToShortHM(secs_left), _("left in book") }
+        end
+        right_rows[#right_rows + 1] = { tostring(pages), _("pages (screen)") }
         -- "pages (stable)" only when the book has reference pages; otherwise the row is left out
         local stable = getStablePages()
         if stable then
@@ -2522,7 +2631,10 @@ local function buildBookCard(w_width, session, book)
         right_rows = {
             { string.format("%.1fd", total_secs / SECONDS_PER_DAY), _("Total read") },
             { tostring(total_sessions),                     _("Total sessions") },
+            { total_sessions > 0 and secondsToShortHM(total_secs / total_sessions) or "-", _("avg session") },
             { formatAverage(avg_wpm),                       _("avg wpm") },
+            -- average words per hour: avg wpm times 60
+            { groupThousands(avg_wpm * 60),                 _("avg wph") },
             { formatAverage(pages_per_day),                 _("pages/day") },
         }
     end
@@ -2577,7 +2689,23 @@ local function buildBookCard(w_width, session, book)
         local score = (row and tonumber(row.complexity_score)) or (entry and tonumber(entry.score))
         if score then parts[#parts + 1] = tostring(math.floor(score + 0.5)) end
 
-        -- title (bold), series (muted) and words · year · complexity (muted)
+        -- a value (bold) and its caption (muted) on one line
+        local function statLine(stat)
+            local g = HorizontalGroup:new{
+                align = "bottom",
+                TextWidget:new{ text = stat[1], face = getFace(FONT_TEXT), bold = true, fgcolor = COLOR_TEXT },
+                HorizontalSpan:new{ width = SPACE.m },
+                TextWidget:new{ text = stat[2], face = getFace(FONT_SUMMARY), fgcolor = COLOR_MUTED },
+            }
+            if stat[3] then
+                -- optional third part (the progress of the book), after a separator
+                g[#g + 1] = TextWidget:new{ text = SUMMARY_SEPARATOR, face = getFace(FONT_SUMMARY), fgcolor = COLOR_MUTED }
+                g[#g + 1] = TextWidget:new{ text = stat[3], face = getFace(FONT_TEXT), bold = true, fgcolor = COLOR_TEXT }
+            end
+            return g
+        end
+
+        -- title (bold), total read · progress, series (muted), words · year · complexity (muted), left in book (below)
         local vg = VerticalGroup:new{ align = "center" }
         vg[#vg + 1] = TextWidget:new{
             text = cleanTopBarText(title), face = getFace(FONT_BIG - 2), bold = true,
@@ -2597,6 +2725,15 @@ local function buildBookCard(w_width, session, book)
                 text = table.concat(parts, SUMMARY_SEPARATOR), face = getFace(FONT_SUMMARY),
                 fgcolor = COLOR_MUTED, max_width = inner_w, ellipsis = true,
             }
+        end
+        -- total read · progress, left in chapter, left in book (reading only), under the words · year · complexity line
+        local first_stat = true
+        for _i, stat in ipairs({ top_stat or false, chapter_stat or false, bottom_stat or false }) do
+            if stat then
+                vg[#vg + 1] = VerticalSpan:new{ width = first_stat and SPACE.l or SPACE.s }
+                vg[#vg + 1] = statLine(stat)
+                first_stat = false
+            end
         end
         return vg
     end
@@ -4634,8 +4771,8 @@ local function buildReadingExplainItems()
     local items = {}
 
     items[#items + 1] = {
-        _("This book"),
-        _("The total time you have read this book: the time of all the previous sessions plus the session in progress."),
+        _("Total read"),
+        _("The total time you have read this book: the time of all the previous sessions plus the session in progress. The percentage next to it is the progress of the book."),
     }
     items[#items + 1] = {
         _("Session"),
@@ -4645,6 +4782,18 @@ local function buildReadingExplainItems()
     items[#items + 1] = {
         _("wpm"),
         _("Words per minute of the session: the words of the pages counted as read, divided by the minutes of reading time. A page counts when you stay on it at least the minimum seconds and at most the maximum seconds set in the statistics settings (if you stay longer, it counts as the maximum). The reading time is the sum of those times, not the clock time, so a pause does not lower it. It is worked out live, and the page you are on counts as if you turned it now. After the device wakes up or the book is reloaded, the page you are on is left out, because you had already read part of it."),
+    }
+    items[#items + 1] = {
+        _("wph"),
+        _("Words per hour of the session: the wpm above multiplied by 60."),
+    }
+    items[#items + 1] = {
+        _("left in chapter"),
+        _("Estimated time to the end of the chapter: the pages left to the next chapter, as a share of the pages of the book, times its words, divided by the wpm of this session. It assumes every page has the same amount of text, so it is only approximate. It needs a table of contents."),
+    }
+    items[#items + 1] = {
+        _("left in book"),
+        _("Estimated time to finish the book: the words still to read (from the progress of the book) divided by the wpm of this session. It only appears when the wpm and the word count of the book are known."),
     }
     items[#items + 1] = {
         _("pages (screen)"),
