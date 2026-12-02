@@ -59,7 +59,7 @@ local function getFontMetrics()
 
         local x_height = Math.round(face_base.ftsize:getXHeight() * size_px)
         if not x_height or x_height == 0 then return nil end
-        local x_height_mm = Math.round((x_height * (25.4 / require("physical_dpi")()) * 100)) / 100   -- real ppi, not display_dpi
+        local x_height_mm = Math.round((x_height * (25.4 / display_dpi) * 100)) / 100
         local xheight_key, xheight_text = classifyXHeight(x_height_mm)
 
         local line_spacing_factor = ui.document.configurable.line_spacing / 100

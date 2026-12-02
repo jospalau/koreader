@@ -37,10 +37,6 @@ local function dlog(...)
     if DEBUG_LOG then require("logger").dbg("[Legibility]", ...) end
 end
 
--- Real pixels per inch of the screen, to turn pixel rows into millimetres: see physical_dpi.lua (the DPI the system
--- reports on Android is not the real ppi of the panel). pt -> px conversions keep the system DPI.
-local screenDPI = require("physical_dpi")
-
 -- Name of the face the book is using now
 local function currentFace(ui)
     return ui and ui.font and ui.font.font_face
@@ -166,14 +162,6 @@ local TYPICAL_LETTERS = {
     m = 2.4, w = 2.4, g = 2.0, y = 2.0, p = 1.9, v = 1.0, x = 0.15, q = 0.1, z = 0.07,
 }
 
--- The round letters (e a o s c g...) overshoot the x-height line a little and the arches of n m r too, so the rows
--- above are about 3-5% taller than the design x-height. true = measure only letters with a flat top at the x-height
--- (u v w x z), the classic typographic x-height. Changes the figures: keep it as it is to stay comparable with the
--- sessions already saved in the statistics database.
-local XH_FLAT_LETTERS_ONLY = false
-local FLAT_LETTERS = { u = 2.8, w = 2.4, v = 1.0, x = 0.15, z = 0.07 }
-local XH_LETTERS = XH_FLAT_LETTERS_ONLY and FLAT_LETTERS or TYPICAL_LETTERS
-
 local function weightedMedian(tops)   -- tops: { { top, weight }, ... }
     if #tops == 0 then return nil end
     table.sort(tops, function(a, b) return a[1] < b[1] end)
@@ -244,7 +232,7 @@ local function freeTypeRows(path, px, hint)
             if ft.lib.FT_New_Face(ft.library[0], path, 0, face) ~= 0 then return end
             if ft.lib.FT_Set_Pixel_Sizes(face[0], 0, px) ~= 0 then return end
             local tops = {}
-            for ch, w in pairs(XH_LETTERS) do
+            for ch, w in pairs(TYPICAL_LETTERS) do
                 local gi = ft.lib.FT_Get_Char_Index(face[0], string.byte(ch))
                 if gi ~= 0 and ft.lib.FT_Load_Glyph(face[0], gi, flags) == 0 then
                     local t = tonumber(face[0].glyph.bitmap_top)
@@ -274,7 +262,7 @@ local function engineRows(ui, px, hint)
     if _rows_cache[key] ~= nil then return _rows_cache[key] or nil end
     if not _letters then
         local l = {}
-        for ch in pairs(XH_LETTERS) do l[#l + 1] = ch end
+        for ch in pairs(TYPICAL_LETTERS) do l[#l + 1] = ch end
         _letters = table.concat(l)
     end
     local rows = false
@@ -282,7 +270,7 @@ local function engineRows(ui, px, hint)
     dlog("engineRows: asked px=", px, "used=", used, "ok=", ok)
     if ok and type(t) == "table" and used == px then
         local tops = {}
-        for ch, w in pairs(XH_LETTERS) do
+        for ch, w in pairs(TYPICAL_LETTERS) do
             local v = t[ch]
             if v and v > 0 then tops[#tops + 1] = { v, w } end
         end
@@ -307,14 +295,12 @@ local function xHeightInfo(ui, face, scale, px_at)
         local ratio = xHeightRatioOfPath(path)
         if not ratio then return nil end
         local pt = ui.font.configurable.font_size
-        local dpi = screenDPI()
-        dlog("dpi used:", dpi, "| reported:", Device:getDeviceScreenDPI(), "| Screen:getDPI():", Screen:getDPI(),
-            "| screen px:", Screen:getWidth(), Screen:getHeight())
+        local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
         -- Pixel size really drawn (whole pixels, as crengine does it)
         local px
         local okp, n = pcall(function() return ui.document._document:getFontSize() end)
         if px_at then px = px_at
-        elseif okp and n and n > 0 then px = n else px = math.floor((Device:getDeviceScreenDPI() or Screen:getDPI()) * pt / 72 + 1e-6) end
+        elseif okp and n and n > 0 then px = n else px = math.floor(dpi * pt / 72 + 1e-6) end
         -- Book text in rem: the pixel size really drawn is the chosen one times the factor
         if scale then px = math.max(1, math.floor(px * scale + 0.5)) end
         local hint = getHinting(ui)
@@ -566,7 +552,7 @@ function Typography:getFontXHeightInfo(face, raw)
         out.mm = mm
         out.estimated = true
     end
-    local dpi = screenDPI()
+    local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
     out.rows = out.mm * dpi / 25.4
     return out
 end
@@ -697,7 +683,7 @@ function Typography:measureLegibilityPage()
     if self.legibility:has(hash, pageno) then return self.legibility end
     local m = doc:getPageMargins() or {}
     local w, h = bb:getWidth(), bb:getHeight()
-    local dpi = screenDPI()
+    local dpi = Device:getDeviceScreenDPI() or Screen:getDPI()
     local chars
     local ok0, xp0 = pcall(doc.getPageXPointer, doc, pageno)
     local ok1, xp1 = pcall(doc.getPageXPointer, doc, pageno + 1)
@@ -729,11 +715,7 @@ function Typography:measureLegibilityPage()
         self._legibility_lead = nil
         pcall(function()
             local cfg = doc.configurable
-            -- the pixel size really drawn (what xHeightInfo uses). The fallback converts pt to px with the DPI KOReader
-            -- itself uses to draw the text (the one the system reports), not with physical_dpi()
-            local okf, real_px = pcall(doc.getFontSize, doc)
-            local size_px = (okf and real_px and real_px > 0) and real_px
-                or math.floor((Device:getDeviceScreenDPI() or Screen:getDPI()) * cfg.font_size / 72 + 0.5)
+            local size_px = math.floor(dpi * cfg.font_size / 72 + 0.5)
             local face_name = self:getFaceName()
                 or (doc._document:getFontFace():gsub("%s+", "") .. "-Regular")
             local face = Font:getFace(face_name, size_px, 0, true)
