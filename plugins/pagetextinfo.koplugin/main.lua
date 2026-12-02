@@ -2408,6 +2408,10 @@ function PageTextInfo:onReaderReady()
     -- self.ui.menu:registerToMainMenu(self)
     self.view:registerViewModule("pagetextinfo", self)
     self.initialized = true
+    -- The size synced from another device is in pt: bring it back to the x-height (mm) saved with the book
+    if self.restoreXHeight then
+        require("ui/uimanager"):nextTick(function() pcall(self.restoreXHeight, self) end)
+    end
     -- The bottom picture chosen in custombg (hero or cover text) is made now, before the first page is painted
     do
         local custombg = self.ui and self.ui.custombg
