@@ -104,13 +104,6 @@ local CONTRAST_DEFAULT = 15
 -- The middle one (XH_DEFAULT) is also what "Reset defaults" applies. The pt values are only used when the x-height cannot be measured.
 local XH_SMALL, XH_DEFAULT, XH_BIG = 1.50, 1.70, 1.90
 local PT_DEFAULT_SIZE = 9.5
--- The x-height of a book travels in its sidecar (see rememberXHeight). A size preset saves its TARGET (1.5), not what the
--- screen could draw (1.48 on one, 1.52 on another): on every device the preset then shows as active.
-local XH_KEY = "pti_xheight_mm"
-local function saveXHeightTarget(ui, mm)
-    local ds = ui and ui.doc_settings
-    if ds and mm then ds:saveSetting(XH_KEY, mm) end
-end
 local PT_SMALL, PT_BIG = 8.5, 11
 local function defaultFontSize()
     return PT_DEFAULT_SIZE
@@ -411,9 +404,6 @@ end
 -- the x-height is already the target, so tapping the active preset does not lay the book out again.
 local function setFontXHeight(ui, target_mm, fallback_pt)
     local pt, px = sizeForXHeight(ui, target_mm)
-    -- pt is nil only when the x-height cannot be measured; when the size now set is already the target it comes back
-    -- without px, and the target must be saved too
-    if pt then saveXHeightTarget(ui, target_mm) end
     pt = pt or fallback_pt
     dlog("setFontXHeight:", target_mm, "mm ->", pt, "pt")
     rememberPreset(target_mm, px, ui.font and ui.font.font_face)
@@ -572,7 +562,6 @@ local function resetDefaults(ui)
     -- out yet, so the x-height of the new face could not be checked against the page. Asked for a face that is not the
     -- one in the book, the x-height comes from the font itself (rem of the book included)
     local pt, px = sizeForXHeight(ui, XH_DEFAULT, face)
-    if pt then saveXHeightTarget(ui, XH_DEFAULT) end
     pt = pt or defaultFontSize()
     rememberPreset(XH_DEFAULT, px, face)
     rerenderOnce(ui, function()
@@ -593,52 +582,6 @@ local function toggleLayout(ui)
     -- Batched, like the other changes: the book is laid out ONCE for the new
     -- orientation instead of once per step of the rotation
     rerenderOnce(ui, function() ui:handleEvent(Event:new("SwapRotation")) end)
-end
-
--- The size of a book travels between devices as pt (copt_font_size in the sidecar), but the same pt gives another
--- x-height on every screen (other dpi). So the x-height in mm is saved too in the sidecar, and when a book opens on a
--- device where it is not the saved one, the size is worked out again for this screen. The saved value is only
--- written when the x-height is not the saved one (more than half a row of pixels away), so two screens with different
--- rows do not keep pushing it back and forth (1.52 on one, 1.48 on the other: both are "1.5").
-function PageTextInfo:rememberXHeight()
-    local ui = self.ui
-    local ds = ui and ui.doc_settings
-    if not ds then return end
-    local info = xHeightInfoOf(ui)
-    if not info then return end
-    local saved = tonumber(ds:readSetting(XH_KEY))
-    if saved and math.abs(saved - info.mm) <= xHeightTolerance() then return end
-    ds:saveSetting(XH_KEY, math.floor(info.mm * 1000 + 0.5) / 1000)
-    dlog("rememberXHeight:", info.mm)
-end
-
--- KOReader sends SaveSettings right before it writes the sidecar (on closing the book, suspending...): whatever changed
--- the size meanwhile (the fonts menu, KOReader's own bottom bar) is saved too. Returns nothing: the event goes on.
-function PageTextInfo:onSaveSettings()
-    pcall(self.rememberXHeight, self)
-end
-
--- Called once when the book is ready (onReaderReady in main.lua)
-function PageTextInfo:restoreXHeight(retried)
-    local ui = self.ui
-    if not (ui and ui.document and not ui.paging and ui.font and ui.doc_settings) then return end
-    local info = xHeightInfoOf(ui)
-    if not info then
-        -- the figures of the top bar may not be there yet: one more try a moment later
-        if not retried then
-            require("ui/uimanager"):scheduleIn(1, function() pcall(self.restoreXHeight, self, true) end)
-        end
-        return
-    end
-    local saved = tonumber(ui.doc_settings:readSetting(XH_KEY))
-    if not saved then self:rememberXHeight() return end   -- book without a saved x-height: this one
-    if math.abs(info.mm - saved) <= xHeightTolerance() then return end
-    local pt, px = sizeForXHeight(ui, saved)
-    dlog("restoreXHeight: saved", saved, "mm, now", info.mm, "mm ->", pt, "pt")
-    if pt and pt ~= ui.font.configurable.font_size then
-        rememberPreset(nil, nil)
-        setFontSize(ui, pt)
-    end
 end
 
 -- Applying buttons ----------------------------------------------------------
@@ -694,8 +637,6 @@ applyButtons = function(plugin, list)
         -- closed meanwhile (tap outside): don't bring it back
         local function rebuild()
             if plugin.settings_dialog == dlg then
-                -- the book is laid out now: keep its x-height in the sidecar (it travels with the book)
-                pcall(plugin.rememberXHeight, plugin)
                 plugin:onShowSettingsMenu()
                 -- NOTE: toggleBar() must act as a REFRESH of the top bar here.
                 -- If it is a real on/off switch, it flips on every change.
