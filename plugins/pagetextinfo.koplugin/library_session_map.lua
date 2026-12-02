@@ -18,6 +18,15 @@ Calendar
   still to come as an outline, today with a dark ring.
 - Tiles: days read and time read in the six months, current and longest streak, best day. Swipe up: the six months before (after the oldest,
   back to the most recent).
+- Tap on a day with reading (in the six months or in the month window): the day as in the Today view of the
+  reading-stats window (top_reading_sessions): total of the day and books, when it started and stopped, longest reading, best
+  hour, a chart by hour split by book and the books of the day, in a window over the calendar. Two fingers left / right
+  (or a swipe left / right): previous / next day. A tap on the window switches between this look and the same
+  day by hour (one row per hour with reading). A tap outside the window, a swipe up or down or Back closes it.
+- Tap on a month (its title or any square that is not a day read): that month in a window over the calendar, the
+  "Reading Days" month view of the reading-stats window (rounded day squares with their number, weekday letters, legend,
+  total and days read). Two fingers left / right (or a swipe left / right): previous / next month. A tap on a day
+  read opens its sessions (above). A tap outside the window or a swipe down closes it.
 
 Sessions
 - Every session of every book, the most recent first: date, book, pages, duration, wpm bar and wpm.
@@ -663,6 +672,24 @@ function LibraryCalendar:scrollScreen(dir)
     self.offset = new
 end
 
+-- Day (midnight timestamp) with reading under a screen position, or nil
+function LibraryCalendar:getDayAt(px, py)
+    for _, h in ipairs(self.day_hits or {}) do
+        if px >= h.x and px < h.x + h.w and py >= h.y and py < h.y + h.h then
+            return h.day
+        end
+    end
+end
+
+-- Month (key, see monthKey) under a screen position, or nil
+function LibraryCalendar:getMonthAt(px, py)
+    for _, h in ipairs(self.month_hits or {}) do
+        if px >= h.x and px < h.x + h.w and py >= h.y and py < h.y + h.h then
+            return h.key
+        end
+    end
+end
+
 -- One month at (mx, my); returns the days read and the time read in it
 function LibraryCalendar:paintMonth(bb, mx, my, key, today)
     local data = self.parent.data
@@ -672,6 +699,10 @@ function LibraryCalendar:paintMonth(bb, mx, my, key, today)
     local radius = math.floor(size / 4)
     local ring = math.max(2, Screen:scaleBySize(2))
     local grid_w = 7 * step - gap
+    -- The whole block of the month, for a tap on it (months before the first session have nothing to show)
+    if key >= self.first_key then
+        table.insert(self.month_hits, { x = mx, y = my, w = grid_w, h = self.block_h, key = key })
+    end
     local first = os.time{ year = year, month = month, day = 1, hour = 0 }
     local lead = (os.date("*t", first).wday + 5) % 7 -- Monday = 0
     local nb_days = os.date("*t", os.time{ year = year, month = month + 1, day = 0, hour = 12 }).day
@@ -700,6 +731,8 @@ function LibraryCalendar:paintMonth(bb, mx, my, key, today)
             if level > 0 then
                 days_read = days_read + 1
                 secs_read = secs_read + secs
+                -- Where this day is on the screen, for a tap (a whole step, gap included, is easier to hit)
+                table.insert(self.day_hits, { x = cx, y = cy, w = step, h = step, day = day })
             end
             if day == today then
                 -- Today: a dark ring around the color of the day
@@ -750,6 +783,7 @@ function LibraryCalendar:paintTo(bb, x, y)
     local x0 = x + math.floor((self.width - used_w) / 2)
     local y0 = y + Size.padding.large
     local days_read, secs_read = 0, 0
+    self.day_hits, self.month_hits = {}, {} -- rebuilt at every paint by paintMonth()
     for i = 0, MONTHS_PER_SCREEN - 1 do
         local key = oldest + i
         local mx = x0 + (i % self.cols) * (grid_w + self.block_gap)
@@ -1745,6 +1779,717 @@ end
 BookCard.onTapClose = BookCard.onClose
 BookCard.onSwipeClose = BookCard.onClose
 
+-- ===== Day card: one day as in the Today view of the reading-stats window, in a framed window =====
+-- Adapted from the Today view (buildTodayDayView, loadTodayData and TodayChart of top_reading_sessions): the total of
+-- the day and how many books, when it started and stopped, the longest reading and the best hour, a stacked chart with
+-- one bar per hour split in a segment per book (the rank number of each book is also in its badge in the list) and the
+-- books of the day with their time. It is built here from the sessions already loaded (every book), so the session
+-- in progress is not in it. A tap on the window switches between this look and the same day by hour (one row per hour
+-- with reading, each stretch read drawn inside the hour), as in the Today view. Two fingers left / right (or a swipe
+-- left / right): previous / next day. A tap outside the window, a swipe up or down, a multiswipe or Back closes it.
+
+local DAY_MAX_BOOKS = 5       -- books listed under the chart
+local DAY_SESSION_GAP = 120   -- seconds: readings closer than this are one session
+local DAY_COLORS = { "red", "orange", "yellow", "green", "olive", "cyan", "blue", "purple" }
+
+-- Look of the book with the given rank: colour screens, one colour per rank; black and white, solid dark with white
+-- text or white with a thick outline, alternating. Returns text colour, fill colour and border width
+local function dayRankStyle(rank)
+    if Screen.isColorEnabled and Screen:isColorEnabled() then
+        local ok, c = pcall(Blitbuffer.colorFromName, DAY_COLORS[(rank - 1) % #DAY_COLORS + 1])
+        if ok and c then return Blitbuffer.COLOR_BLACK, c, Size.border.thin end
+    end
+    if rank % 2 == 1 then
+        return Blitbuffer.COLOR_WHITE, Blitbuffer.Color8(48), Size.border.thin
+    end
+    return Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE, Screen:scaleBySize(2)
+end
+
+-- "1h 8m" / "25m"
+local function hoursMinutes(secs)
+    secs = math.max(0, math.floor(tonumber(secs) or 0))
+    local h, m = math.floor(secs / 3600), math.floor((secs % 3600) / 60)
+    if h > 0 then return string.format("%dh %dm", h, m) end
+    return string.format("%dm", m)
+end
+
+-- What the day card shows, from the sessions (times in seconds from midnight): { total, first, last, books =
+-- { { id, title, seconds, rank } }, hours = { [1..24] = { [rank] = seconds } }, best_hour, best_secs, longest,
+-- longest_start, day_start }, or nil when nothing was read that day
+local function loadDayData(data, day)
+    local dt = os.date("*t", day)
+    local day_end = os.time{ year = dt.year, month = dt.month, day = dt.day + 1, hour = 0 }
+    local periods, by_book = {}, {}
+    for _, s in ipairs(data.sessions) do -- oldest first
+        if s.start_time + s.duration > day and s.start_time < day_end then
+            local a = math.max(s.start_time, day) - day
+            local f = math.min(s.start_time + s.duration, day_end) - day
+            if f > a then
+                table.insert(periods, { book = s.id_book, s = a, f = f })
+                local b = by_book[s.id_book]
+                if not b then
+                    b = { id = s.id_book, title = s.book.title, seconds = 0 }
+                    by_book[s.id_book] = b
+                end
+                b.seconds = b.seconds + (f - a)
+            end
+        end
+    end
+    if #periods == 0 then return nil end
+    -- Books ranked by time (1 = the longest)
+    local books = {}
+    for _, b in pairs(by_book) do table.insert(books, b) end
+    table.sort(books, function(a, b)
+        if a.seconds ~= b.seconds then return a.seconds > b.seconds end
+        return a.id < b.id
+    end)
+    local rank_of, total = {}, 0
+    for i, b in ipairs(books) do
+        b.rank = i
+        rank_of[b.id] = i
+        total = total + b.seconds
+    end
+    local out = { total = total, books = books, hours = {}, day_start = day, longest = 0, longest_start = 0 }
+    for h = 1, 24 do out.hours[h] = {} end
+    local hour_total = {}
+    local cur_s, cur_f
+    for _, p in ipairs(periods) do
+        if not out.first or p.s < out.first then out.first = p.s end
+        if not out.last or p.f > out.last then out.last = p.f end
+        local rank = rank_of[p.book]
+        for h = math.floor(p.s / 3600), math.floor((p.f - 1) / 3600) do
+            if h >= 0 and h < 24 then
+                local sec = math.min(p.f, (h + 1) * 3600) - math.max(p.s, h * 3600)
+                if sec > 0 then
+                    out.hours[h + 1][rank] = (out.hours[h + 1][rank] or 0) + sec
+                    hour_total[h] = (hour_total[h] or 0) + sec
+                end
+            end
+        end
+        -- Readings less than DAY_SESSION_GAP apart count as one session
+        if cur_f and p.s - cur_f <= DAY_SESSION_GAP then
+            cur_f = math.max(cur_f, p.f)
+        else
+            cur_s, cur_f = p.s, p.f
+        end
+        if cur_f - cur_s > out.longest then
+            out.longest, out.longest_start = cur_f - cur_s, cur_s
+        end
+    end
+    out.best_hour, out.best_secs = 0, 0
+    for h, sec in pairs(hour_total) do
+        if sec > out.best_secs then out.best_hour, out.best_secs = h, sec end
+    end
+    -- The stretches read inside each hour (seconds from the start of the hour), readings that touch merged
+    out.hour_segments = {}
+    for h = 1, 24 do out.hour_segments[h] = {} end
+    for _, p in ipairs(periods) do
+        for h = math.floor(p.s / 3600), math.floor((p.f - 1) / 3600) do
+            if h >= 0 and h < 24 then
+                local a = math.max(p.s, h * 3600) - h * 3600
+                local b = math.min(p.f, (h + 1) * 3600) - h * 3600
+                if b > a then table.insert(out.hour_segments[h + 1], { a, b }) end
+            end
+        end
+    end
+    for h = 1, 24 do
+        local list = out.hour_segments[h]
+        table.sort(list, function(x, y) return x[1] < y[1] end)
+        local merged = {}
+        for _, seg in ipairs(list) do
+            local last = merged[#merged]
+            if last and seg[1] <= last[2] + DAY_SESSION_GAP / 4 then
+                last[2] = math.max(last[2], seg[2])
+            else
+                table.insert(merged, { seg[1], seg[2] })
+            end
+        end
+        out.hour_segments[h] = merged
+    end
+    return out
+end
+
+-- The hours of the day on their side: one row per hour with reading (the hours without it are skipped), the hour on
+-- the left, the time on the right and, between them, the hour as a light track with each stretch read drawn where it
+-- happened. The axis on top is in minutes. rows = { { hour, secs } }
+local function dayHourRows(info)
+    local totals, rows = {}, {}
+    for h = 1, 24 do
+        local t = 0
+        for _, sec in pairs(info.hours[h]) do t = t + sec end
+        totals[h] = t
+        if t >= 30 then table.insert(rows, { hour = h, secs = t }) end
+    end
+    if #rows == 0 then -- very little reading: every hour that has some
+        for h = 1, 24 do
+            if totals[h] > 0 then table.insert(rows, { hour = h, secs = totals[h] }) end
+        end
+    end
+    return rows
+end
+
+-- Green on a colour screen, dark grey on black and white
+local function dayHoursFill()
+    if Screen.isColorEnabled and Screen:isColorEnabled() then
+        local ok, c = pcall(Blitbuffer.colorFromName, "green")
+        if ok and c then return c end
+    end
+    return Blitbuffer.Color8(90)
+end
+
+local function paintDayHours(bb, x, y, w, rows, segments, face, row_h, current)
+    local th = TextWidget.getTextHeight("0", face)
+    local gap_l = Size.padding.large
+    local label_w, value_w, peak, max_secs = 0, 0, nil, 0
+    for _, r in ipairs(rows) do
+        label_w = math.max(label_w, textWidth("00", face))
+        value_w = math.max(value_w, textWidth(hoursMinutes(r.secs), face))
+        if r.secs > max_secs then max_secs, peak = r.secs, r.hour end
+    end
+    label_w, value_w = label_w + gap_l, value_w + gap_l
+    local plot_x, plot_w = x + label_w, w - label_w - value_w
+    local top = y + th + Size.padding.small
+    local rows_h = #rows * row_h
+    -- Soft band behind the current hour
+    for i, r in ipairs(rows) do
+        if r.hour == current then
+            bb:paintRect(x, top + (i - 1) * row_h, w, row_h, Blitbuffer.Color8(0xEE))
+        end
+    end
+    -- Grid: 0, 30 and 60 minutes, the axis on top
+    for i = 0, 2 do
+        local gx = plot_x + math.floor(plot_w * i / 2)
+        bb:paintRect(gx, top, Size.line.thin, rows_h, i == 0 and COLOR_MUTED or COLOR_TRACK)
+        local str = tostring(30 * i)
+        local tx = math.max(x, math.min(gx - math.floor(textWidth(str, face) / 2), x + w - textWidth(str, face)))
+        paintColored(bb, str, face, tx, y, COLOR_MUTED)
+    end
+    local fill = dayHoursFill()
+    local bar_h = math.floor(row_h * 0.62)
+    local border = Size.border.thin
+    for i, r in ipairs(rows) do
+        local ry = top + (i - 1) * row_h
+        local by = ry + math.floor((row_h - bar_h) / 2)
+        bb:paintRect(plot_x, by, plot_w, bar_h, COLOR_TRACK)
+        for _, seg in ipairs(segments[r.hour] or {}) do
+            local sx = plot_x + math.floor(plot_w * seg[1] / 3600)
+            local sw = math.max(3, math.floor(plot_w * (seg[2] - seg[1]) / 3600 + 0.5))
+            sw = math.min(sw, plot_x + plot_w - sx)
+            bb:paintRect(sx, by, sw, bar_h, Blitbuffer.COLOR_BLACK)
+            if sw - 2 * border > 0 and bar_h - 2 * border > 0 then
+                bb:paintRect(sx + border, by + border, sw - 2 * border, bar_h - 2 * border, fill)
+            end
+        end
+        local ty = ry + math.floor((row_h - th) / 2)
+        local ls = string.format("%02d", r.hour - 1)
+        paintColored(bb, ls, face, x + label_w - gap_l - textWidth(ls, face), ty,
+                     r.hour == current and Blitbuffer.COLOR_BLACK or COLOR_MUTED, r.hour == current or r.hour == peak)
+        local vs = hoursMinutes(r.secs)
+        paintColored(bb, vs, face, x + w - textWidth(vs, face), ty, Blitbuffer.COLOR_BLACK)
+    end
+end
+
+-- Stacked bars of the day: one per hour, as tall as the minutes read in it, a segment per book (bottom: book 1)
+local function paintDayChart(bb, x, y, w, h, hours, nb_books, face)
+    local th = TextWidget.getTextHeight("0", face)
+    local totals, max_total = {}, 0
+    for i = 1, 24 do
+        local t = 0
+        for _, sec in pairs(hours[i]) do t = t + sec end
+        totals[i] = t
+        if t > max_total then max_total = t end
+    end
+    local max_min = max_total / 60
+    -- Axis maximum in minutes: 15, 30, 60, or a multiple of 60
+    local y_max = (max_min <= 15 and 15) or (max_min <= 30 and 30) or (math.ceil(max_min / 60) * 60)
+    local gap_l = Size.padding.large
+    local axis_w = textWidth(tostring(y_max), face) + gap_l
+    local plot_top = y + th + Size.padding.small
+    local plot_h = h - (th + Size.padding.small) - th - gap_l
+    local plot_x, plot_w = x + axis_w, w - axis_w
+    local base = plot_top + plot_h
+    local slot = plot_w / 24
+    local bar_w = math.max(2, math.floor(slot * 0.74))
+    -- Grid: 0, half and full scale, with their labels
+    for i = 0, 2 do
+        local gy = base - math.floor(plot_h * i / 2)
+        bb:paintRect(plot_x, gy, plot_w, Size.line.thin, i == 0 and COLOR_MUTED or COLOR_TRACK)
+        local str = tostring(math.floor(y_max * i / 2))
+        paintColored(bb, str, face, plot_x - gap_l - textWidth(str, face), gy - math.floor(th / 2), COLOR_MUTED)
+    end
+    for i = 1, 24 do
+        local cx = plot_x + math.floor((i - 0.5) * slot)
+        local bx = cx - math.floor(bar_w / 2)
+        local cursor = base
+        for rank = 1, nb_books do
+            local sec = hours[i][rank]
+            if sec and sec > 0 then
+                local sh = math.max(2, math.floor(plot_h * (sec / 60) / y_max + 0.5))
+                local _fg, fill, border = dayRankStyle(rank)
+                local sy = cursor - sh
+                local b = math.min(border, math.floor(bar_w / 2), math.floor(sh / 2))
+                bb:paintRect(bx, sy, bar_w, sh, Blitbuffer.COLOR_BLACK)
+                if b > 0 and sh - 2 * b > 0 then
+                    bb:paintRect(bx + b, sy + b, bar_w - 2 * b, sh - 2 * b, fill)
+                end
+                cursor = sy
+            end
+        end
+        if totals[i] >= 30 and cursor < base then
+            local str = tostring(math.floor(totals[i] / 60 + 0.5))
+            paintColored(bb, str, face, cx - math.floor(textWidth(str, face) / 2), cursor - th - 1, Blitbuffer.COLOR_BLACK)
+        end
+        if (i - 1) % 3 == 0 then
+            local str = string.format("%02d", i - 1)
+            paintColored(bb, str, face, cx - math.floor(textWidth(str, face) / 2), base + gap_l, COLOR_MUTED)
+        end
+    end
+end
+
+local DayCard = InputContainer:extend{
+    modal = true,
+    day = nil,    -- midnight timestamp of the day
+    parent = nil, -- the LibrarySessionMap (its data)
+    mode = "today", -- "today" (stacked chart and books) or "today_hours" (one row per hour)
+}
+
+function DayCard:init()
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    self.pad = Screen:scaleBySize(18)
+    self.width = math.floor(math.min(sw, sh) * 0.94)
+    self.inner_w = self.width - 2 * self.pad
+    self.title_face = Font:getFace("smallinfofont", 20)
+    self.hero_face = Font:getFace("smallinfofont", 34)
+    self.sub_face = Font:getFace("smallinfofont", 18)
+    self.value_face = Font:getFace("smallinfofont", 20)
+    self.label_face = Font:getFace("smallinfofont", 12)
+    self.chart_face = Font:getFace("smallinfofont", 13)
+    self.text_face = Font:getFace("smallinfofont", 15)
+    self.title_h = TextWidget.getTextHeight("0", self.title_face)
+    self.hero_h = TextWidget.getTextHeight("0", self.hero_face)
+    self.sub_h = TextWidget.getTextHeight("0", self.sub_face)
+    self.value_h = TextWidget.getTextHeight("0", self.value_face)
+    self.label_h = TextWidget.getTextHeight("0", self.label_face)
+    self.text_h = TextWidget.getTextHeight("0", self.text_face)
+    self.badge = self.text_h + Screen:scaleBySize(6)
+    self.row_h = self.badge + Size.padding.large
+    self.first_day = midnight(self.parent.data.sessions[1].start_time)
+    if Device:isTouchDevice() then
+        local full = Geom:new{ x = 0, y = 0, w = sw, h = sh }
+        self.ges_events = {
+            TapClose = { GestureRange:new{ ges = "tap", range = full } },
+            SwipeClose = { GestureRange:new{ ges = "swipe", range = full } },
+            MultiSwipeClose = { GestureRange:new{ ges = "multiswipe", range = full } },
+            TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = full } },
+        }
+    end
+    if Device:hasKeys() then
+        self.key_events = { Close = { { Device.input.group.Back } } }
+    end
+    self:build()
+end
+
+-- Data and layout of the day shown (again after changing day: the number of books changes the height)
+function DayCard:build()
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    self.info = loadDayData(self.parent.data, self.day)
+    self.title = os.date("%A %d %B %Y", self.day)
+    local h = self.pad + self.title_h + Size.padding.large
+    if not self.info then
+        h = h + self.sub_h + Size.padding.large + self.pad
+    else
+        self.tiles_h = self.value_h + Size.padding.small + self.label_h
+        h = h + self.hero_h + Size.padding.large + self.tiles_h + Size.padding.large
+        if self.mode == "today_hours" then
+            -- One row per hour with reading; the rows get thinner when they would not fit
+            local ch = TextWidget.getTextHeight("0", self.chart_face)
+            self.hour_rows = dayHourRows(self.info)
+            local head = ch + Size.padding.small
+            local natural = math.max(Screen:scaleBySize(26), ch + Size.padding.default)
+            self.hour_row_h = math.max(ch + 2, math.min(natural,
+                math.floor((math.floor(sh * 0.45) - head) / math.max(1, #self.hour_rows))))
+            self.chart_h = head + #self.hour_rows * self.hour_row_h + Size.padding.small
+            h = h + self.chart_h + self.pad
+        else
+            self.chart_h = math.min(Screen:scaleBySize(200), math.floor(sh * 0.26))
+            local shown = math.min(#self.info.books, DAY_MAX_BOOKS)
+            self.more = #self.info.books - shown
+            h = h + self.chart_h + Size.padding.large + shown * self.row_h
+                + (self.more > 0 and (self.label_h + Size.padding.large) or 0) + self.pad
+        end
+    end
+    self.height = h
+    self.dimen = Geom:new{
+        x = math.floor((sw - self.width) / 2),
+        y = math.max(0, math.floor((sh - self.height) / 2)),
+        w = self.width,
+        h = self.height,
+    }
+end
+
+function DayCard:paintTo(bb, x, y)
+    local d = self.dimen
+    local x0, y0 = d.x, d.y
+    local ix, W = x0 + self.pad, self.inner_w
+    -- Window: white, thick black border, a light shadow on the right and bottom
+    local shadow = Screen:scaleBySize(4)
+    bb:paintRect(x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
+    bb:paintRect(x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
+    bb:paintBorder(x0, y0, d.w, d.h, Size.border.thick, Blitbuffer.COLOR_BLACK)
+    local cy = y0 + self.pad
+    paintColored(bb, self.title, self.title_face, ix, cy, COLOR_MUTED, true, W)
+    cy = cy + self.title_h + Size.padding.large
+    local info = self.info
+    if not info then
+        local str = "No reading this day"
+        paintColored(bb, str, self.sub_face, ix + math.floor((W - math.min(W, textWidth(str, self.sub_face))) / 2), cy,
+                     Blitbuffer.COLOR_BLACK, true, W)
+        return
+    end
+    local function clock(secs) return os.date("%H:%M", info.day_start + secs) end
+    -- The total of the day, big, and how many books
+    local total = string.format("%dh %02dm", math.floor(info.total / 3600), math.floor((info.total % 3600) / 60))
+    local nb = #info.books
+    local books = string.format("%d %s", nb, nb == 1 and "book" or "books")
+    local gap = Size.padding.large
+    local tw, bw = textWidth(total, self.hero_face), textWidth(books, self.sub_face)
+    local hx = ix + math.max(0, math.floor((W - tw - gap - bw) / 2))
+    paintColored(bb, total, self.hero_face, hx, cy, Blitbuffer.COLOR_BLACK, true)
+    paintColored(bb, books, self.sub_face, hx + tw + gap, cy + self.hero_h - self.sub_h - Size.padding.small, COLOR_MUTED, true)
+    cy = cy + self.hero_h + Size.padding.large
+    -- Started, last read, longest reading and best hour
+    paintTiles(bb, ix, cy, W, {
+        { clock(info.first), "Started" },
+        { clock(info.last), "Last read" },
+        { hoursMinutes(info.longest), "Longest " .. clock(info.longest_start) },
+        { hoursMinutes(info.best_secs), string.format("Best hour %02d", info.best_hour) },
+    }, self.value_face, self.label_face, self.value_h)
+    cy = cy + self.tiles_h + Size.padding.large
+    if self.mode == "today_hours" then
+        -- The same day by hour (the current hour has a band when the day is today)
+        local now = os.date("*t")
+        local d = os.date("*t", self.day)
+        local is_today = d.year == now.year and d.yday == now.yday
+        paintDayHours(bb, ix, cy, W, self.hour_rows, info.hour_segments, self.chart_face, self.hour_row_h,
+                      is_today and (now.hour + 1) or nil)
+        return
+    end
+    -- Chart of the hours
+    paintDayChart(bb, ix, cy, W, self.chart_h, info.hours, nb, self.chart_face)
+    cy = cy + self.chart_h + Size.padding.large
+    -- The books: rank in a badge, title with a bar (share of the longest book), time on the right
+    local longest = info.books[1].seconds
+    local time_w = Screen:scaleBySize(70)
+    local text_w = W - self.badge - time_w - 2 * Size.padding.large
+    local shown = math.min(nb, DAY_MAX_BOOKS)
+    for i = 1, shown do
+        local b = info.books[i]
+        local fg, fill, border = dayRankStyle(b.rank)
+        local ry = cy + (i - 1) * self.row_h
+        local radius = Screen:scaleBySize(6)
+        roundedRect(bb, ix, ry, self.badge, self.badge, Blitbuffer.COLOR_BLACK, radius)
+        roundedRect(bb, ix + border, ry + border, self.badge - 2 * border, self.badge - 2 * border, fill,
+                    math.max(0, radius - border))
+        local rs = tostring(b.rank)
+        paintColored(bb, rs, self.text_face, ix + math.floor((self.badge - textWidth(rs, self.text_face)) / 2),
+                     ry + math.floor((self.badge - self.text_h) / 2), fg, true)
+        local tx = ix + self.badge + Size.padding.large
+        paintText(bb, b.title, self.text_face, tx, ry, text_w)
+        local bar_h = Screen:scaleBySize(5)
+        local by = ry + self.text_h + Size.padding.small
+        roundedRect(bb, tx, by, text_w, bar_h, COLOR_TRACK, math.floor(bar_h / 2))
+        roundedRect(bb, tx, by, math.max(bar_h, math.floor(text_w * (longest > 0 and b.seconds / longest or 0))), bar_h,
+                    Blitbuffer.Color8(30), math.floor(bar_h / 2))
+        local ts = hoursMinutes(b.seconds)
+        paintColored(bb, ts, self.text_face, ix + W - textWidth(ts, self.text_face), ry, Blitbuffer.COLOR_BLACK, true)
+    end
+    if self.more > 0 then
+        paintColored(bb, string.format("+ %d more", self.more), self.label_face, ix,
+                     cy + shown * self.row_h, COLOR_MUTED)
+    end
+end
+
+-- Previous (-1) / next (+1) day: not past today, not before the first session
+function DayCard:move(step)
+    local t = os.date("*t", self.day)
+    local nd = midnight(os.time{ year = t.year, month = t.month, day = t.day + step, hour = 12 })
+    if nd > midnight(os.time()) or nd < self.first_day then return true end
+    self.day = nd
+    local old = self.dimen
+    self:build()
+    UIManager:setDirty("all", "ui", old) -- the old window may have been taller
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+function DayCard:onTwoFingerSwipe(_, ges)
+    local direction = ges and ges.direction
+    if direction == "west" then return self:move(-1) end
+    if direction == "east" then return self:move(1) end
+    return true
+end
+
+function DayCard:onSwipeClose(_, ges)
+    local direction = ges and ges.direction
+    if direction == "west" then return self:move(-1) end
+    if direction == "east" then return self:move(1) end
+    return self:onClose()
+end
+
+function DayCard:onShow()
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+function DayCard:onClose()
+    UIManager:close(self)
+    UIManager:setDirty(nil, "ui")
+    return true
+end
+DayCard.onMultiSwipeClose = DayCard.onClose
+
+-- A tap on the window: today <-> today by hour (as in the Today view); outside the window: close
+function DayCard:onTapClose(_, ges)
+    local d, p = self.dimen, ges and ges.pos
+    if not p or p.x < d.x or p.x >= d.x + d.w or p.y < d.y or p.y >= d.y + d.h then
+        return self:onClose()
+    end
+    if not self.info then return true end -- nothing to switch on an empty day
+    self.mode = self.mode == "today_hours" and "today" or "today_hours"
+    local old = self.dimen
+    self:build()
+    UIManager:setDirty("all", "ui", old)
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+-- ===== Month card: one month as a calendar, in a framed window over the calendar view =====
+-- Adapted from the month view ("Reading Days": MonthGrid and buildMonthView) of the reading-stats window: rounded day
+-- squares with their number, weekday letters on top, today with a dark ring, days to come as an outline, the legend
+-- and a summary line under it. The squares use the levels of this calendar (< 15m ... 1h +), so a month looks the same
+-- here as in the six months. Two fingers left / right (or a swipe left / right): previous / next month. A tap on a day
+-- read: its sessions (DayCard). A tap outside the window, a swipe down, a multiswipe or a key closes it.
+
+local MonthCard = InputContainer:extend{
+    modal = true,
+    year = nil,
+    month = nil,
+    parent = nil, -- the LibrarySessionMap (its data, and the window of a day)
+}
+
+function MonthCard:init()
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    self.pad = Screen:scaleBySize(18)
+    self.width = math.floor(math.min(sw, sh) * 0.94)
+    self.inner_w = self.width - 2 * self.pad
+    self.title_face = Font:getFace("smallinfofont", 22)
+    self.num_face = Font:getFace("smallinfofont", 15)
+    self.letter_face = Font:getFace("smallinfofont", 13)
+    self.small_face = Font:getFace("smallinfofont", 12)
+    self.sum_face = Font:getFace("smallinfofont", 14)
+    self.title_h = TextWidget.getTextHeight("0", self.title_face)
+    self.num_h = TextWidget.getTextHeight("0", self.num_face)
+    self.letter_h = TextWidget.getTextHeight("0", self.letter_face)
+    self.small_h = TextWidget.getTextHeight("0", self.small_face)
+    self.sum_h = TextWidget.getTextHeight("0", self.sum_face)
+    self.first_key = monthKey(os.date("*t", self.parent.data.sessions[1].start_time))
+    self.now_key = monthKey(os.date("*t", os.time()))
+    if Device:isTouchDevice() then
+        local full = Geom:new{ x = 0, y = 0, w = sw, h = sh }
+        self.ges_events = {
+            TapClose = { GestureRange:new{ ges = "tap", range = full } },
+            SwipeClose = { GestureRange:new{ ges = "swipe", range = full } },
+            MultiSwipeClose = { GestureRange:new{ ges = "multiswipe", range = full } },
+            TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = full } },
+        }
+    end
+    if Device:hasKeys() then
+        self.key_events = { Close = { { Device.input.group.Back } } }
+    end
+    self:build()
+end
+
+-- Layout and totals of the month shown (again after changing month: the number of rows changes)
+function MonthCard:build()
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local year, month = self.year, self.month
+    local data = self.parent.data
+    self.step = math.min(math.floor(self.inner_w / 7), Screen:scaleBySize(56))
+    self.sq_gap = math.max(2, math.floor(self.step * 0.1))
+    local first = os.time{ year = year, month = month, day = 1, hour = 12 }
+    self.lead = (os.date("*t", first).wday + 5) % 7 -- Monday = 0
+    self.nb_days = os.date("*t", os.time{ year = year, month = month + 1, day = 0, hour = 12 }).day
+    self.rows = math.ceil((self.lead + self.nb_days) / 7)
+    -- Totals of the month (days already lived)
+    local today = midnight(os.time())
+    local secs, days_read = 0, 0
+    for d = 1, self.nb_days do
+        local day = os.time{ year = year, month = month, day = d, hour = 0 }
+        local s = data.day_secs[day]
+        if s and day <= today then
+            secs = secs + s
+            if dayLevel(s) > 0 then days_read = days_read + 1 end
+        end
+    end
+    local current = monthKey({ year = year, month = month }) == self.now_key
+    if secs > 0 then
+        self.summary = string.format("%s  ·  %d %s  ·  %s a day", shortDuration(secs), days_read,
+            days_read == 1 and "day read" or "days read",
+            shortDuration(secs / (current and tonumber(os.date("%d")) or self.nb_days)))
+    else
+        self.summary = "Nothing read this month"
+    end
+    self.title = FULL_MONTH_NAMES[month] .. " " .. year
+    self.head_h = self.letter_h + Size.padding.large
+    self.legend_h = self.small_h
+    self.height = self.pad + self.title_h + Size.padding.large + self.head_h + self.rows * self.step
+                  + Size.padding.large + self.legend_h + Size.padding.large + self.sum_h + self.pad
+    self.dimen = Geom:new{
+        x = math.floor((sw - self.width) / 2),
+        y = math.max(0, math.floor((sh - self.height) / 2)),
+        w = self.width,
+        h = self.height,
+    }
+    self.day_hits = {}
+end
+
+function MonthCard:paintTo(bb, x, y)
+    local d = self.dimen
+    local x0, y0 = d.x, d.y
+    self.day_hits = {}
+    -- Window: white, thick black border, a light shadow on the right and bottom
+    local shadow = Screen:scaleBySize(4)
+    bb:paintRect(x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
+    bb:paintRect(x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
+    bb:paintBorder(x0, y0, d.w, d.h, Size.border.thick, Blitbuffer.COLOR_BLACK)
+    local ix = x0 + self.pad
+    local W = self.inner_w
+    -- Title
+    paintColored(bb, self.title, self.title_face, ix, y0 + self.pad, Blitbuffer.COLOR_BLACK, true, W)
+    -- Weekday letters, then the days
+    local step, gap = self.step, self.sq_gap
+    local size = step - gap
+    local radius = math.floor(size / 4)
+    local ring = math.max(2, Screen:scaleBySize(2))
+    local grid_w = 7 * step - gap
+    local gx = ix + math.floor((W - grid_w) / 2)
+    local ly = y0 + self.pad + self.title_h + Size.padding.large
+    local letters = { "M", "T", "W", "T", "F", "S", "S" }
+    for c = 0, 6 do
+        local lw = textWidth(letters[c + 1], self.letter_face)
+        paintColored(bb, letters[c + 1], self.letter_face, gx + c * step + math.floor((size - lw) / 2), ly, COLOR_MUTED)
+    end
+    local gy = ly + self.head_h
+    local today = midnight(os.time())
+    local data = self.parent.data
+    for dnum = 1, self.nb_days do
+        local idx = self.lead + dnum - 1
+        local cx = gx + (idx % 7) * step
+        local cy = gy + math.floor(idx / 7) * step
+        local day = os.time{ year = self.year, month = self.month, day = dnum, hour = 0 }
+        local str = tostring(dnum)
+        local nx = cx + math.floor((size - textWidth(str, self.num_face)) / 2)
+        local ny = cy + math.floor((size - self.num_h) / 2)
+        if day > today then
+            -- A day still to come: only an outline and a light number
+            roundedRect(bb, cx, cy, size, size, COLOR_TRACK, radius)
+            roundedRect(bb, cx + Size.border.thin, cy + Size.border.thin, size - 2 * Size.border.thin,
+                        size - 2 * Size.border.thin, Blitbuffer.COLOR_WHITE, math.max(0, radius - Size.border.thin))
+            paintColored(bb, str, self.num_face, nx, ny, Blitbuffer.Color8(0x96))
+        else
+            local level = dayLevel(data.day_secs[day])
+            local fill = Blitbuffer.Color8(LEVEL_FILL[level])
+            if level > 0 then
+                table.insert(self.day_hits, { x = cx, y = cy, w = step, h = step, day = day })
+            end
+            if day == today then
+                roundedRect(bb, cx, cy, size, size, Blitbuffer.COLOR_BLACK, radius)
+                roundedRect(bb, cx + ring, cy + ring, size - 2 * ring, size - 2 * ring, fill, math.max(0, radius - ring))
+            else
+                roundedRect(bb, cx, cy, size, size, fill, radius)
+            end
+            local fg = (level >= 3 and Blitbuffer.COLOR_WHITE) or (level == 0 and COLOR_MUTED) or Blitbuffer.COLOR_BLACK
+            paintColored(bb, str, self.num_face, nx, ny, fg, day == today)
+        end
+    end
+    -- Legend, centered: [] < 15m  [] < 30m  [] < 1h  [] 1h +
+    local ey = gy + self.rows * step + Size.padding.large
+    local sq = math.floor(self.small_h * 0.85)
+    local item_gap = Size.padding.large + Size.padding.default
+    local legend_w = 0
+    for i, label in ipairs(LEGEND_LABELS) do
+        legend_w = legend_w + sq + Size.padding.small + textWidth(label, self.small_face) + (i > 1 and item_gap or 0)
+    end
+    local lx = x0 + math.floor((self.width - legend_w) / 2)
+    for level = 1, 4 do
+        roundedRect(bb, lx, ey + math.floor((self.small_h - sq) / 2), sq, sq, Blitbuffer.Color8(LEVEL_FILL[level]),
+                    math.floor(sq / 4))
+        lx = lx + sq + Size.padding.small
+        lx = lx + paintColored(bb, LEGEND_LABELS[level], self.small_face, lx, ey, COLOR_MUTED) + item_gap
+    end
+    -- Summary, centered
+    local sy = ey + self.legend_h + Size.padding.large
+    local tw = math.min(W, textWidth(self.summary, self.sum_face))
+    paintColored(bb, self.summary, self.sum_face, x0 + math.floor((self.width - tw) / 2), sy, COLOR_MUTED, false, W)
+end
+
+-- Previous (-1) / next (+1) month: not past the current month, not before the first session
+function MonthCard:move(step)
+    local key = monthKey({ year = self.year, month = self.month }) + step
+    if key > self.now_key or key < self.first_key then return true end
+    self.year, self.month = math.floor(key / 12), key % 12 + 1
+    local old = self.dimen
+    self:build()
+    UIManager:setDirty("all", "ui", old) -- the old window may have been taller
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+local function monthStep(direction)
+    return (direction == "west" and -1) or (direction == "east" and 1) or nil
+end
+
+function MonthCard:onTwoFingerSwipe(_, ges)
+    local step = monthStep(ges and ges.direction)
+    if step then return self:move(step) end
+    return true
+end
+
+function MonthCard:onSwipeClose(_, ges)
+    local direction = ges and ges.direction
+    if direction == "south" then return self:onClose() end
+    local step = monthStep(direction)
+    if step then return self:move(step) end
+    return true
+end
+
+function MonthCard:onTapClose(_, ges)
+    local d = self.dimen
+    local p = ges and ges.pos
+    if not p or p.x < d.x or p.x >= d.x + d.w or p.y < d.y or p.y >= d.y + d.h then
+        return self:onClose() -- outside the window
+    end
+    for _, h in ipairs(self.day_hits) do
+        if p.x >= h.x and p.x < h.x + h.w and p.y >= h.y and p.y < h.y + h.h then
+            self.parent:showDaySessions(h.day)
+            break
+        end
+    end
+    return true
+end
+
+function MonthCard:onShow()
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+function MonthCard:onClose()
+    UIManager:close(self)
+    UIManager:setDirty(nil, "ui")
+    return true
+end
+MonthCard.onMultiSwipeClose = MonthCard.onClose
+
 -- ===== Widget =====
 
 local VIEWS = { "books", "calendar", "sessions", "months", "speed", "hours", "fonts" }
@@ -1869,8 +2614,29 @@ function LibrarySessionMap:getBookAt(ges)
     end
 end
 
+-- A day (midnight timestamp) as in the Today view of the reading-stats window, in a window over this one
+function LibrarySessionMap:showDaySessions(day)
+    UIManager:show(DayCard:new{ day = day, parent = self })
+end
+
+-- A month (key, see monthKey) as a calendar, in a window over this one
+function LibrarySessionMap:showMonth(key)
+    UIManager:show(MonthCard:new{ year = math.floor(key / 12), month = key % 12 + 1, parent = self })
+end
+
 function LibrarySessionMap:onTap(_, ges)
-    -- Taps never change the view; on a book, its session map (over this one)
+    -- Taps never change the view. In the calendar: on a day with reading, its sessions; on the rest of a month, the month
+    if self.view_mode == "calendar" and self.view_widget and ges.pos.y >= self.content_top then
+        local day = self.view_widget:getDayAt(ges.pos.x, ges.pos.y)
+        if day then
+            self:showDaySessions(day)
+        else
+            local key = self.view_widget:getMonthAt(ges.pos.x, ges.pos.y)
+            if key then self:showMonth(key) end
+        end
+        return true
+    end
+    -- In the books view: on a book, its session map (over this one)
     local b = self:getBookAt(ges)
     if b then
         if b.ref_sessions > 0 and self.pti and self.pti.onShowSessionBookMapForBook then
