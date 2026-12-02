@@ -104,6 +104,13 @@ local CONTRAST_DEFAULT = 15
 -- The middle one (XH_DEFAULT) is also what "Reset defaults" applies. The pt values are only used when the x-height cannot be measured.
 local XH_SMALL, XH_DEFAULT, XH_BIG = 1.50, 1.70, 1.90
 local PT_DEFAULT_SIZE = 9.5
+-- The x-height of a book travels in its sidecar (see rememberXHeight). A size preset saves its TARGET (1.5), not what the
+-- screen could draw (1.48 on one, 1.52 on another): on every device the preset then shows as active.
+local XH_KEY = "pti_xheight_mm"
+local function saveXHeightTarget(ui, mm)
+    local ds = ui and ui.doc_settings
+    if ds and mm then ds:saveSetting(XH_KEY, mm) end
+end
 local PT_SMALL, PT_BIG = 8.5, 11
 local function defaultFontSize()
     return PT_DEFAULT_SIZE
@@ -404,6 +411,9 @@ end
 -- the x-height is already the target, so tapping the active preset does not lay the book out again.
 local function setFontXHeight(ui, target_mm, fallback_pt)
     local pt, px = sizeForXHeight(ui, target_mm)
+    -- pt is nil only when the x-height cannot be measured; when the size now set is already the target it comes back
+    -- without px, and the target must be saved too
+    if pt then saveXHeightTarget(ui, target_mm) end
     pt = pt or fallback_pt
     dlog("setFontXHeight:", target_mm, "mm ->", pt, "pt")
     rememberPreset(target_mm, px, ui.font and ui.font.font_face)
@@ -562,6 +572,7 @@ local function resetDefaults(ui)
     -- out yet, so the x-height of the new face could not be checked against the page. Asked for a face that is not the
     -- one in the book, the x-height comes from the font itself (rem of the book included)
     local pt, px = sizeForXHeight(ui, XH_DEFAULT, face)
+    if pt then saveXHeightTarget(ui, XH_DEFAULT) end
     pt = pt or defaultFontSize()
     rememberPreset(XH_DEFAULT, px, face)
     rerenderOnce(ui, function()
@@ -589,8 +600,6 @@ end
 -- device where it is not the saved one, the size is worked out again for this screen. The saved value is only
 -- written when the x-height is not the saved one (more than half a row of pixels away), so two screens with different
 -- rows do not keep pushing it back and forth (1.52 on one, 1.48 on the other: both are "1.5").
-local XH_KEY = "pti_xheight_mm"
-
 function PageTextInfo:rememberXHeight()
     local ui = self.ui
     local ds = ui and ui.doc_settings
