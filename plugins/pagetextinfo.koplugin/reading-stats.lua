@@ -35,6 +35,7 @@ local ReadingHoursWindow = InputContainer:extend({
 
 function ReadingHoursWindow:init()
 	self.show_all_days = G_reader_settings:readSetting("reading_hours_show_all_days") or false
+	self.show_sessions = G_reader_settings:readSetting("reading_hours_show_sessions") or false
 	local screen_width = Screen:getWidth()
 	local screen_height = Screen:getHeight()
 	local w_width = math.floor(screen_width * 0.7)
@@ -114,6 +115,37 @@ function ReadingHoursWindow:init()
 		)
 
 		local ok, pre_result = pcall(conn.exec, conn, sql_stmt)
+
+		-- Sessions of each day (same table as the daily totals), only when the sessions view is on
+		local sessions_by_date = {}
+		if ok and self.show_sessions then
+			local sess_sql = string.format(
+				[[
+                SELECT
+                    strftime('%%Y-%%m-%%d', w.start_time, 'unixepoch', 'localtime') AS date,
+                    w.start_time AS st,
+                    w.duration AS dur,
+                    COALESCE(b.title, '') AS title
+                FROM wpm_stat_data w
+                LEFT JOIN book b ON w.id_book = b.id
+                WHERE w.start_time > %d AND w.duration > 0
+                ORDER BY w.start_time ASC;
+            ]],
+				cutoff_time
+			)
+			local ok_s, sres = pcall(conn.exec, conn, sess_sql)
+			if ok_s and sres and sres.date then
+				for i = 1, #sres.date do
+					local d = tostring(sres.date[i])
+					sessions_by_date[d] = sessions_by_date[d] or {}
+					table.insert(sessions_by_date[d], {
+						start = tonumber(sres.st[i]) or 0,
+						dur = tonumber(sres.dur[i]) or 0,
+						title = tostring(sres.title[i] or ""),
+					})
+				end
+			end
+		end
 		conn:close()
 
 		if not ok then
@@ -156,6 +188,7 @@ function ReadingHoursWindow:init()
 		local content_width = w_width - scrollbar_width
 		local bar_max_width = content_width - Screen:scaleBySize(140)
 		local rows = VerticalGroup:new({})
+		local session_rows = 0
 
 		for _, entry in ipairs(required_dates) do
 			local date_str = entry[1]
@@ -206,6 +239,41 @@ function ReadingHoursWindow:init()
 
 			table.insert(rows, row)
 			table.insert(rows, vertical_spacing(0.5))
+
+			-- Tabulated sessions of the day: time range | duration | book
+			if self.show_sessions then
+				local indent = Screen:scaleBySize(70)
+				local time_w = Screen:scaleBySize(105)
+				local dur_w = Screen:scaleBySize(60)
+				local title_w = content_width - indent - time_w - dur_w
+				local function cell(txt, w)
+					return LeftContainer:new({
+						dimen = Geom:new({ w = w, h = Screen:scaleBySize(20) }),
+						TextWidget:new({
+							text = txt,
+							face = Font:getFace(w_font.face, w_font.size.small),
+							fgcolor = w_font.color.gray,
+							max_width = w,
+							padding = Screen:scaleBySize(2),
+						}),
+					})
+				end
+				for _i, s in ipairs(sessions_by_date[date_str] or {}) do
+					local range = os.date("%H:%M", s.start) .. "-" .. os.date("%H:%M", s.start + s.dur)
+					local srow = HorizontalGroup:new({
+						align = "center",
+						HorizontalSpan:new({ width = indent }),
+						cell(range, time_w),
+						cell(secsToTimestring(s.dur), dur_w),
+					})
+					if title_w > Screen:scaleBySize(30) then
+						table.insert(srow, cell(s.title, title_w))
+					end
+					table.insert(rows, srow)
+					table.insert(rows, vertical_spacing(0.5))
+					session_rows = session_rows + 1
+				end
+			end
 		end
 
 		local icon_size = Screen:scaleBySize(30)
@@ -225,6 +293,13 @@ function ReadingHoursWindow:init()
 			width = icon_size,
 			height = icon_size,
 			rotation_angle = self.show_all_days and 180 or 0,
+		})
+
+		local sessions_button = IconWidget:new({
+			icon = "appbar.menu",
+			width = icon_size,
+			height = icon_size,
+			alpha = true,
 		})
 
 		local center_icons = HorizontalGroup:new({
@@ -269,22 +344,25 @@ function ReadingHoursWindow:init()
 		-- local left_spacer = (content_width - total_content) / 2
 
 		local total_content = title_text:getSize().w
-		local left_spacer = content_width - total_content
+		local left_spacer = content_width - total_content - sessions_button:getSize().w - Screen:scaleBySize(8)
 		local title = HorizontalGroup:new({
             title_text,
 			-- HorizontalSpan:new({ width = left_spacer - title_text:getSize().w + center_icons:getSize().w / 2}),
 			-- center_icons,
-			HorizontalSpan:new({ width = left_spacer }),
+			HorizontalSpan:new({ width = math.max(0, left_spacer) }),
+			sessions_button,
+			HorizontalSpan:new({ width = Screen:scaleBySize(8) }),
 			toggle_button,
 		})
 
 		local row_height = Screen:scaleBySize(20) + math.floor(w_padding.internal * 0.5)
-		local num_items = #required_dates
+		local num_items = #required_dates + session_rows
+		local max_items = self.show_sessions and 12 or 10
 		local scrollable_height
-		if num_items <= 10 then
+		if num_items <= max_items then
 			scrollable_height = num_items * row_height
 		else
-			scrollable_height = 10 * row_height
+			scrollable_height = max_items * row_height
 		end
 
 		local scrollable = ScrollableContainer:new({
@@ -365,6 +443,13 @@ function ReadingHoursWindow:init()
 		w = toggle_size + toggle_padding,
 		h = toggle_size + toggle_padding,
 	})
+	local sessions_gap = Screen:scaleBySize(8)
+	self.sessions_area = Geom:new({
+		x = self.toggle_area.x - toggle_size - sessions_gap,
+		y = self.toggle_area.y,
+		w = toggle_size + sessions_gap,
+		h = self.toggle_area.h,
+	})
 
 	if Device:hasDPad() then
 		self.key_events.Close = { { Device.input.group.Back } }
@@ -398,9 +483,17 @@ function ReadingHoursWindow:onToggle()
 	UIManager:show(ReadingHoursWindow:new(), "ui")
 end
 
+function ReadingHoursWindow:onToggleSessions()
+	G_reader_settings:saveSetting("reading_hours_show_sessions", not self.show_sessions)
+	UIManager:close(self)
+	UIManager:show(ReadingHoursWindow:new(), "ui")
+end
+
 function ReadingHoursWindow:onTapClose(arg, ges_ev)
 	if ges_ev and ges_ev.pos and self.toggle_area:contains(ges_ev.pos) then
 		self:onToggle()
+	elseif ges_ev and ges_ev.pos and self.sessions_area and self.sessions_area:contains(ges_ev.pos) then
+		self:onToggleSessions()
 	else
 		self:onClose()
 	end
