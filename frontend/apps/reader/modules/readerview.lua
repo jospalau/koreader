@@ -480,11 +480,20 @@ function ReaderView:paintTo(bb, x, y)
         local HorizontalGroup = require("ui/widget/horizontalgroup")
         -- Touch area of the "×" (right end of the box), same idea as memory_overlay
         local close_w = Screen:scaleBySize(48)
+        -- Touch area of the "GC" button (just left of the "×"): runs a full garbage collection
+        local gc_w = Screen:scaleBySize(48)
         local tw = TextBoxWidget:new{
             text = self._timing_text,
             face = Font:getFace("infofont", 14),
-            width = Screen:getWidth() - Screen:scaleBySize(20) - close_w,
+            width = Screen:getWidth() - Screen:scaleBySize(20) - close_w - gc_w,
         }
+        local gc_tw = TextWidget:new{
+            text = "GC",
+            face = Font:getFace("infofont", 16),
+            bold = true,
+            fgcolor = Blitbuffer.COLOR_BLACK,
+        }
+        local gc_gap = math.max(0, math.floor((gc_w - gc_tw:getSize().w) / 2))
         local close_tw = TextWidget:new{
             text = "×",
             face = Font:getFace("infofont", 20),
@@ -501,6 +510,9 @@ function ReaderView:paintTo(bb, x, y)
             HorizontalGroup:new{
                 align = "top",
                 tw,
+                HorizontalSpan:new{ width = gc_gap },
+                gc_tw,
+                HorizontalSpan:new{ width = math.max(0, gc_w - gc_gap - gc_tw:getSize().w) },
                 HorizontalSpan:new{ width = close_gap },
                 close_tw,
                 HorizontalSpan:new{ width = close_w - close_gap - close_tw:getSize().w },
@@ -517,10 +529,17 @@ function ReaderView:paintTo(bb, x, y)
             w = close_w + Size.border.thin + Size.padding.small,
             h = fsize.h,
         }
+        self._timing_gc = Geom:new{
+            x = fx + fsize.w - Size.border.thin - Size.padding.small - close_w - gc_w,
+            y = fy,
+            w = gc_w,
+            h = fsize.h,
+        }
         frame:free()
     else
         self._timing_box = nil
         self._timing_close = nil
+        self._timing_gc = nil
     end
 end
 
@@ -538,6 +557,7 @@ function ReaderView:closeTimingBox()
     self._timing_text = nil
     self._timing_box = nil
     self._timing_close = nil
+    self._timing_gc = nil
     G_reader_settings:saveSetting("show_page_turn_time", false)
     G_reader_settings:flush()
     -- repaint what was under the box
@@ -548,14 +568,37 @@ function ReaderView:closeTimingBox()
     end
 end
 
--- Tap on the "×" closes the page turn time box. A tap anywhere else in the box is
--- swallowed (it does not turn the page). Anything outside the box goes on as usual.
+-- "GC" button: a full garbage collection, then the memory line shows the new numbers, so the
+-- deltas ((-2.1M) etc.) are how much was freed. Run twice: objects with finalizers (e.g. Blitbuffers)
+-- are finalized in the first pass and their Lua-side memory is only released in the second.
+function ReaderView:collectGarbageNow()
+    collectgarbage("collect")
+    collectgarbage("collect")
+    local box = self._timing_box
+    if self._timing_text then
+        local line = self:getMemoryLine()
+        local text, n = self._timing_text:gsub("\nMemory:[^\n]*$", function() return "\n" .. line end)
+        if n == 0 then text = self._timing_text .. "\n" .. line end
+        self._timing_text = text
+    end
+    -- repaint the box with the new text
+    if box then
+        UIManager:setDirty(self.dialog, "ui", Geom:new{ x = box.x, y = box.y, w = box.w, h = box.h })
+    else
+        UIManager:setDirty(self.dialog, "ui")
+    end
+end
+
+-- Tap on the "×" closes the page turn time box, tap on "GC" collects garbage. A tap anywhere else in the
+-- box is swallowed (it does not turn the page). Anything outside the box goes on as usual.
 function ReaderView:onGesture(ges)
     if not self._timing_box or not ges or ges.ges ~= "tap" then return false end
     local pos = ges.pos
     if not posInRect(pos, self._timing_box) then return false end
     if posInRect(pos, self._timing_close) then
         self:closeTimingBox()
+    elseif posInRect(pos, self._timing_gc) then
+        self:collectGarbageNow()
     end
     return true
 end
