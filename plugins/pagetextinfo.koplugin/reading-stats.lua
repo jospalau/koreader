@@ -19,6 +19,7 @@ local InputContainer = require("ui/widget/container/inputcontainer")
 local LeftContainer = require("ui/widget/container/leftcontainer")
 local ProgressWidget = require("ui/widget/progresswidget")
 local ReaderUI = require("apps/reader/readerui")
+local RightContainer = require("ui/widget/container/rightcontainer")
 local Screen = Device.screen
 local ScrollableContainer = require("ui/widget/container/scrollablecontainer")
 local SQ3 = require("lua-ljsqlite3/init")
@@ -118,7 +119,7 @@ function ReadingHoursWindow:init()
 
 		-- Sessions of each day (same table as the daily totals), only when the sessions view is on
 		local sessions_by_date = {}
-		if ok and self.show_sessions then
+		if ok then
 			local sess_sql = string.format(
 				[[
                 SELECT
@@ -129,7 +130,7 @@ function ReadingHoursWindow:init()
                 FROM wpm_stat_data w
                 LEFT JOIN book b ON w.id_book = b.id
                 WHERE w.start_time > %d AND w.duration > 0
-                ORDER BY w.start_time ASC;
+                ORDER BY w.start_time DESC;
             ]],
 				cutoff_time
 			)
@@ -170,6 +171,12 @@ function ReadingHoursWindow:init()
 				table.insert(required_dates, { date_str, seconds })
 			end
 			tm = tm - seconds_in_day
+		end
+
+		-- Total de sesiones de los dias listados (altura fija con o sin sesiones visibles)
+		local total_sessions = 0
+		for _, entry in ipairs(required_dates) do
+			total_sessions = total_sessions + #(sessions_by_date[entry[1]] or {})
 		end
 
 		local max_seconds = 0
@@ -243,11 +250,15 @@ function ReadingHoursWindow:init()
 			-- Tabulated sessions of the day: time range | duration | book
 			if self.show_sessions then
 				local indent = Screen:scaleBySize(70)
-				local time_w = Screen:scaleBySize(105)
+				local clock_w = Screen:scaleBySize(45)
+				local dash_w = Screen:scaleBySize(28)
+				local time_w = clock_w * 2 + dash_w
 				local dur_w = Screen:scaleBySize(60)
-				local title_w = content_width - indent - time_w - dur_w
-				local function cell(txt, w)
-					return LeftContainer:new({
+				local gap = Screen:scaleBySize(10)
+				local title_w = content_width - indent - time_w - dur_w - gap
+				local function cell(txt, w, align)
+					local Container = align == "right" and RightContainer or align == "center" and CenterContainer or LeftContainer
+					return Container:new({
 						dimen = Geom:new({ w = w, h = Screen:scaleBySize(20) }),
 						TextWidget:new({
 							text = txt,
@@ -259,14 +270,16 @@ function ReadingHoursWindow:init()
 					})
 				end
 				for _i, s in ipairs(sessions_by_date[date_str] or {}) do
-					local range = os.date("%H:%M", s.start) .. "-" .. os.date("%H:%M", s.start + s.dur)
 					local srow = HorizontalGroup:new({
 						align = "center",
 						HorizontalSpan:new({ width = indent }),
-						cell(range, time_w),
-						cell(secsToTimestring(s.dur), dur_w),
+						cell(os.date("%H:%M", s.start), clock_w, "right"),
+						cell("-", dash_w, "center"),
+						cell(os.date("%H:%M", s.start + s.dur), clock_w),
+						cell(secsToTimestring(s.dur), dur_w, "right"),
 					})
 					if title_w > Screen:scaleBySize(30) then
+						table.insert(srow, HorizontalSpan:new({ width = gap }))
 						table.insert(srow, cell(s.title, title_w))
 					end
 					table.insert(rows, srow)
@@ -356,14 +369,10 @@ function ReadingHoursWindow:init()
 		})
 
 		local row_height = Screen:scaleBySize(20) + math.floor(w_padding.internal * 0.5)
-		local num_items = #required_dates + session_rows
-		local max_items = self.show_sessions and 12 or 10
-		local scrollable_height
-		if num_items <= max_items then
-			scrollable_height = num_items * row_height
-		else
-			scrollable_height = max_items * row_height
-		end
+		-- Altura fija: no depende de si las sesiones estan visibles
+		local num_items = #required_dates + total_sessions
+		local max_items = 12
+		local scrollable_height = math.min(num_items, max_items) * row_height
 
 		local scrollable = ScrollableContainer:new({
 			dimen = Geom:new({
