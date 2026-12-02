@@ -268,10 +268,14 @@ local function queryAll(sql_stmt, map)
         local ok_query, err_query = pcall(function()
             local stmt = conn:prepare(sql_stmt)
             local row = {}
-            while stmt:step(row) do
-                items[#items + 1] = map(row, #items + 1)
-            end
+            -- the statement is closed even if `map` raises (an open statement keeps the connection alive)
+            local ok_rows, err_rows = pcall(function()
+                while stmt:step(row) do
+                    items[#items + 1] = map(row, #items + 1)
+                end
+            end)
             stmt:close()
+            if not ok_rows then error(err_rows, 0) end
         end)
         conn:close()
         if not ok_query then error(err_query, 0) end
@@ -1341,13 +1345,47 @@ local function loadSummaryData()
                 return secs
             end
             local t_span = Perf.start()
-            out.today     = span(day_start, now)
-            out.yesterday = span(day_start - SECONDS_PER_DAY, day_start - 1)
-            out.month     = span(month_start, now)
-            out.lmonth    = span(lmonth_start, month_start - 1)
-            out.year      = span(year_start, now)
-            overlap:close()
+            local ok_span, err_span = pcall(function()
+                out.today     = span(day_start, now)
+                out.yesterday = span(day_start - SECONDS_PER_DAY, day_start - 1)
+                out.month     = span(month_start, now)
+                out.lmonth    = span(lmonth_start, month_start - 1)
+                out.year      = span(year_start, now)
+            end)
+            overlap:close()   -- closed even if a span failed
+            if not ok_span then error(err_span, 0) end
             Perf.log("  loadSummaryData: 5 spans", t_span)
+
+            -- The session in progress, read BEFORE insertDB() (see ShowLongestSessionsWindow.snapshotSession).
+            -- Only a snapshot taken today is used.
+            local snap = ShowLongestSessionsWindow.session_snap
+            if snap and os.date("%Y-%m-%d", snap.taken) ~= os.date("%Y-%m-%d", now) then snap = nil end
+
+            -- insertDB() does not save the session in progress while it is not valid (too few pages or minutes), so it
+            -- is not in wpm_stat_data. If a row of the book starts at or after the start of the session, insertDB()
+            -- saved it: nothing to add. Otherwise the session counts as pages do below: its time is added to the
+            -- periods it covers (proportionally when it crosses a border, as the spans do).
+            local stored = true
+            pcall(function()
+                if snap and snap.book and snap.start then
+                    local q = conn:prepare("SELECT COUNT(*) FROM wpm_stat_data WHERE id_book = ? AND start_time >= ?")
+                    local ok_q2, row = pcall(function() return q:bind(snap.book, snap.start):step() end)
+                    stored = not ok_q2 or (tonumber(row[1]) or 0) > 0
+                    q:close()
+                end
+            end)
+            out.snap_stored = stored
+            local function unsavedIn(from, to)
+                if stored or not (snap and snap.start) then return 0 end
+                return math.max(0, math.min(now, to) - math.max(snap.start, from))
+            end
+            out.unsaved_in = unsavedIn   -- also used for the week (below)
+            out.today     = out.today     + unsavedIn(day_start, now)
+            out.yesterday = out.yesterday + unsavedIn(day_start - SECONDS_PER_DAY, day_start - 1)
+            out.month     = out.month     + unsavedIn(month_start, now)
+            out.lmonth    = out.lmonth    + unsavedIn(lmonth_start, month_start - 1)
+            out.year      = out.year      + unsavedIn(year_start, now)
+            out.snap = snap
 
             -- Pages read in each period, shown in brackets next to the time. Each session counts its stable
             -- (reference) pages when it saved them, and its screens when it did not (sessions of books without
@@ -1362,10 +1400,8 @@ local function loadSummaryData()
                     if tostring(col[2]) == "ref_total" then has_ref_total = true end
                 end
                 info:close()
-                -- The session in progress, read BEFORE insertDB() (see ShowLongestSessionsWindow.snapshotSession).
-                -- Only a snapshot taken today is used.
-                local snap = ShowLongestSessionsWindow.session_snap
-                if snap and os.date("%Y-%m-%d", snap.taken) ~= os.date("%Y-%m-%d", now) then snap = nil end
+                -- the snapshot of the session in progress (read above, before the pages)
+                local snap = out.snap
                 -- The saved sessions of the open book are put on the stable scale in use now, as the
                 -- sessions table does (a session saved with another ref_total has pages of another size)
                 local ref_expr = "ref_pages"
@@ -1400,11 +1436,7 @@ local function loadSummaryData()
                 -- minutes), so it is not in wpm_stat_data: add its pages to today, as the sessions table does.
                 -- If a row of the book starts at or after the start of the session, insertDB() saved it: skip.
                 if snap and snap.book and snap.start then
-                    local q = conn:prepare("SELECT COUNT(*) FROM wpm_stat_data WHERE id_book = ? AND start_time >= ?")
-                    local row = q:bind(snap.book, snap.start):step()
-                    local stored = (tonumber(row[1]) or 0) > 0
-                    q:close()
-                    if not stored then
+                    if not out.snap_stored then
                         local add = 0
                         if snap.cur_ref then
                             -- stable pages: as the plugin saves ref_pages, ref_end - ref_start (no +1)
@@ -1439,6 +1471,16 @@ local function loadSummaryData()
                 row = stmt:bind(week_start):step()
                 out.week = tonumber(row[1]) or 0
                 stmt:close()
+                -- The week comes from page_stat_data, which insertDB() fills even when the session is not valid.
+                -- Add the session in progress only if none of its pages is there (so it is never counted twice).
+                local snap = out.snap
+                if out.week and snap and snap.book and snap.start and not out.snap_stored then
+                    local q = conn:prepare("SELECT COUNT(*) FROM page_stat_data WHERE id_book = ? AND start_time >= ?")
+                    local ok_q3, r3 = pcall(function() return q:bind(snap.book, snap.start):step() end)
+                    local has_pages = ok_q3 and (tonumber(r3[1]) or 0) > 0
+                    q:close()
+                    if not has_pages then out.week = out.week + out.unsaved_in(week_start, now) end
+                end
             end)
             Perf.log("  loadSummaryData: page_stat_data", t_page)
         end)
@@ -1890,8 +1932,11 @@ local function loadExactData(limit, top_limit)
         local function run(sql, each)
             local stmt = conn:prepare(sql)
             local row = {}
-            while stmt:step(row) do each(row) end
+            local ok_rows, err_rows = pcall(function()
+                while stmt:step(row) do each(row) end
+            end)
             stmt:close()
+            if not ok_rows then error(err_rows, 0) end
         end
 
         run("SELECT COUNT(*) FROM wpm_stat_data", function(row)
@@ -4547,6 +4592,23 @@ function ShowLongestSessionsWindow:onShow()
         Perf.open_t0 = nil
     end
     return true
+end
+
+-- Called by UIManager whenever the window is closed (also when a swipe replaces it with another view). Nothing
+-- frees a widget tree by itself: the text buffers and the off-screen buffers of the lists and charts stayed
+-- allocated until the garbage collector got to them, and the module-level references below kept the whole last
+-- summary alive even after the window was gone.
+function ShowLongestSessionsWindow:onCloseWidget()
+    -- only the summary window owns these (the new window of a swipe has already rebuilt them if it is the summary)
+    if VIEWS[self.current_view] and VIEWS[self.current_view].build == buildSummaryView then
+        summary_book_card = nil
+        summary_tap_zones = {}
+    end
+    self._heat_grids, self._month_grid = nil, nil
+    if self[1] then
+        pcall(function() self[1]:free() end)
+        self[1] = nil
+    end
 end
 
 function ShowLongestSessionsWindow:onClose()
