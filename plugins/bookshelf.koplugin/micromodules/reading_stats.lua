@@ -12,82 +12,42 @@ local function fmtDuration(secs)
     return require("lib/bookshelf_module_kit").fmtDuration(secs)
 end
 
--- Focus-step rebuilds re-render module rows on every keystroke; the cache
--- keeps sqlite out of that path. It is invalidated when statistics.sqlite3
--- changes (see dbStamp) or the day rolls over; the TTL is only a safety cap.
-local STATS_TTL_S = 3600
-local _stats_cache -- { at = <epoch>, stamp, day, data = <queryStats result or false> }
+-- Focus-step rebuilds re-render module rows on every keystroke; a short
+-- TTL keeps sqlite out of that path while staying fresh across reopens.
+local STATS_TTL_S = 30
+local _stats_cache -- { at = <epoch>, data = <queryStats result or false> }
 
--- Cheap fingerprint of the statistics DB (two stat() calls, microseconds):
--- mtime and size. Changes whenever the DB is written.
-local function dbStamp()
-    local DataStorage = require("datastorage")
-    local lfs = require("libs/libkoreader-lfs")
-    local p = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
-    return (lfs.attributes(p, "modification") or 0) .. ":" ..
-           (lfs.attributes(p, "size") or 0)
+-- Returns { today_secs, today_pages, week_secs } or nil. Counted as
+-- KOReader's own statistics screens count them (lib/bookshelf_reading_time),
+-- with the week from Monday. Never blocks long: read-only open + 200ms busy
+-- timeout; any failure -> nil.
+local function queryStats()
+    local RT = require("lib/bookshelf_reading_time")
+    return RT.withStats(function(conn)
+        local now = os.time()
+        local today_secs, today_pages = RT.period(conn, RT.dayStart(now))
+        local week_secs = RT.period(conn, RT.weekStart(now))
+        return {
+            today_secs  = today_secs,
+            today_pages = today_pages,
+            week_secs   = week_secs,
+        }
+    end)
 end
 
--- Returns { today_secs, today_pages, week_secs } or nil. Never blocks long:
--- read-only open + 200ms busy timeout; any failure -> nil.
-local function queryStats()
-    local DataStorage = require("datastorage")
-    local path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
-    local lfs = require("libs/libkoreader-lfs")
-    if lfs.attributes(path, "mode") ~= "file" then return nil end
-    local ok, res = pcall(function()
-        local SQ3 = require("lua-ljsqlite3/init")
-        local conn = SQ3.open(path, "ro")
-        local out
-        local ok_q, err = pcall(function()
-            conn:exec("PRAGMA busy_timeout=200;")
-            local now = os.time()
-            local t = os.date("*t", now)
-            local day_start = os.time{ year = t.year, month = t.month,
-                day = t.day, hour = 0, min = 0, sec = 0 }
-            local week_start = day_start - ((t.wday + 5) % 7) * 86400 -- Monday
-            local stmt = conn:prepare([[
-                SELECT COALESCE(SUM(duration), 0),
-                       COUNT(DISTINCT (id_book || ':' || page))
-                FROM page_stat_data WHERE start_time >= ?]])
-            local today = stmt:bind(day_start):step()
-            stmt:clearbind():reset()
-            local week = stmt:bind(week_start):step()
-            stmt:close()
-            out = {
-                today_secs  = tonumber(today[1]) or 0,
-                today_pages = tonumber(today[2]) or 0,
-                week_secs   = tonumber(week[1]) or 0,
-            }
-        end)
-        conn:close()
-        if not ok_q then error(err) end
-        return out
-    end)
-    if not ok then
-        require("logger").warn("[bookshelf] start menu stats unavailable:", res)
-        return nil
-    end
-    return res
+-- pagesText(n) -> "1 page" or "12 pages": one page is singular, as the
+-- other page counts say it (lib/bookshelf_hardcover_picker).
+local function pagesText(n)
+    if tonumber(n) == 1 then return _("1 page") end
+    return T(_("%1 pages"), n)
 end
 
 local function readStats()
-    local now   = os.time()
-    local stamp = dbStamp()
-    local day   = os.date("%Y%j", now)  -- today/week boundaries shift at midnight
-    if _stats_cache and _stats_cache.stamp == stamp and _stats_cache.day == day
-       and now - _stats_cache.at < STATS_TTL_S then
+    if _stats_cache and os.time() - _stats_cache.at < STATS_TTL_S then
         return _stats_cache.data or nil
     end
     local result = queryStats()
-    -- A failed query is retried after ~30s instead of being cached for the
-    -- whole safety cap.
-    _stats_cache = {
-        at    = result and now or (now - STATS_TTL_S + 30),
-        stamp = stamp,
-        day   = day,
-        data  = result or false,
-    }
+    _stats_cache = { at = os.time(), data = result or false }
     return result
 end
 
@@ -125,7 +85,7 @@ return {
                 align = "top",
                 Kit.valueCard{ width = half, scale_pct = scale_pct,
                     heading = _("Reading stats"), value = fmtDuration(s.today_secs),
-                    suffix = " " .. _("today"), sub = T(_("%1 pages"), s.today_pages) },
+                    suffix = " " .. _("today"), sub = pagesText(s.today_pages) },
                 HorizontalSpan:new{ width = gap },
                 Kit.valueCard{ width = half, scale_pct = scale_pct,
                     heading = _("This week"), value = fmtDuration(s.week_secs) },
@@ -136,7 +96,7 @@ return {
             heading = _("Reading stats"),
             value   = fmtDuration(s.today_secs),
             suffix  = " " .. _("today"),
-            sub     = T(_("%1 pages"), s.today_pages),
+            sub     = pagesText(s.today_pages),
             context = T(_("This week: %1"), fmtDuration(s.week_secs)),
         }
     end,
@@ -144,4 +104,5 @@ return {
         local ok, Dispatcher = pcall(require, "dispatcher")
         if ok then Dispatcher:execute({ reading_progress = true }) end
     end,
+    _test = { queryStats = queryStats, pagesText = pagesText },
 }
