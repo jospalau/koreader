@@ -10,9 +10,10 @@
 -- keeps working: isXHeightMode, applyDefaultXHeight, hasRemStyles,
 -- reapplyFontCompensation, warmUpOnReady, warmUpCaches)
 --
--- The size presets (~1.5 / ~1.7 / ~1.9 mm, and "Reset defaults") are x-heights in mm, rem of
--- the book included: the size in pt is worked out from the x-height the title shows. The fine
--- size buttons step to the next size with another x-height (one row of pixels). The x-height shown in the title is
+-- The size presets (~1.5 / ~1.6 / ~1.7 / ~1.8 / ~1.9 mm, and "Reset defaults") are x-heights in mm, rem of
+-- the book included: the size in pt is worked out from the x-height the title shows. A long press on a preset
+-- makes it the default (size for new books, the face now in the book, and the x-height "Reset defaults" applies).
+-- The fine size buttons step to the next size with another x-height (one row of pixels). The x-height shown in the title is
 -- measured as the eye sees it (rows of pixels): asked to the engine when the patched
 -- koreader-base is there (doc:getGlyphTops), else read through FreeType with the same
 -- load flags crengine uses (shown with a "~"), else the design value stored in the
@@ -99,14 +100,25 @@ local TITLE_FONT_SIZE, TITLE_FONT_MIN = 14, 9  -- title block
 local CONTRAST_MIN, CONTRAST_MAX = 0, 56
 local CONTRAST_DEFAULT = 15
 
--- Size presets, as the x-height of the text in mm (rem of the book included): the size in pt is worked out from the
--- x-height the title shows (getFontXHeightInfo), so the same preset gives the same x-height in every font and book.
--- The middle one (XH_DEFAULT) is also what "Reset defaults" applies. The pt values are only used when the x-height cannot be measured.
-local XH_SMALL, XH_DEFAULT, XH_BIG = 1.50, 1.70, 1.90
+-- Size presets, as { x-height of the text in mm (rem of the book included), pt used when it cannot be measured }: the
+-- size in pt is worked out from the x-height the title shows (getFontXHeightInfo), so the same preset gives the same
+-- x-height in every font and book.
+local XH_PRESETS = {
+    { 1.50, 8.5 }, { 1.60, 9 }, { 1.70, 9.5 }, { 1.80, 10.25 }, { 1.90, 11 },
+}
+-- What "Reset defaults" applies until a preset is made the default with a long press
+local XH_DEFAULT = 1.70
 local PT_DEFAULT_SIZE = 9.5
-local PT_SMALL, PT_BIG = 8.5, 11
+-- Set in KOReader's global settings by a long press on a preset (see saveSizeAsDefault)
+local DEFAULT_XH_KEY = "pti_default_xheight_mm"
+local function defaultXHeight()
+    local mm = tonumber(G_reader_settings:readSetting(DEFAULT_XH_KEY))
+    return (mm and mm >= 1 and mm <= 3) and mm or XH_DEFAULT
+end
+-- Size in pt when the x-height cannot be measured: the one saved as default for new books, else PT_DEFAULT_SIZE
 local function defaultFontSize()
-    return PT_DEFAULT_SIZE
+    local pt = tonumber(G_reader_settings:readSetting("copt_font_size"))
+    return (pt and pt > 0) and pt or PT_DEFAULT_SIZE
 end
 
 -- x-height of a face at the size now set, the same figure as the title (rem of the book included and, for the face now
@@ -290,7 +302,8 @@ local function presetMargins(ui, i)
     return t
 end
 
-local DEFAULTS = { font_face = "Capita", line_spacing = 100, font_base_weight = 0,
+-- font_gamma: index of KOReader's contrast bar, 15 = the "1" of the bar (gamma 1.0, see GAMMA_TABLE)
+local DEFAULTS = { font_face = "Capita", line_spacing = 100, font_base_weight = 0, font_gamma = CONTRAST_DEFAULT,
                    margins = { 15, 15, 15, 15 } }   -- preset 1 (seed for new books)
 
 -- Weight and contrast: the same values and labels as KOReader's bottom bar (ui/data/creoptions), read from KOReader
@@ -541,8 +554,8 @@ local function setContrast(ui, g)
 end
 
 -- Save the current font face as KOReader's default for new books (what "Reset
--- defaults" and a new book then use). The size is not saved: "Reset defaults"
--- always sets the x-height XH_DEFAULT. Returns face.
+-- defaults" and a new book then use). The size is saved by a long press on a size
+-- preset (saveSizeAsDefault). Returns face.
 local function saveCurrentFontAsDefault(ui)
     local face = currentFace(ui)
     if not face then return nil end
@@ -552,7 +565,27 @@ local function saveCurrentFontAsDefault(ui)
     return face
 end
 
--- Five changes, ONE re-layout: everything goes inside a single batch (each setter
+-- Long press on a size preset (its x-height is target_mm): what is now in the book becomes the default.
+--   * the size now set (the pt of the px the preset resolved to) is KOReader's default size for new books
+--   * the face now in the book is KOReader's default face (cre_font)
+--   * target_mm is the x-height "Reset defaults" applies from now on (worked out again for each face and book, rem
+--     included, so it also holds on another screen)
+-- Returns the text for the message.
+local function saveSizeAsDefault(ui, target_mm)
+    local pt = ui.font.configurable.font_size
+    local face = saveCurrentFontAsDefault(ui)
+    if not (pt and face) then error("nothing to save") end
+    local px
+    pcall(function() px = ui.document._document:getFontSize() end)
+    dlog("saveSizeAsDefault:", target_mm, "mm ->", pt, "pt", px, "px, face", face)
+    G_reader_settings:saveSetting("copt_font_size", pt)
+    G_reader_settings:saveSetting(DEFAULT_XH_KEY, target_mm)
+    G_reader_settings:flush()
+    return string.format("Default saved:\n%s, %gpt%s\n(x-height ~%.1fmm)", face, pt,
+        px and string.format(" (%d px)", px) or "", target_mm)
+end
+
+-- Seven changes, ONE re-layout: everything goes inside a single batch (each setter
 -- sends its own UpdatePos, which the batch holds until it is closed).
 local function resetDefaults(ui)
     dlog("resetDefaults")
@@ -560,17 +593,27 @@ local function resetDefaults(ui)
     local face = G_reader_settings:readSetting("cre_font") or DEFAULTS.font_face
     -- The size for the default x-height is worked out BEFORE the face is changed: inside the batch the book is not laid
     -- out yet, so the x-height of the new face could not be checked against the page. Asked for a face that is not the
-    -- one in the book, the x-height comes from the font itself (rem of the book included)
-    local pt, px = sizeForXHeight(ui, XH_DEFAULT, face)
+    -- one in the book, the x-height comes from the font itself (rem of the book included). The weight the book has NOW
+    -- is not the one it ends with, so the Reset button checks the size once more when the book is laid out (resetCheck)
+    local target = defaultXHeight()
+    local pt, px = sizeForXHeight(ui, target, face)
     pt = pt or defaultFontSize()
-    rememberPreset(XH_DEFAULT, px, face)
+    rememberPreset(target, px, face)
     rerenderOnce(ui, function()
         setFontFace(ui, face)
         setFontSize(ui, pt)
         setLineSpacing(ui, DEFAULTS.line_spacing)
         setMargins(ui, presetMargins(ui, 1))
         setWeight(ui, DEFAULTS.font_base_weight)
+        setContrast(ui, DEFAULTS.font_gamma)
     end)
+end
+
+-- Once the book is laid out after "Reset defaults" (weight and face are the final ones now, and the x-height is checked
+-- against the page): if the size is not the closest one to the default x-height it is corrected. Nothing happens
+-- (no new layout) when it already is. Remove `after = resetCheck` from the Reset button to go without it.
+local function resetCheck(ui)
+    setFontXHeight(ui, defaultXHeight(), ui.font.configurable.font_size)
 end
 
 
@@ -598,6 +641,13 @@ local applyButtons   -- forward: finishChange and applyButtons call each other
 -- A change is done: release the menu and apply what was remembered meanwhile
 local function finishChange(plugin)
     releaseBusy(plugin)   -- (also closes the menu if a tap outside came meanwhile)
+    -- the message of a long press on a size preset (what was saved as default), shown over the rebuilt menu
+    local msg = plugin.settings_default_msg
+    plugin.settings_default_msg = nil
+    if msg then
+        local InfoMessage = require("ui/widget/infomessage")
+        require("ui/uimanager"):show(InfoMessage:new{ text = msg, timeout = 3 })
+    end
     local queue = plugin.settings_queue
     plugin.settings_queue = nil
     if queue and #queue > 0 and plugin.settings_dialog then
@@ -654,6 +704,11 @@ applyButtons = function(plugin, list)
                 if not ok2 then require("logger").warn("[PTI] syncButtonStates failed:", err2) end
             end
             UIManager:scheduleIn(SETTLE_DELAY, function()
+                -- a step that needs the book laid out (Reset: its x-height is checked with the final weight)
+                if #list == 1 and list[1].after and plugin.settings_dialog == dlg then
+                    local oka, erra = pcall(list[1].after, ui)
+                    if not oka then require("logger").warn("[PTI] after-step failed:", list[1].text, erra) end
+                end
                 rebuild()
                 finishChange(plugin)
             end)
@@ -793,13 +848,9 @@ local function buildRows(ui)
     local font_preset_row = {
         { text = "Face",    open_fonts = true, callback = function() end },
     }
-    -- Presets by x-height (see XH_SMALL...): measured once for the three buttons
+    -- Presets by x-height (see XH_PRESETS): measured once for all the buttons
     local xh_info = xHeightInfoOf(ui)
-    local size_presets = {
-        { XH_SMALL,   PT_SMALL },
-        { XH_DEFAULT, defaultFontSize() },
-        { XH_BIG,     PT_BIG },
-    }
+    local size_presets = XH_PRESETS
     local active_preset = activeXHeightPreset(ui, xh_info, size_presets)
     for i, p in ipairs(size_presets) do
         table.insert(font_preset_row, {
@@ -807,6 +858,7 @@ local function buildRows(ui)
             text = string.format("~%.1f", p[1]),
             callback = function(u) setFontXHeight(u, p[1], p[2]) end,
             active = (i == active_preset),
+            xh_target = p[1],   -- long press: make it the default (see dialog:onHold)
         })
     end
     local font_step_row = {
@@ -860,7 +912,8 @@ local function buildRows(ui)
     local rows = {
         { title = "General",
             -- batched: the five changes are laid out once, a tick after the callback
-            { text = "Reset defaults",      callback = resetDefaults, batched = true, no_remember = true },
+            { text = "Reset defaults",      callback = resetDefaults, batched = true, no_remember = true,
+              after = resetCheck },
             -- rotate = true: handled in the dialog's onTap (close first, rotate,
             -- reopen once), so the menu is never drawn at the old size
             { text = "Toggle screen layout", rotate = true, callback = toggleLayout },
@@ -1413,6 +1466,7 @@ function PageTextInfo:onShowSettingsMenu()
                 table.insert(buttons, { frame = frame, callback = b.callback, text = b.text,
                     open_fonts = b.open_fonts, rotate = b.rotate, batched = b.batched,
                     repeatable = b.repeatable, no_remember = b.no_remember,
+                    after = b.after, xh_target = b.xh_target,
                     text_w = text_w, active = b.active and true or false })
                 end
             end
@@ -1585,16 +1639,36 @@ function PageTextInfo:onShowSettingsMenu()
         return true
     end
 
-    -- Long press inside the window: save the current font and size as the default
+    -- Long press inside the window:
+    --   * on a size preset (~1.5 ... ~1.9): the preset is applied (nothing happens if it already is) and the size it
+    --     gives (as px, saved as pt) and the face now in the book become the defaults (saveSizeAsDefault)
+    --   * on the title: the face now in the book becomes the default face
     function dialog:onHold(arg, ges)
+        local plugin = self.plugin
+        for __, b in ipairs(buttons) do
+            local area = b.xh_target and b.frame.dimen
+            if area and ges.pos:intersectWith(area) then
+                -- a change is being applied: the size is not final yet
+                if plugin.settings_busy then return true end
+                -- Applied like a tap, in the same pass: the book is laid out by the time the size is saved
+                applyButtons(plugin, { {
+                    text = b.text .. " (hold)",
+                    no_remember = true,
+                    callback = function(u)
+                        b.callback(u)
+                        plugin.settings_default_msg = saveSizeAsDefault(u, b.xh_target)
+                    end,
+                } })
+                return true
+            end
+        end
         if not (title_frame.dimen and ges.pos:intersectWith(title_frame.dimen)) then
             return true
         end
-        local plugin = self.plugin
         local ok, face = pcall(saveCurrentFontAsDefault, plugin.ui)
         local text
         if ok and face then
-            text = string.format("Default font saved:\n%s\n(default x-height: %.2fmm)", face, XH_DEFAULT)
+            text = string.format("Default font saved:\n%s\n(default x-height: %.2fmm)", face, defaultXHeight())
         else
             -- face holds the error message when pcall fails
             require("logger").warn("[PTI] saveCurrentFontAsDefault failed:", face)
