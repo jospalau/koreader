@@ -18,6 +18,11 @@ Calendar
   still to come as an outline, today with a dark ring.
 - Tiles: days read and time read in the six months, current and longest streak, best day. Swipe up: the six months before (after the oldest,
   back to the most recent).
+- Long press on the calendar: the reading heatmap (top_reading_sessions) in a window over the calendar: one grid per
+  year (4 at a time, newest first), weeks as columns, a month name over the column where it starts. A tap on a month
+  (a square or its name) closes it and leaves the calendar on the screen of six months that has that month, with
+  everything working as before. Two fingers left / right (or a swipe left / right): older / newer years. A tap outside
+  the window, a swipe up or down or Back closes it.
 - Tap on a day with reading (in the six months or in the month window): the day as in the Today view of the
   reading-stats window (top_reading_sessions): total of the day and books, when it started and stopped, longest reading, best
   hour, a chart by hour split by book and the books of the day, in a window over the calendar. Two fingers left / right
@@ -670,6 +675,12 @@ function LibraryCalendar:scrollScreen(dir)
     if new < 0 then return end
     if self.now_key - new * MONTHS_PER_SCREEN < self.first_key then new = 0 end
     self.offset = new
+end
+
+-- Go to the screen of six months that has the month `key` (see monthKey); the screens stay aligned to the current month
+function LibraryCalendar:showMonth(key)
+    key = math.min(key, self.now_key)
+    self.offset = math.max(0, math.floor((self.now_key - key) / MONTHS_PER_SCREEN))
 end
 
 -- Day (midnight timestamp) with reading under a screen position, or nil
@@ -2490,6 +2501,262 @@ function MonthCard:onClose()
 end
 MonthCard.onMultiSwipeClose = MonthCard.onClose
 
+-- ===== Heatmap card: the reading heatmap of the reading-stats window, in a framed window over the calendar =====
+-- Adapted from the "Reading Heatmap" view (HeatmapGrid and buildHeatmapView of top_reading_sessions): one grid per year
+-- (January 1st to December 31st, newest first), one column per week and one row per weekday (Monday first), the
+-- month names on top, rounded squares, days still to come as an outline, the year with its time and days read on
+-- its title row. The squares use the levels of the calendar (< 15m ... 1h +), so a day looks the same here and
+-- there. Opened with a long press on the calendar. A tap on a month (a day square or the month name) closes it and
+-- leaves the calendar on the screen that has that month (everything of the calendar keeps working). Two fingers left
+-- / right (or a swipe left / right): older / newer years. A tap outside the window, a swipe up or down, a
+-- multiswipe or Back closes it.
+
+local HEATMAP_YEARS = 4     -- years shown at a time, newest first
+local HEATMAP_MAX_COLS = 54 -- columns of the widest year: every year gets the same square size
+
+local HeatmapCard = InputContainer:extend{
+    modal = true,
+    parent = nil, -- the LibrarySessionMap (its data, and the calendar to go back to)
+}
+
+function HeatmapCard:init()
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    self.pad = Screen:scaleBySize(18)
+    self.width = math.floor(math.min(sw, sh) * 0.94)
+    self.inner_w = self.width - 2 * self.pad
+    self.title_face = Font:getFace("smallinfofont", 20)
+    self.year_face = Font:getFace("smallinfofont", 18)
+    self.total_face = Font:getFace("smallinfofont", 13)
+    self.label_face = Font:getFace("smallinfofont", 11)
+    self.small_face = Font:getFace("smallinfofont", 12)
+    self.title_h = TextWidget.getTextHeight("0", self.title_face)
+    self.year_h = TextWidget.getTextHeight("0", self.year_face)
+    self.label_h = TextWidget.getTextHeight("0", self.label_face)
+    self.small_h = TextWidget.getTextHeight("0", self.small_face)
+    local now = os.date("*t")
+    self.now_year = now.year
+    self.first_year = os.date("*t", self.parent.data.sessions[1].start_time).year
+    self.newest = self.now_year -- newest year of the page shown
+    if Device:isTouchDevice() then
+        local full = Geom:new{ x = 0, y = 0, w = sw, h = sh }
+        self.ges_events = {
+            TapClose = { GestureRange:new{ ges = "tap", range = full } },
+            SwipeClose = { GestureRange:new{ ges = "swipe", range = full } },
+            MultiSwipeClose = { GestureRange:new{ ges = "multiswipe", range = full } },
+            TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = full } },
+        }
+    end
+    if Device:hasKeys() then
+        self.key_events = { Close = { { Device.input.group.Back } } }
+    end
+    self:build()
+end
+
+-- One year: its squares (column, row, level, month), the month marks and its totals. Weeks start on Monday.
+function HeatmapCard:buildYear(year)
+    local data = self.parent.data
+    local today = midnight(os.time())
+    local start_t = os.time{ year = year, month = 1, day = 1, hour = 12 }
+    local end_t = os.time{ year = year, month = 12, day = 31, hour = 12 }
+    local offset = (os.date("*t", start_t).wday - 2) % 7 -- Monday = 0
+    local info = { year = year, cells = {}, marks = {}, total = 0, active = 0, cols = 1 }
+    local index, ts = offset, start_t
+    while ts <= end_t do
+        local d = os.date("*t", ts)
+        local day = midnight(ts)
+        local col, row = math.floor(index / 7), index % 7
+        local secs = data.day_secs[day] or 0
+        local level = dayLevel(secs)
+        table.insert(info.cells, { col = col, row = row, level = level, month = d.month, future = day > today })
+        if day <= today and level > 0 then
+            info.total = info.total + secs
+            info.active = info.active + 1
+        end
+        if d.day == 1 then table.insert(info.marks, { col = col, month = d.month }) end
+        info.cols = col + 1
+        index = index + 1
+        ts = ts + 86400
+    end
+    return info
+end
+
+-- Data and layout of the page of years shown (again after changing page: the number of years changes the height)
+function HeatmapCard:build()
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    self.label_w = Screen:scaleBySize(16)
+    self.cell = math.max(4, math.min(math.floor((self.inner_w - self.label_w) / HEATMAP_MAX_COLS), Screen:scaleBySize(30)))
+    self.gap = self.cell < 12 and 1 or math.max(2, math.floor(self.cell * 0.14))
+    self.years = {}
+    local oldest = math.max(self.first_year, self.newest - HEATMAP_YEARS + 1)
+    local y = self.pad + self.title_h + Size.padding.large
+    local head_h = math.max(self.year_h, TextWidget.getTextHeight("0", self.total_face))
+    for year = self.newest, oldest, -1 do
+        local info = self:buildYear(year)
+        info.y = y                                   -- title row of the year (relative to the window)
+        info.gy = y + head_h + Size.padding.small + self.label_h + Size.padding.small -- first row of squares
+        y = info.gy + 7 * self.cell + Size.padding.large + Size.padding.default
+        table.insert(self.years, info)
+    end
+    self.head_h = head_h
+    self.legend_y = y
+    self.height = y + self.small_h + self.pad
+    self.title = oldest == self.newest and tostring(oldest) or string.format("%d – %d", oldest, self.newest)
+    self.dimen = Geom:new{
+        x = math.floor((sw - self.width) / 2),
+        y = math.max(0, math.floor((sh - self.height) / 2)),
+        w = self.width,
+        h = self.height,
+    }
+end
+
+function HeatmapCard:paintTo(bb, x, y)
+    local d = self.dimen
+    local x0, y0 = d.x, d.y
+    local ix, W = x0 + self.pad, self.inner_w
+    -- Window: white, thick black border, a light shadow on the right and bottom
+    local shadow = Screen:scaleBySize(4)
+    bb:paintRect(x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
+    bb:paintRect(x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
+    bb:paintBorder(x0, y0, d.w, d.h, Size.border.thick, Blitbuffer.COLOR_BLACK)
+    paintColored(bb, "Reading heatmap  ·  " .. self.title, self.title_face, ix, y0 + self.pad, COLOR_MUTED, true, W)
+    local size = self.cell - self.gap
+    local radius = math.floor(size / 4)
+    local ring = math.max(2, Screen:scaleBySize(2))
+    local today = midnight(os.time())
+    local letters = { [1] = "T", [3] = "T", [5] = "S" } -- Tuesday, Thursday and Saturday, as in the reading-stats window
+    for _, yr in ipairs(self.years) do
+        -- Title row: the year on the left, its time and days read on the right
+        local str = tostring(yr.year)
+        paintColored(bb, str, self.year_face, ix, y0 + yr.y, yr.year == self.now_year and Blitbuffer.COLOR_BLACK or COLOR_MUTED, true)
+        local tot = yr.active > 0 and string.format("%s  ·  %d %s", shortDuration(yr.total), yr.active,
+            yr.active == 1 and "day read" or "days read") or "Nothing read"
+        local tw = math.min(W - textWidth(str, self.year_face) - Size.padding.large, textWidth(tot, self.total_face))
+        paintColored(bb, tot, self.total_face, ix + W - tw, y0 + yr.y + self.head_h - TextWidget.getTextHeight("0", self.total_face),
+                     COLOR_MUTED, false, tw)
+        -- Month names over the column where each month starts, weekday letters, squares
+        local gx = ix + self.label_w
+        local ly = y0 + yr.gy - self.label_h - Size.padding.small
+        for _, mark in ipairs(yr.marks) do
+            paintColored(bb, MONTH_NAMES[mark.month], self.label_face, gx + mark.col * self.cell, ly, COLOR_MUTED)
+        end
+        for r, letter in pairs(letters) do
+            paintColored(bb, letter, self.label_face, ix,
+                         y0 + yr.gy + r * self.cell + math.floor((self.cell - self.label_h) / 2), COLOR_MUTED)
+        end
+        for _, c in ipairs(yr.cells) do
+            local cx, cy = gx + c.col * self.cell, y0 + yr.gy + c.row * self.cell
+            if c.future then
+                roundedRect(bb, cx, cy, size, size, COLOR_TRACK, radius)
+                roundedRect(bb, cx + Size.border.thin, cy + Size.border.thin, size - 2 * Size.border.thin,
+                            size - 2 * Size.border.thin, Blitbuffer.COLOR_WHITE, math.max(0, radius - Size.border.thin))
+            else
+                roundedRect(bb, cx, cy, size, size, Blitbuffer.Color8(LEVEL_FILL[c.level]), radius)
+            end
+        end
+    end
+    -- Legend, aligned to the right: [] < 15m  [] < 30m  [] < 1h  [] 1h +
+    local ey = y0 + self.legend_y
+    local sq = math.floor(self.small_h * 0.85)
+    local item_gap = Size.padding.large + Size.padding.default
+    local legend_w = 0
+    for i, label in ipairs(LEGEND_LABELS) do
+        legend_w = legend_w + sq + Size.padding.small + textWidth(label, self.small_face) + (i > 1 and item_gap or 0)
+    end
+    local lx = ix + W - legend_w
+    for level = 1, 4 do
+        roundedRect(bb, lx, ey + math.floor((self.small_h - sq) / 2), sq, sq, Blitbuffer.Color8(LEVEL_FILL[level]),
+                    math.floor(sq / 4))
+        lx = lx + sq + Size.padding.small
+        lx = lx + paintColored(bb, LEGEND_LABELS[level], self.small_face, lx, ey, COLOR_MUTED) + item_gap
+    end
+end
+
+-- The month (key, see monthKey) under a screen position (on a square or on the month names), or nil. Months still
+-- to come and months before the first session give nil.
+function HeatmapCard:getMonthAt(p)
+    local d = self.dimen
+    local gx = d.x + self.pad + self.label_w
+    for _, yr in ipairs(self.years) do
+        local top = d.y + yr.gy - self.label_h - Size.padding.small -- the row of month names
+        local bottom = d.y + yr.gy + 7 * self.cell
+        if p.y >= top and p.y < bottom then
+            local col = math.floor((p.x - gx) / self.cell)
+            if col < 0 or col >= yr.cols then return nil end
+            local month
+            if p.y < d.y + yr.gy then
+                -- on the names: the month whose name starts at or before this column
+                for _, mark in ipairs(yr.marks) do
+                    if mark.col <= col then month = mark.month end
+                end
+            else
+                local row = math.floor((p.y - d.y - yr.gy) / self.cell)
+                for _, c in ipairs(yr.cells) do
+                    if c.col == col and c.row == row then month = c.month break end
+                end
+            end
+            if not month then return nil end
+            local key = monthKey({ year = yr.year, month = month })
+            local now_key = monthKey(os.date("*t", os.time()))
+            if key > now_key or key < monthKey(os.date("*t", self.parent.data.sessions[1].start_time)) then return nil end
+            return key
+        end
+    end
+end
+
+-- Older (-1) / newer (+1) years
+function HeatmapCard:move(step)
+    local new = self.newest + step * HEATMAP_YEARS
+    if step < 0 and new < self.first_year + HEATMAP_YEARS - 1 and self.newest - HEATMAP_YEARS < self.first_year then
+        return true -- nothing older
+    end
+    if new > self.now_year then return true end
+    self.newest = new
+    local old = self.dimen
+    self:build()
+    UIManager:setDirty("all", "ui", old) -- the old window may have been taller
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+function HeatmapCard:onTwoFingerSwipe(_, ges)
+    local direction = ges and ges.direction
+    if direction == "west" then return self:move(-1) end
+    if direction == "east" then return self:move(1) end
+    return true
+end
+
+function HeatmapCard:onSwipeClose(_, ges)
+    local direction = ges and ges.direction
+    if direction == "west" then return self:move(-1) end
+    if direction == "east" then return self:move(1) end
+    return self:onClose()
+end
+
+function HeatmapCard:onTapClose(_, ges)
+    local d, p = self.dimen, ges and ges.pos
+    if not p or p.x < d.x or p.x >= d.x + d.w or p.y < d.y or p.y >= d.y + d.h then
+        return self:onClose() -- outside the window
+    end
+    local key = self:getMonthAt(p)
+    if key then
+        UIManager:close(self)
+        self.parent:showCalendarMonth(key) -- back to the calendar, on the screen of that month
+    end
+    return true
+end
+
+function HeatmapCard:onShow()
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+function HeatmapCard:onClose()
+    UIManager:close(self)
+    UIManager:setDirty(nil, "ui")
+    return true
+end
+HeatmapCard.onMultiSwipeClose = HeatmapCard.onClose
+
 -- ===== Widget =====
 
 local VIEWS = { "books", "calendar", "sessions", "months", "speed", "hours", "fonts" }
@@ -2624,6 +2891,18 @@ function LibrarySessionMap:showMonth(key)
     UIManager:show(MonthCard:new{ year = math.floor(key / 12), month = key % 12 + 1, parent = self })
 end
 
+-- The reading heatmap (all the years), in a window over this one
+function LibrarySessionMap:showHeatmap()
+    UIManager:show(HeatmapCard:new{ parent = self })
+end
+
+-- Back to the calendar on the screen that has the month `key` (a tap on a month of the heatmap)
+function LibrarySessionMap:showCalendarMonth(key)
+    if self.view_mode ~= "calendar" then self:setView("calendar") end
+    if self.view_widget and self.view_widget.showMonth then self.view_widget:showMonth(key) end
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+end
+
 function LibrarySessionMap:onTap(_, ges)
     -- Taps never change the view. In the calendar: on a day with reading, its sessions; on the rest of a month, the month
     if self.view_mode == "calendar" and self.view_widget and ges.pos.y >= self.content_top then
@@ -2649,6 +2928,11 @@ function LibrarySessionMap:onTap(_, ges)
 end
 
 function LibrarySessionMap:onHold(_, ges)
+    -- Long press on the calendar: the reading heatmap
+    if self.view_mode == "calendar" and ges.pos.y >= self.content_top then
+        self:showHeatmap()
+        return true
+    end
     -- Long press on a book: its details
     local b = self:getBookAt(ges)
     if b then self:showBookDetails(b) end
