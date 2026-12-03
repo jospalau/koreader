@@ -432,6 +432,12 @@ function Contact:initialState()
                     --       and *that* is a fixed reference for a given slot!
                     --       Here, we really want to remember the *first* tev, so, make a copy of it.
                     self.initial_tev = deepCopyEv(tev)
+                    -- Wake the EPDC as soon as the finger lands, where supported,
+                    -- so the next refresh doesn't have to wait for it to power up.
+                    local screen = self.ges_dec.screen
+                    if screen.mech_poweron then
+                        screen:mech_poweron()
+                    end
                     -- Default to tap state, indicating that this is a new contact
                     return self:switchState(Contact.tapState, true)
                 end
