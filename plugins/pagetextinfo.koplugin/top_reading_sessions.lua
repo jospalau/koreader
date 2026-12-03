@@ -4742,7 +4742,8 @@ end
 function ShowLongestSessionsWindow:onShow()
     -- dithered: the cover is a photo, without it e-ink shows banding
     UIManager:setDirty(self, function()
-        return "ui", self[1][1].dimen
+        -- the window may already be closed (self[1] freed) when this runs: then there is no region
+        return "ui", self[1] and self[1][1] and self[1][1].dimen
     end)
     if DEBUG_PERF and Perf.open_t0 then
         local t0 = Perf.open_t0
