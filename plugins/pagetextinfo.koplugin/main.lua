@@ -2423,6 +2423,8 @@ require("highlight_translate_vocabulary_words")(PageTextInfo)
 require("session_book_map")(PageTextInfo)
 require("library_session_map")(PageTextInfo)
 require("gesture_times")(PageTextInfo)
+-- require("bench_window")(PageTextInfo)
+-- require("probe_open")(PageTextInfo)
 
 function PageTextInfo:readSettingsFile()
     self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/pagetextinfo.lua")
