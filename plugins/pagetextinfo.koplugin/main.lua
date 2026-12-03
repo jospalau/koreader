@@ -579,7 +579,7 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onMultiSwipe(nil, ges) end,
         },
         {
-            -- Two fingers swipe (up / down). Up: frontlight cycle. Down: session map (first view: Reading History Popup Table Plus).
+            -- Two fingers swipe (up / down). Up: frontlight cycle. Down: double tap detection on / off.
             id = "pagetextinfo_two_finger_swipe",
             ges = "two_finger_swipe",
             overrides = {
@@ -595,7 +595,7 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onTwoFingerSwipe(nil, ges) end,
         },
         {
-            -- Tap in the bottom left corner: toggles the double tap detection (see onBottomTap)
+            -- Tap in the bottom left corner: session map (see onBottomTap)
             id = "pagetextinfo_tap_bottom_left",
             ges = "tap",
             screen_zone = {
@@ -1118,33 +1118,40 @@ function PageTextInfo:showSessionOverlay(texts, strike_icon)
     UIManager:scheduleIn(self:getOverlayHold(), function() fadeStep(1) end)
 end
 
--- Taps in the bottom corners. Left: toggle the double tap detection (from vocabulary mode: double tap ON, vocabulary off).
+-- Taps in the bottom corners. Left: session map (session_book_map.lua), first view: Reading History Popup Table Plus.
 -- Right: opens the top reading sessions.
 function PageTextInfo:onBottomTap(side, ges)
     if not self.initialized then return false end
     if side == "left" then
-        -- In vocabulary mode the double tap is already on: the tap leaves the vocabulary and keeps the double tap ON
-        if self.settings:readSetting("highlight_all_words_vocabulary_builder_and_notes") then
-            self.ui.disable_double_tap = false
-            Device.input.disable_double_tap = false
-            if self.ui.gestures then self.ui.gestures:onIgnoreHoldCorners(false) end
-            self:toggleHighlightAllWordsVocabulary(false) -- highlight off and top bar refreshed
-            -- UIManager:show(Notification:new{ text = _("Double tap on") })
-            -- big over the page, same style and fade as the frontlight "Off" (showSessionOverlay)
-            self:showSessionOverlay({ _("Double tap on") })
-            return true
-        end
-        local disable = not self:isDoubleTapDisabled()
-        self:setDoubleTapDisabled(disable)
-        -- UIManager:show(Notification:new{
-        --     text = disable and _("Double tap off") or _("Double tap on"),
-        -- })
-        -- big over the page, same style and fade as the frontlight "Off" (showSessionOverlay)
-        self:showSessionOverlay({ disable and _("Double tap off") or _("Double tap on") })
+        self:onShowSessionBookMap()
         return true
     end
     -- side == "right": top reading sessions
     UIManager:broadcastEvent(Event:new("ShowLongestSessions"))
+    return true
+end
+
+-- Toggles the double tap detection (from vocabulary mode: double tap ON, vocabulary off). Two fingers down.
+function PageTextInfo:toggleDoubleTapDetection()
+    if not self.initialized then return false end
+    -- In vocabulary mode the double tap is already on: the tap leaves the vocabulary and keeps the double tap ON
+    if self.settings:readSetting("highlight_all_words_vocabulary_builder_and_notes") then
+        self.ui.disable_double_tap = false
+        Device.input.disable_double_tap = false
+        if self.ui.gestures then self.ui.gestures:onIgnoreHoldCorners(false) end
+        self:toggleHighlightAllWordsVocabulary(false) -- highlight off and top bar refreshed
+        -- UIManager:show(Notification:new{ text = _("Double tap on") })
+        -- big over the page, same style and fade as the frontlight "Off" (showSessionOverlay)
+        self:showSessionOverlay({ _("Double tap on") })
+        return true
+    end
+    local disable = not self:isDoubleTapDisabled()
+    self:setDoubleTapDisabled(disable)
+    -- UIManager:show(Notification:new{
+    --     text = disable and _("Double tap off") or _("Double tap on"),
+    -- })
+    -- big over the page, same style and fade as the frontlight "Off" (showSessionOverlay)
+    self:showSessionOverlay({ disable and _("Double tap off") or _("Double tap on") })
     return true
 end
 
@@ -1573,10 +1580,8 @@ function PageTextInfo:onTwoFingerSwipe(arg, ges)
         self:cycleFrontlight()
         return true
     elseif direction == "south" then
-        -- Two fingers down: session map (session_book_map.lua). Its first view is the Reading History
-        -- Popup Table Plus, then the other views (sessions, pages and wpm from wpm_stat_data)
-        self:onShowSessionBookMap()
-        return true
+        -- Two fingers down: double tap detection on / off
+        return self:toggleDoubleTapDetection()
     end
     -- Other directions are not ours
     return false
@@ -1847,7 +1852,7 @@ function PageTextInfo:onSwipe(arg, ges)
         -- end
         -- UIManager:broadcastEvent(Event:new("BookshelfOpenMicroModules"))
         -- UIManager:broadcastEvent(Event:new("BookshelfOpenStartMenu"))
-        -- Session map, same as two fingers down (see onTwoFingerSwipe)
+        -- Session map, same as the tap bottom left (see onBottomTap)
         self:onShowSessionBookMap()
         return true
     end
