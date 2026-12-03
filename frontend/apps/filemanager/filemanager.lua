@@ -133,6 +133,30 @@ function FileManager:initGesListener()
             end,
         },
         {
+            -- Tap in the bottom left corner: library session map, the sessions of all the books
+            -- (library_session_map.lua, loaded by PageTextInfo). Same size as the corner zones of the reader
+            -- (PageTextInfo.bottom_tap_zone)
+            id = "filemanager_tap_bottom_left",
+            ges = "tap",
+            screen_zone = {
+                ratio_x = 0, ratio_y = 1 - 0.08,
+                ratio_w = 0.2, ratio_h = 0.08,
+            },
+            overrides = {
+                "tap_left_bottom_corner",
+                "filemanager_ext_tap",
+                "filemanager_tap",
+            },
+            handler = function()
+                local pti = self.pagetextinfo or FileManager.pagetextinfo
+                if pti and pti.onShowLibrarySessionMap then
+                    pti:onShowLibrarySessionMap()
+                    return true
+                end
+                return false
+            end,
+        },
+        {
             id = "filemanager_two_finger_swipe",
             ges = "two_finger_swipe",
             screen_zone = {
@@ -146,8 +170,6 @@ function FileManager:initGesListener()
                 "filemanager_two_finger_swipe_west_gestures",
                 "two_finger_swipe_north",
                 "filemanager_two_finger_swipe_north_gestures",
-                "two_finger_swipe_south",
-                "filemanager_two_finger_swipe_south_gestures",
             },
             handler = function(ges)
                 local direction = BD.flipDirectionIfMirroredUILayout(ges.direction)
@@ -157,16 +179,6 @@ function FileManager:initGesListener()
                     local pti = self.pagetextinfo or FileManager.pagetextinfo
                     if pti and pti.cycleFrontlight then
                         pti:cycleFrontlight()
-                        return true
-                    end
-                    return false
-                end
-                -- Two fingers down: library session map, the sessions of all the books
-                -- (library_session_map.lua, loaded by PageTextInfo)
-                if direction == "south" then
-                    local pti = self.pagetextinfo or FileManager.pagetextinfo
-                    if pti and pti.onShowLibrarySessionMap then
-                        pti:onShowLibrarySessionMap()
                         return true
                     end
                     return false
