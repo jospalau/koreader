@@ -1329,32 +1329,37 @@ local function loadSummaryData()
         local ok_q, err_q = pcall(function()
             conn:exec("PRAGMA busy_timeout=200;")
 
-            -- Seconds read inside [from, to]; sessions that cross a border
-            -- count proportionally in each period.
-            local overlap = conn:prepare([[
-                SELECT COALESCE(SUM(
-                    MIN(start_time + duration, ?) - MAX(start_time, ?)
-                ), 0)
-                FROM wpm_stat_data
-                WHERE start_time + duration >= ? AND start_time <= ?
-            ]])
-            local function span(from, to)
-                local row = overlap:bind(to, from, from, to):step()
-                local secs = tonumber(row[1]) or 0
-                overlap:clearbind():reset()
-                return secs
-            end
+            -- Seconds read inside each period; sessions that cross a border count proportionally in each one.
+            -- All the periods in ONE query: the condition on start_time + duration cannot use an index, so a query
+            -- per period went through the whole table five times.
+            local periods = {
+                { "today",     day_start, now },
+                { "yesterday", day_start - SECONDS_PER_DAY, day_start - 1 },
+                { "month",     month_start, now },
+                { "lmonth",    lmonth_start, month_start - 1 },
+                { "year",      year_start, now },
+            }
             local t_span = Perf.start()
+            local sums, first = {}, now
+            for i, period in ipairs(periods) do
+                local from, to = period[2], period[3]
+                sums[i] = string.format([[
+                    COALESCE(SUM(CASE WHEN start_time + duration >= %d AND start_time <= %d
+                        THEN MIN(start_time + duration, %d) - MAX(start_time, %d) ELSE 0 END), 0)]],
+                    from, to, to, from)
+                first = math.min(first, from)
+            end
+            local stmt_sums = conn:prepare("SELECT " .. table.concat(sums, ", ")
+                .. " FROM wpm_stat_data WHERE start_time + duration >= " .. string.format("%d", first))
             local ok_span, err_span = pcall(function()
-                out.today     = span(day_start, now)
-                out.yesterday = span(day_start - SECONDS_PER_DAY, day_start - 1)
-                out.month     = span(month_start, now)
-                out.lmonth    = span(lmonth_start, month_start - 1)
-                out.year      = span(year_start, now)
+                local row = stmt_sums:step()
+                for i, period in ipairs(periods) do
+                    out[period[1]] = tonumber(row[i]) or 0
+                end
             end)
-            overlap:close()   -- closed even if a span failed
+            stmt_sums:close()   -- closed even if the query failed
             if not ok_span then error(err_span, 0) end
-            Perf.log("  loadSummaryData: 5 spans", t_span)
+            Perf.log("  loadSummaryData: period sums", t_span)
 
             -- The session in progress, read BEFORE insertDB() (see ShowLongestSessionsWindow.snapshotSession).
             -- Only a snapshot taken today is used.
@@ -1484,38 +1489,39 @@ local function loadSummaryData()
             end)
             Perf.log("  loadSummaryData: page_stat_data", t_page)
 
-            -- Reading streak: consecutive days (ending today, or yesterday if today has not reached the minimum yet)
-            -- with at least MIN_DAY_SECONDS of reading. Today uses out.today, which already has the session in progress.
-            out.streak = 0
-            pcall(function()
-                local days = {}
-                local stmt = conn:prepare(string.format([[
-                    SELECT strftime('%%Y-%%m-%%d', start_time, 'unixepoch', 'localtime') AS day
-                    FROM wpm_stat_data
-                    WHERE start_time >= %d
-                    GROUP BY day
-                    HAVING SUM(duration) >= %d
-                    ORDER BY day DESC
-                    LIMIT 250
-                ]], day_start - 200 * SECONDS_PER_DAY, MIN_DAY_SECONDS))   -- only the last 200 days: the streak stops there
-                local row = {}
-                local ok_rows, err_rows = pcall(function()
-                    while stmt:step(row) do days[tostring(row[1])] = true end
-                end)
-                stmt:close()
-                if not ok_rows then error(err_rows, 0) end
-                -- noon timestamps, so daylight saving changes never skip or repeat a day
-                local d = day_start + 12 * 3600
-                local function key(ts) return os.date("%Y-%m-%d", ts) end
-                if (out.today or 0) >= MIN_DAY_SECONDS then days[key(d)] = true end
-                if not days[key(d)] then d = d - SECONDS_PER_DAY end
-                local n = 0
-                while days[key(d)] do
-                    n = n + 1
-                    d = d - SECONDS_PER_DAY
-                end
-                out.streak = n
-            end)
+            -- Streak removed for now (to measure how long this window takes to be created without it)
+            -- -- Reading streak: consecutive days (ending today, or yesterday if today has not reached the minimum yet)
+            -- -- with at least MIN_DAY_SECONDS of reading. Today uses out.today, which already has the session in progress.
+            -- out.streak = 0
+            -- pcall(function()
+                -- local days = {}
+                -- local stmt = conn:prepare(string.format([[
+                    -- SELECT strftime('%%Y-%%m-%%d', start_time, 'unixepoch', 'localtime') AS day
+                    -- FROM wpm_stat_data
+                    -- WHERE start_time >= %d
+                    -- GROUP BY day
+                    -- HAVING SUM(duration) >= %d
+                    -- ORDER BY day DESC
+                    -- LIMIT 250
+                -- ]], day_start - 200 * SECONDS_PER_DAY, MIN_DAY_SECONDS))   -- only the last 200 days: the streak stops there
+                -- local row = {}
+                -- local ok_rows, err_rows = pcall(function()
+                    -- while stmt:step(row) do days[tostring(row[1])] = true end
+                -- end)
+                -- stmt:close()
+                -- if not ok_rows then error(err_rows, 0) end
+                -- -- noon timestamps, so daylight saving changes never skip or repeat a day
+                -- local d = day_start + 12 * 3600
+                -- local function key(ts) return os.date("%Y-%m-%d", ts) end
+                -- if (out.today or 0) >= MIN_DAY_SECONDS then days[key(d)] = true end
+                -- if not days[key(d)] then d = d - SECONDS_PER_DAY end
+                -- local n = 0
+                -- while days[key(d)] do
+                    -- n = n + 1
+                    -- d = d - SECONDS_PER_DAY
+                -- end
+                -- out.streak = n
+            -- end)
         end)
         conn:close()
         if not ok_q then error(err_q, 0) end
@@ -1774,7 +1780,7 @@ local function buildBreakdownCard(w_width, data)
         { (delta > 0 and "+" or "") .. tostring(delta), DELTA_L .. " " .. formatPace(pace) },
         { secondsToShortHM(data.today),                  _("Today"),      pagesText(pg.today) },
         { secondsToBreakdownTime(data.yesterday),        _("Yesterday"),  pagesText(pg.yesterday) },
-        { string.format("%dd", data.streak or 0),        _("Streak") },
+        -- { string.format("%dd", data.streak or 0),        _("Streak") },
     }
     local right_rows = {
         { data.week and secondsToStatsTime(data.week) or "-", _("This week"), pagesText(pg.week) },
