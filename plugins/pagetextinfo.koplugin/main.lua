@@ -613,7 +613,7 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onBottomTap("left", ges) end,
         },
         {
-            -- Tap in the bottom right corner: detected, nothing to do for the moment (see onBottomTap)
+            -- Tap in the bottom right corner: top reading sessions (see onBottomTap)
             id = "pagetextinfo_tap_bottom_right",
             ges = "tap",
             screen_zone = {
@@ -629,6 +629,24 @@ function PageTextInfo:initGesListener()
                 "readerconfigmenu_tap",
             },
             handler = function(ges) return self:onBottomTap("right", ges) end,
+        },
+        {
+            -- Tap just above the bottom right corner, same size: session time and wpm overlay
+            id = "pagetextinfo_tap_above_bottom_right",
+            ges = "tap",
+            screen_zone = {
+                ratio_x = 1 - PageTextInfo.bottom_tap_zone.ratio_w, ratio_y = 1 - 2 * PageTextInfo.bottom_tap_zone.ratio_h,
+                ratio_w = PageTextInfo.bottom_tap_zone.ratio_w, ratio_h = PageTextInfo.bottom_tap_zone.ratio_h,
+            },
+            overrides = {
+                "pagetextinfo_tap",
+                "tap_backward",
+                "tap_forward",
+                "tap_right_bottom_corner",
+                "readerfooter_tap",
+                "readerconfigmenu_tap",
+            },
+            handler = function() return self:onAboveBottomRightTap() end,
         },
         {
             -- Double tap in the bottom left corner: lines on / off (see onBottomDoubleTap)
@@ -1101,7 +1119,7 @@ function PageTextInfo:showSessionOverlay(texts, strike_icon)
 end
 
 -- Taps in the bottom corners. Left: toggle the double tap detection (from vocabulary mode: double tap ON, vocabulary off).
--- Right: shows the session time and the wpm for a moment (showSessionOverlay).
+-- Right: opens the top reading sessions.
 function PageTextInfo:onBottomTap(side, ges)
     if not self.initialized then return false end
     if side == "left" then
@@ -1125,7 +1143,14 @@ function PageTextInfo:onBottomTap(side, ges)
         self:showSessionOverlay({ disable and _("Double tap off") or _("Double tap on") })
         return true
     end
-    -- side == "right": session time (top half) and wpm (bottom half) over the page, fading out after a moment
+    -- side == "right": top reading sessions
+    UIManager:broadcastEvent(Event:new("ShowLongestSessions"))
+    return true
+end
+
+-- Session time (top half) and wpm (bottom half) over the page, fading out after a moment
+function PageTextInfo:onAboveBottomRightTap()
+    if not self.initialized then return false end
     self:showSessionOverlay()
     return true
 end
@@ -1822,8 +1847,9 @@ function PageTextInfo:onSwipe(arg, ges)
         -- end
         -- UIManager:broadcastEvent(Event:new("BookshelfOpenMicroModules"))
         -- UIManager:broadcastEvent(Event:new("BookshelfOpenStartMenu"))
-        UIManager:broadcastEvent(Event:new("ShowLongestSessions"))
-        return
+        -- Session map, same as two fingers down (see onTwoFingerSwipe)
+        self:onShowSessionBookMap()
+        return true
     end
     return false
 end
