@@ -2258,7 +2258,8 @@ function SessionBookMap:init()
     -- book, the sessions on the reference pages, the header, the title bar...) are made by ensureMapReady() the
     -- first time another view is shown, so the first screen does not wait for them.
     -- Before, all of it was made here, before the table: fillToc() alone is slow the first time on an EPUB
-    self.view_mode = "table"
+    -- initial_view: open on another view (e.g. "progress"); the table is built only if it is shown
+    self.view_mode = self.initial_view or "table"
     self:refreshView()
 end
 
@@ -5142,8 +5143,9 @@ function SessionBookMap.show(ui, opts)
         session_wpm = opts.session_wpm,
         cached_toc = cached_toc,
         session = session,
+        initial_view = opts.view,
     }
-    t("first screen built (table)")
+    t("first screen built")
     if DEBUG_TIMES then map._show_start = UITime.now() end
     UIManager:show(map)
 end
@@ -5163,7 +5165,8 @@ end
 -- It adds PageTextInfo:onShowSessionBookMap(), called from onTwoFingerSwipe in main.lua
 -- with the two fingers swipe down.
 return function(PageTextInfo)
-    function PageTextInfo:onShowSessionBookMap()
+    -- view: optional view to open on (nil = the table)
+    function PageTextInfo:onShowSessionBookMap(view)
         if not (self.ui and self.ui.document) then return false end
         local t = debugTimer()
         local session_wpm
@@ -5173,7 +5176,7 @@ return function(PageTextInfo)
         end
         t("getSessionWpm (before the map)")
         local ok, err = xpcall(function()
-            SessionBookMap.show(self.ui, { session_wpm = session_wpm })
+            SessionBookMap.show(self.ui, { session_wpm = session_wpm, view = view })
         end, debug and debug.traceback or tostring)
         t("onShowSessionBookMap total (until shown, before the paint)")
         if not ok then
