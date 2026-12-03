@@ -2738,6 +2738,25 @@ local function buildBookCard(w_width, session, book)
         return vg
     end
 
+    -- Not reading (file manager): no book to show on the left, so the totals go in one card of the full width, two
+    -- rows of three columns, instead of six tall rows next to an almost empty card.
+    local ui_now = getReaderUI()
+    if not session and not (ui_now and ui_now.document) then
+        local function col(i) return { right_rows[i][1], right_rows[i][2] } end
+        local inner_w = cardInnerWidth(w_width)
+        local content = VerticalGroup:new{
+            align = "center",
+            buildColumns(inner_w, { col(1), col(2), col(3) }, false),
+            VerticalSpan:new{ width = SPACE.m },
+            LineWidget:new{ background = COLOR_TRACK, dimen = Geom:new{ w = inner_w, h = Size.line.thin } },
+            VerticalSpan:new{ width = SPACE.m },
+            buildColumns(inner_w, { col(4), col(5), col(6) }, false),
+        }
+        local compact = HorizontalGroup:new{ align = "top", makeCard(w_width, content) }
+        summary_book_card = compact   -- the hold on it opens the totals (see onHoldExplain)
+        return compact
+    end
+
     local t_row = Perf.start()
     local row = buildCardRow(w_width, 0.5,
         function(w, h)
@@ -4859,7 +4878,7 @@ function ShowLongestSessionsWindow:onHoldExplain(arg, ges)
     end
     -- the hold and its release both arrive: only one window
     if explain_window_open then return true end
-    local rc = summary_book_card and summary_book_card[3]
+    local rc = summary_book_card and (summary_book_card[3] or summary_book_card[1])   -- the compact card has one child
     local rd = rc and rc.dimen
     local pos = ges.pos
     logger.dbg(string.format("longest sessions: hold at %s,%s card %s", tostring(pos.x), tostring(pos.y),
