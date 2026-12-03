@@ -448,6 +448,7 @@ if settings:isTrue("enable_no_bar_menu") then
 end
 
 function PageTextInfo:onDispatcherRegisterActions()
+    Dispatcher:registerAction("gesturetimes_toggle", {category="none", event="ToggleGestureTimes", title=_("Gesture times: on/off"), general=true,})
     Dispatcher:registerAction("toggle_dots_bg", {category="none", event="ToggleDotsAndBackground", title=_("Toggle dots / background"), general=true,})
     Dispatcher:registerAction("pagetextinfo_action", {category="none", event="PageTextInfo", title=_("Page text info widget"), general=true,})
     Dispatcher:registerAction("series", {category="none", event="ShowSeriesList", title=_("Series"), general=true,})
@@ -2153,18 +2154,20 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         return true
     end
     if ges and ges.multiswipe_directions == "west north" then
-        -- Bottom margin, the same as the margin adjustment gives (picture, preset, narrow preset "hidden");
-        -- with preset 4 also the top margin, which depends on the top bar mode
-        self:onAdjustBottomMargin()
+        -- Gesture times (gesture_times.lua) on / off
+        -- onAdjustBottomMargin() is kept, but this gesture no longer calls it
+        self:onToggleGestureTimes()
         return true
     end
     if ges and ges.multiswipe_directions == "north south north" then
-        -- Page turn time on / off, the same as the menu entry "Show page turn time"
-        self:toggleShowPageTurnTime()
+        -- Session map view (the "grid" view of session_book_map.lua, titled "Session map")
+        -- toggleShowPageTurnTime() is kept, but this gesture no longer calls it
+        self:onShowSessionBookMap("grid")
         return true
     end
     if ges and ges.multiswipe_directions == "south north south" then
-        -- Free for the moment: it does nothing (and nothing else gets it)
+        -- Session map, opened directly on its progress view
+        self:onShowSessionBookMap("progress")
         return true
     end
     if ges and ges.multiswipe_directions == "north south" then
@@ -2393,6 +2396,7 @@ require("top_reading_sessions")(PageTextInfo)
 require("highlight_translate_vocabulary_words")(PageTextInfo)
 require("session_book_map")(PageTextInfo)
 require("library_session_map")(PageTextInfo)
+require("gesture_times")(PageTextInfo)
 
 function PageTextInfo:readSettingsFile()
     self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/pagetextinfo.lua")
@@ -3285,6 +3289,7 @@ function PageTextInfo:addToMainMenu(menu_items)
                         return true
                     end,
                 },
+                self:getGestureTimesMenuItem(),
                 {
                     text = _("Monkey patches"),
                     help_text = _([[Check the most important functions (UIManager, Widget, FileManager, Screen refreshes, require...) and show which ones have been replaced by something other than the original KOReader source, with the file and line of every wrapper.]]),
@@ -3853,6 +3858,7 @@ This is to be active only if the option flash buttons and menu items or the opti
                         return true
                     end,
                 },
+                self:getGestureTimesMenuItem(),
                 {
                     text = _("Monkey patches"),
                     help_text = _([[Check the most important functions (UIManager, Widget, FileManager, Screen refreshes, require...) and show which ones have been replaced by something other than the original KOReader source, with the file and line of every wrapper.]]),
