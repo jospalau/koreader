@@ -2179,12 +2179,8 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         self:toggleFullScreenRuledLinesNoTopbar()
         return true
     end
-    if ges and ges.multiswipe_directions == "west north" then
-        -- Gesture times (gesture_times.lua) on / off
-        -- onAdjustBottomMargin() is kept, but this gesture no longer calls it
-        self:onToggleGestureTimes()
-        return true
-    end
+    -- "west north" no longer toggles Gesture times: it is switched on and off with its own setting
+    -- (menu "Gesture times", see gesture_times.lua). onAdjustBottomMargin() is kept, but no gesture calls it
     if ges and ges.multiswipe_directions == "north south north" then
         -- Session map view (the "grid" view of session_book_map.lua, titled "Session map")
         -- toggleShowPageTurnTime() is kept, but this gesture no longer calls it

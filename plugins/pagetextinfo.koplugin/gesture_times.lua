@@ -3,17 +3,19 @@
 --
 -- Loaded from main.lua, next to the other modules:  require("gesture_times")(PageTextInfo)
 --
---   gesto     finger down -> gesture detected (how you make the gesture)
---   crear     gesture detected -> its handler returns (running the action: building the widget...)
+--   gesture   finger down -> gesture detected (how you make the gesture)
+--   create    gesture detected -> its handler returns (running the action: building the widget...)
 --             under it, in the "functions" mode: the three functions with most own time. That mode traces every
---             call with the JIT off, so "crear" is bigger (marked with *)
---   dibujar   handler returned -> first screen refresh requested (painting)
---             (both together as "accion" if the handler refreshes the screen itself)
---   pantalla  time inside the refresh calls, without waits (the ioctl that was slow with the EPDC asleep)
---   espera    waits for the EPDC inside the refresh calls (only shown if >= 20 ms)
---   otros     the rest: short waits, EPDC wake up, work between refreshes
+--             call with the JIT off, so "create" is bigger (marked with *)
+--   draw      handler returned -> first screen refresh requested (painting)
+--             (both together as "action" if the handler refreshes the screen itself)
+--   screen    time inside the refresh calls, without waits (the ioctl that was slow with the EPDC asleep)
+--   wait      waits for the EPDC inside the refresh calls (only shown if >= 20 ms)
+--   other     the rest: short waits, EPDC wake up, work between refreshes
 --   TOTAL     gesture detected -> last refresh call returned (the ink still has to change after that)
--- Work that an action defers (nextTick, scheduleIn) is counted in "dibujar".
+-- Work that an action defers (nextTick, scheduleIn) is counted in "draw".
+-- Switched on and off with the settings "gesturetimes_enabled" and "gesturetimes_functions" (menu "Gesture times"),
+-- which are kept after a restart.
 
 local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
@@ -46,6 +48,9 @@ local REFRESH_IMPS = { -- only used where there is no mech_refresh (emulator, ot
     "refreshFullImp", "refreshPartialImp", "refreshFlashPartialImp", "refreshUIImp",
     "refreshFlashUIImp", "refreshFastImp", "refreshA2Imp",
 }
+
+local ENABLED_KEY = "gesturetimes_enabled"
+local FUNCTIONS_KEY = "gesturetimes_functions" -- also show the three functions with most own time
 
 -- The state lives here, not in the instance: there is a new instance for each book / file manager
 local state = { enabled = false, restore = {} }
@@ -115,9 +120,9 @@ local function profile(m, fn, ...)
         m.top = {}
         for i = 1, math.min(3, #list) do
             local e = list[i]
-            local text = string.format("%s %s %d ms", names[e.key] or "(anónima)", e.key, time.to_ms(e.t))
+            local text = string.format("%s %s %d ms", names[e.key] or "(anonymous)", e.key, time.to_ms(e.t))
             m.top[i] = i .. ". " .. text
-            logger.info("[GestureTimes] funcion", i, text)
+            logger.info("[GestureTimes] function", i, text)
         end
         if not ok then error((...), 0) end
         return ...
@@ -198,30 +203,30 @@ local function report()
     state.measure = nil -- before showing: our own refreshes are not measured
     if not m or not m.first then return end
     local texts = {}
-    if m.finger then texts[#texts + 1] = string.format("gesto %d", m.finger) end
+    if m.finger then texts[#texts + 1] = string.format("gesture %d", m.finger) end
     if m.handled and m.handled <= m.first then
-        texts[#texts + 1] = string.format("crear %d", ms(m.detected, m.handled))
-        texts[#texts + 1] = string.format("dibujar %d", ms(m.handled, m.first))
+        texts[#texts + 1] = string.format("create %d", ms(m.detected, m.handled))
+        texts[#texts + 1] = string.format("draw %d", ms(m.handled, m.first))
     else
-        texts[#texts + 1] = string.format("acción %d", ms(m.detected, m.first))
+        texts[#texts + 1] = string.format("action %d", ms(m.detected, m.first))
     end
-    texts[#texts + 1] = string.format("pantalla %d", m.send)
-    if m.wait >= CFG.min_wait then texts[#texts + 1] = string.format("espera %d", m.wait) end
+    texts[#texts + 1] = string.format("screen %d", m.send)
+    if m.wait >= CFG.min_wait then texts[#texts + 1] = string.format("wait %d", m.wait) end
     local total = ms(m.detected, m.last)
     -- what is left, so that the lines add up to TOTAL: short waits, wake up of the EPDC, work between refreshes
     local others = total - ms(m.detected, m.first) - m.send - (m.wait >= CFG.min_wait and m.wait or 0)
-    if others > 0 then texts[#texts + 1] = string.format("otros %d", others) end
+    if others > 0 then texts[#texts + 1] = string.format("other %d", others) end
     texts[#texts + 1] = string.format("TOTAL %d ms", total)
-    logger.info("[GestureTimes]", m.name, table.concat(texts, " | "), "refrescos=" .. m.count,
-        "cpu_crear=" .. tostring(m.cpu))
+    logger.info("[GestureTimes]", m.name, table.concat(texts, " | "), "refreshes=" .. m.count,
+        "cpu_create=" .. tostring(m.cpu))
     -- only in the log: what each refresh was and what it waited for
     for _i, line in ipairs(m.detail or {}) do
         logger.info("[GestureTimes]    ", line)
     end
     if m.top then
-        -- the three functions right under "crear" (or "acción"), smaller
+        -- the three functions right under "create" (or "action"), smaller
         for i, text in ipairs(texts) do
-            if text:find("^crear") or text:find("^acción") then
+            if text:find("^create") or text:find("^action") then
                 texts[i] = text .. " *" -- traced: bigger than without tracing
                 for j, line in ipairs(m.top) do
                     table.insert(texts, i + j, { text = line })
@@ -272,7 +277,7 @@ local function onGesture(ges)
     state.measure = {
         name = detail and (name .. " " .. detail) or name,
         detected = now,
-        cpu_detected = os.clock(), -- CPU time of KOReader, to compare with the elapsed time of "crear"
+        cpu_detected = os.clock(), -- CPU time of KOReader, to compare with the elapsed time of "create"
         finger = state.down and ms(state.down, now),
         send = 0, wait = 0, count = 0,
     }
@@ -338,7 +343,7 @@ local function installHooks()
             local _fb, flash, wfm, _x, _y, w, h, dither = ...
             if type(flash) == "boolean" then
                 m.detail = m.detail or {}
-                m.detail[#m.detail + 1] = string.format("refresco flash=%s wfm=%s zona=%sx%s dither=%s",
+                m.detail[#m.detail + 1] = string.format("refresh flash=%s wfm=%s area=%sx%s dither=%s",
                     tostring(flash), tostring(wfm), tostring(w), tostring(h), tostring(dither or false))
             end
             local start = time.now()
@@ -381,8 +386,8 @@ local function installHooks()
         end
     end
     for _i, key in ipairs(WAITS) do
-        -- "fin": until the panel finishes an update. "envio": until the driver submits it to the panel
-        local label = key == "mech_wait_update_complete" and "espera fin" or "espera envio"
+        -- "complete": until the panel finishes an update. "submission": until the driver submits it to the panel
+        local label = key == "mech_wait_update_complete" and "wait complete" or "wait submission"
         hook(Screen, key, timedPart(true, label))
     end
     hook(Screen, "mech_poweron", timedPart(false))
@@ -404,6 +409,12 @@ local function setEnabled(enabled)
     end
 end
 
+local function saveSettings()
+    G_reader_settings:saveSetting(ENABLED_KEY, state.enabled)
+    G_reader_settings:saveSetting(FUNCTIONS_KEY, state.functions)
+    G_reader_settings:flush()
+end
+
 return function(PageTextInfo)
 
 -- Gesture action "Gesture times: on/off" (registered in onDispatcherRegisterActions of main.lua)
@@ -422,6 +433,7 @@ function PageTextInfo:onToggleGestureTimes()
         setEnabled(false)
         text = _("Gesture times off")
     end
+    saveSettings()
     state.measure = nil -- the gesture that changed the mode is not measured
     local Notification = require("ui/widget/notification")
     UIManager:show(Notification:new{ text = text })
@@ -431,13 +443,36 @@ end
 function PageTextInfo:getGestureTimesMenuItem()
     return {
         text = _("Gesture times"),
-        help_text = _([[Show big over the page how long the last gesture took to reach the screen. Nothing is hooked while it is off. It is off again after a restart.]]),
-        checked_func = function() return state.enabled end,
-        callback = function()
-            state.functions = false -- from the menu: only the times
-            setEnabled(not state.enabled)
-        end,
+        sub_item_table = {
+            {
+                text = _("Show gesture times"),
+                help_text = _([[Show big over the page how long the last gesture took to reach the screen. A tap closes the result. Nothing is hooked while it is off.]]),
+                checked_func = function() return state.enabled end,
+                callback = function()
+                    setEnabled(not state.enabled)
+                    saveSettings()
+                end,
+            },
+            {
+                text = _("Show top functions"),
+                help_text = _([[Also show the three functions with most own time. It traces every call with the JIT off, so the "create" time is bigger.]]),
+                enabled_func = function() return state.enabled end,
+                checked_func = function() return state.functions == true end,
+                callback = function()
+                    state.functions = not state.functions
+                    state.measure = nil -- this tap is not measured
+                    saveSettings()
+                end,
+            },
+        },
     }
+end
+
+-- As it was left: switched on from the start if the setting says so
+state.functions = G_reader_settings:isTrue(FUNCTIONS_KEY)
+if G_reader_settings:isTrue(ENABLED_KEY) then
+    local ok, err = pcall(setEnabled, true)
+    if not ok then logger.warn("[GestureTimes] could not be switched on:", err) end
 end
 
 end
