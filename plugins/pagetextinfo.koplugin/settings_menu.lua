@@ -449,6 +449,73 @@ local function stepFontSize(ui, dir)
     setFontSize(ui, cur + dir * FONT_STEP_PT)
 end
 
+-- Tap on the "Fine size" label: the x-heights the fine size buttons go through, around the size now set, in a table.
+-- One row per distinct x-height (two sizes in px that give the same rows of pixels are one row): the x-height in mm
+-- (▶ the one now set, the biggest on top), the size(s) in px that give it and the size in pt each one would set. The
+-- name of the preset is added when the x-height is the one of a preset (~1.5 ... ~1.9). Measured with the same figures
+-- as the title and the fine size buttons (engine, weight and hinting of the book, rem included).
+local TABLE_PX = 10   -- sizes looked at on each side of the one now set
+local function showFineSizeTable(ui)
+    local UIManager = require("ui/uimanager")
+    local ctx = xHeightSearch(ui)
+    if not ctx then
+        local InfoMessage = require("ui/widget/infomessage")
+        UIManager:show(InfoMessage:new{ text = "The x-height cannot be measured now", timeout = 3 })
+        return
+    end
+    local eps = 25.4 / ctx.dpi / 10   -- the same as the fine size buttons: the same rows give the same figure
+    local tol = xHeightTolerance()
+    local groups = {}
+    for px = math.max(4, ctx.px_now - TABLE_PX), ctx.px_now + TABLE_PX do
+        local mm = xHeightAtPx(ctx, px)
+        if mm then
+            local g = groups[#groups]
+            if g and math.abs(mm - g.mm) < eps then
+                g.px_max = px
+            else
+                groups[#groups + 1] = { mm = mm, px_min = px, px_max = px }
+            end
+        end
+    end
+    local kv = {}
+    local tagged = {}   -- presets that have a row
+    for i = #groups, 1, -1 do
+        local g = groups[i]
+        local now = ctx.px_now >= g.px_min and ctx.px_now <= g.px_max
+        local same = g.px_min == g.px_max
+        local px_txt = same and string.format("%d", g.px_min) or string.format("%d-%d", g.px_min, g.px_max)
+        local pt_txt = same and string.format("%.2f", ptForPx(ctx, g.px_min))
+            or string.format("%.2f-%.2f", ptForPx(ctx, g.px_min), ptForPx(ctx, g.px_max))
+        local tag, tag_diff, tag_p
+        for __, p in ipairs(XH_PRESETS) do
+            local d = math.abs(g.mm - p[1])
+            if d <= tol and (not tag_diff or d < tag_diff) then tag, tag_diff, tag_p = string.format("~%.1f", p[1]), d, p[1] end
+        end
+        if tag_p then tagged[tag_p] = true end
+        table.insert(kv, {
+            (now and "▶ " or "") .. string.format("%.2f mm", g.mm),
+            string.format("%s px · %s pt%s", px_txt, pt_txt, tag and (" · " .. tag) or ""),
+        })
+    end
+    -- presets inside the range shown that no step reaches (this face, weight and hinting): they would set the nearest step
+    if #groups > 1 then
+        local lo, hi = groups[1].mm, groups[#groups].mm
+        local missing = {}
+        for __, p in ipairs(XH_PRESETS) do
+            if not tagged[p[1]] and p[1] >= lo and p[1] <= hi then missing[#missing + 1] = string.format("%.1f", p[1]) end
+        end
+        if #missing > 0 then
+            table.insert(kv, { "No step for", table.concat(missing, ", ") .. " mm" })
+        end
+    end
+    local KeyValuePage = require("ui/widget/keyvaluepage")
+    UIManager:show(KeyValuePage:new{
+        title = string.format("x-height steps · %s · weight %g", currentFace(ui) or "?",
+            ui.document.configurable.font_base_weight or 0),
+        kv_pairs = kv,
+    })
+end
+
 local function setLineSpacing(ui, percent)
     dlog("setLineSpacing: percent=", percent)
     ui.document:setInterlineSpacePercent(percent)
@@ -931,6 +998,7 @@ local function buildRows(ui)
     -- gets none: it continues the one above)
     font_preset_row.title = "Font"
     font_step_row.title = "Fine size"
+    font_step_row.on_label_tap = showFineSizeTable   -- tap on the label: table of x-heights (see showFineSizeTable)
     spacing_row.title = "Line spacing"
     spacing_step_row.title = "Fine spacing"
     margins_row.title = "Margins"
@@ -1295,6 +1363,7 @@ function PageTextInfo:onShowSettingsMenu()
     local label_w = math.floor(dialog_w * 0.2)   -- column with the section labels
     local buttons_w = dialog_w - label_w - gap   -- width left for the buttons of a row
     local buttons = {}
+    local label_hits = {}   -- labels that can be tapped (the row's on_label_tap): { frame, callback }
 
     local menu_rows = buildRows(ui)
     -- The biggest font size at which every button text fits in its button. It is
@@ -1378,13 +1447,19 @@ function PageTextInfo:onShowSettingsMenu()
                         value_w,
                     }
                 end
-                table.insert(row, LeftContainer:new{
+                local label_cell = LeftContainer:new{
                     dimen = Geom:new{ w = label_w, h = cell_h },
                     HorizontalGroup:new{
                         HorizontalSpan:new{ width = gap },
                         label,
                     },
-                })
+                }
+                if row_def.on_label_tap then
+                    -- the whole cell of the label is the tap target (a frame without border: it knows where it is painted)
+                    label_cell = FrameContainer:new{ bordersize = 0, margin = 0, padding = 0, label_cell }
+                    table.insert(label_hits, { frame = label_cell, callback = row_def.on_label_tap })
+                end
+                table.insert(row, label_cell)
             else
                 table.insert(row, HorizontalSpan:new{ width = label_w })
             end
@@ -1574,6 +1649,17 @@ function PageTextInfo:onShowSettingsMenu()
                 require("logger").warn("[PTI] onShowTypographyReference not available")
             end
             return true
+        end
+
+        -- Tap on a label with an action (Fine size: table of x-heights). It is not a change, so the menu is not locked
+        for __, lh in ipairs(label_hits) do
+            local area = lh.frame.dimen
+            if area and ges.pos:intersectWith(area) then
+                if self.plugin.settings_busy then return true end
+                local okl, errl = pcall(lh.callback, self.plugin.ui)
+                if not okl then require("logger").warn("[PTI] label tap failed:", errl) end
+                return true
+            end
         end
 
         for __, b in ipairs(buttons) do
