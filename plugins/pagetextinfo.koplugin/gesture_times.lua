@@ -5,6 +5,8 @@
 --
 --   gesto     finger down -> gesture detected (how you make the gesture)
 --   crear     gesture detected -> its handler returns (running the action: building the widget...)
+--             under it, in the "functions" mode: the three functions with most own time. That mode traces every
+--             call with the JIT off, so "crear" is bigger (marked with *)
 --   dibujar   handler returned -> first screen refresh requested (painting)
 --             (both together as "accion" if the handler refreshes the screen itself)
 --   pantalla  time inside the refresh calls, without waits (the ioctl that was slow with the EPDC asleep)
@@ -35,6 +37,7 @@ local CFG = {
     font_size = 70,     -- reduced if it does not fit
     color = 0x77,       -- grey, only if main.lua cannot give the chosen one
     min_wait = 20,      -- ms: shorter waits are not shown
+    small_size = 32,    -- size of the lines with the function names
 }
 
 local IGNORED = { pan = true, hold_pan = true, touch = true }
@@ -72,6 +75,59 @@ local function getFace(names, size)
 end
 
 -- Not a toast: it takes all the gestures until a tap closes it
+-- Runs fn(...) tracing every Lua call. Each interval between two events goes to the Lua function that was running
+-- (own time, without what the functions it calls take; time in C functions, like a database step, goes to the Lua
+-- function that called them). Leaves the three first in m.top and logs them.
+local function profile(m, fn, ...)
+    local own = debug.getinfo(1, "S").short_src
+    local spent, names, last = {}, {}, nil
+    local function onEvent(event)
+        local now = time.monotonic()
+        -- 2: the function of the event. Before a call, the one running until now was its caller
+        local level = event == "call" and 3 or 2
+        local info = debug.getinfo(level, "nS")
+        -- C functions, Lua builtins, the SQLite binding and this file are counted in whoever called them
+        while info and (info.what == "C" or info.linedefined < 0 or info.short_src == own
+                or info.short_src:find("ljsqlite3", 1, true)) do
+            level = level + 1
+            info = debug.getinfo(level, "nS")
+        end
+        if info then
+            -- folder/file, as there are many main.lua
+            local file = info.short_src:match("([^/]+/[^/]+)$") or info.short_src
+            local key = file:gsub('"%]$', "") .. ":" .. info.linedefined
+            spent[key] = (spent[key] or 0) + (now - last)
+            names[key] = names[key] or info.name
+        end
+        last = time.monotonic()
+    end
+
+    local jit_was_on = jit and jit.status()
+    if jit_was_on then jit.off() jit.flush() end -- compiled code does not call the hook
+    local old_hook, old_mask, old_count = debug.gethook()
+
+    local function finish(ok, ...)
+        if old_hook then debug.sethook(old_hook, old_mask, old_count) else debug.sethook() end
+        if jit_was_on then jit.on() end
+        local list = {}
+        for key, t in pairs(spent) do list[#list + 1] = { key = key, t = t } end
+        table.sort(list, function(a, b) return a.t > b.t end)
+        m.top = {}
+        for i = 1, math.min(3, #list) do
+            local e = list[i]
+            local text = string.format("%s %s %d ms", names[e.key] or "(anónima)", e.key, time.to_ms(e.t))
+            m.top[i] = i .. ". " .. text
+            logger.info("[GestureTimes] funcion", i, text)
+        end
+        if not ok then error((...), 0) end
+        return ...
+    end
+
+    last = time.monotonic()
+    debug.sethook(onEvent, "cr")
+    return finish(pcall(fn, ...))
+end
+
 local Overlay = WidgetContainer:extend{
     name = "gesturetimes_overlay",
     modal = true,
@@ -84,8 +140,10 @@ function Overlay:init()
     local max_w, max_h = math.floor(sw * 0.92), math.floor(sh / n * 0.8)
     local names, color = textStyle()
     self.widgets, self.positions, self.regions = {}, {}, {}
-    for i, text in ipairs(self.texts) do
-        local size, w = CFG.font_size, nil
+    for i, item in ipairs(self.texts) do
+        local small = type(item) == "table"
+        local text = small and item.text or item
+        local size, w = small and CFG.small_size or CFG.font_size, nil
         while true do
             w = TextWidget:new{ text = text, face = getFace(names, size),
                 fgcolor = Blitbuffer.Color8(color), padding = 0 }
@@ -155,6 +213,18 @@ local function report()
     if others > 0 then texts[#texts + 1] = string.format("otros %d", others) end
     texts[#texts + 1] = string.format("TOTAL %d ms", total)
     logger.info("[GestureTimes]", m.name, table.concat(texts, " | "), "refrescos=" .. m.count)
+    if m.top then
+        -- the three functions right under "crear" (or "acción"), smaller
+        for i, text in ipairs(texts) do
+            if text:find("^crear") or text:find("^acción") then
+                texts[i] = text .. " *" -- traced: bigger than without tracing
+                for j, line in ipairs(m.top) do
+                    table.insert(texts, i + j, { text = line })
+                end
+                break
+            end
+        end
+    end
     table.insert(texts, 1, m.name)
 
     closeOverlay()
@@ -235,13 +305,18 @@ local function installHooks()
             if not (m and not m.handled and event and event.handler == "onGesture") then
                 return original(self, event, ...)
             end
-            return after(function()
+            local function done()
                 m.handled = m.handled or time.now()
                 -- no refresh soon after the action: forget it, or a later one (clock...) would be taken for it
                 UIManager:scheduleIn(CFG.no_refresh, function()
                     if state.measure == m and not m.first then state.measure = nil end
                 end)
-            end, original(self, event, ...))
+            end
+            if state.functions and not state.profiling then
+                state.profiling = true
+                return after(function() state.profiling = false done() end, profile(m, original, self, event, ...))
+            end
+            return after(done, original(self, event, ...))
         end
     end)
 
@@ -299,6 +374,7 @@ local function setEnabled(enabled)
         state.restore = {}
         state.measure, state.down, state.in_refresh = nil, nil, false
         state.in_part = false
+        state.profiling = false
         UIManager:unschedule(report)
         closeOverlay()
     end
@@ -307,12 +383,24 @@ end
 return function(PageTextInfo)
 
 -- Gesture action "Gesture times: on/off" (registered in onDispatcherRegisterActions of main.lua)
+-- Each call goes to the next mode: off -> times (clean figures) -> times and functions -> off
 function PageTextInfo:onToggleGestureTimes()
-    setEnabled(not state.enabled)
+    local text
+    if not state.enabled then
+        state.functions = false
+        setEnabled(true)
+        text = _("Gesture times on")
+    elseif not state.functions then
+        state.functions = true
+        text = _("Gesture times + functions")
+    else
+        state.functions = false
+        setEnabled(false)
+        text = _("Gesture times off")
+    end
+    state.measure = nil -- the gesture that changed the mode is not measured
     local Notification = require("ui/widget/notification")
-    UIManager:show(Notification:new{
-        text = state.enabled and _("Gesture times on") or _("Gesture times off"),
-    })
+    UIManager:show(Notification:new{ text = text })
     return true
 end
 
@@ -321,7 +409,10 @@ function PageTextInfo:getGestureTimesMenuItem()
         text = _("Gesture times"),
         help_text = _([[Show big over the page how long the last gesture took to reach the screen. Nothing is hooked while it is off. It is off again after a restart.]]),
         checked_func = function() return state.enabled end,
-        callback = function() setEnabled(not state.enabled) end,
+        callback = function()
+            state.functions = false -- from the menu: only the times
+            setEnabled(not state.enabled)
+        end,
     }
 end
 
