@@ -2610,11 +2610,9 @@ local function buildBookCard(w_width, session, book)
             end)
             return words * (1 - pct / 100) / wpm * 60
         end)
-        if not (ok_left and secs_left) then
-            -- why the row is missing: grep LS-LEFT crash.log
-            logger.info(string.format("[LS-LEFT] no row: ok=%s err=%s wpm=%s stats_pct=%s pct=%s words=%s",
-                tostring(ok_left), ok_left and "-" or tostring(secs_left), tostring(left_dbg.wpm),
-                tostring(left_dbg.stats_pct), tostring(left_dbg.pct), tostring(left_dbg.words)))
+        if not ok_left then
+            -- only real errors: no wpm yet or no word count just leaves the row out
+            logger.warn("[LS-LEFT] error:", tostring(secs_left))
         end
         if book_pct then top_stat[3] = string.format("%.0f%%", book_pct) end
         if ok_left and secs_left then
