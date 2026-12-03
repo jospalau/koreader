@@ -212,7 +212,12 @@ local function report()
     local others = total - ms(m.detected, m.first) - m.send - (m.wait >= CFG.min_wait and m.wait or 0)
     if others > 0 then texts[#texts + 1] = string.format("otros %d", others) end
     texts[#texts + 1] = string.format("TOTAL %d ms", total)
-    logger.info("[GestureTimes]", m.name, table.concat(texts, " | "), "refrescos=" .. m.count)
+    logger.info("[GestureTimes]", m.name, table.concat(texts, " | "), "refrescos=" .. m.count,
+        "cpu_crear=" .. tostring(m.cpu))
+    -- only in the log: what each refresh was and what it waited for
+    for _i, line in ipairs(m.detail or {}) do
+        logger.info("[GestureTimes]    ", line)
+    end
     if m.top then
         -- the three functions right under "crear" (or "acción"), smaller
         for i, text in ipairs(texts) do
@@ -267,6 +272,7 @@ local function onGesture(ges)
     state.measure = {
         name = detail and (name .. " " .. detail) or name,
         detected = now,
+        cpu_detected = os.clock(), -- CPU time of KOReader, to compare with the elapsed time of "crear"
         finger = state.down and ms(state.down, now),
         send = 0, wait = 0, count = 0,
     }
@@ -306,7 +312,10 @@ local function installHooks()
                 return original(self, event, ...)
             end
             local function done()
-                m.handled = m.handled or time.now()
+                if not m.handled then
+                    m.handled = time.now()
+                    m.cpu = math.floor((os.clock() - m.cpu_detected) * 1000 + 0.5)
+                end
                 -- no refresh soon after the action: forget it, or a later one (clock...) would be taken for it
                 UIManager:scheduleIn(CFG.no_refresh, function()
                     if state.measure == m and not m.first then state.measure = nil end
@@ -325,6 +334,13 @@ local function installHooks()
             local m = state.measure
             if not m or state.in_refresh then return original(...) end
             state.in_refresh = true
+            -- mech_refresh(fb, is_flashing, waveform_mode, x, y, w, h, dither)
+            local _fb, flash, wfm, _x, _y, w, h, dither = ...
+            if type(flash) == "boolean" then
+                m.detail = m.detail or {}
+                m.detail[#m.detail + 1] = string.format("refresco flash=%s wfm=%s zona=%sx%s dither=%s",
+                    tostring(flash), tostring(wfm), tostring(w), tostring(h), tostring(dither or false))
+            end
             local start = time.now()
             state.inside = 0 -- time spent in waits and wake up inside this call
             m.first = m.first or start
@@ -345,7 +361,7 @@ local function installHooks()
         return
     end
 
-    local function timedPart(is_wait)
+    local function timedPart(is_wait, label)
         return function(original)
             return function(...)
                 if not state.in_refresh or state.in_part then return original(...) end
@@ -355,12 +371,20 @@ local function installHooks()
                     state.in_part = false
                     local spent = ms(start, time.now())
                     state.inside = state.inside + spent
-                    if is_wait and m then m.wait = m.wait + spent end
+                    if is_wait and m then
+                        m.wait = m.wait + spent
+                        m.detail = m.detail or {}
+                        m.detail[#m.detail + 1] = string.format("  %s %d ms", label, spent)
+                    end
                 end, original(...))
             end
         end
     end
-    for _i, key in ipairs(WAITS) do hook(Screen, key, timedPart(true)) end
+    for _i, key in ipairs(WAITS) do
+        -- "fin": until the panel finishes an update. "envio": until the driver submits it to the panel
+        local label = key == "mech_wait_update_complete" and "espera fin" or "espera envio"
+        hook(Screen, key, timedPart(true, label))
+    end
     hook(Screen, "mech_poweron", timedPart(false))
 end
 
