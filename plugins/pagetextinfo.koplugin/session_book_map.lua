@@ -57,6 +57,7 @@ Speed
 Progress
 - One bar per day since the first session: the furthest page reached that day (dark: you read
   that day, light: you did not). Dashed line: when you would finish at the pace of the last 14 days.
+  Thin lines: where each part starts. Under it: today's pages and time, pace, forecast...
 
 Hours
 - One bar per hour of the day: time read at that hour (sessions split by the hours they cover),
@@ -1198,6 +1199,8 @@ function SessionProgress:init()
     self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
     self.face = Font:getFace("smallinfofont", 14)
     self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.small_face = Font:getFace("smallinfofont", 12)
+    self.small_h = TextWidget.getTextHeight("0", self.small_face)
     self.pad = Size.padding.large
     local sessions = p.data.sessions
     self.first_mid = midnight(sessions[1].start_time)
@@ -1218,38 +1221,78 @@ function SessionProgress:init()
     -- Today: where you are now
     self.progress[self.today_idx] = math.max(self.progress[self.today_idx], p.cur_ref_page)
     if p.nb_current > 0 then self.read_day[self.today_idx] = true end
-    -- Pace: pages read in the sessions of the last 14 days (or since the first session)
+    -- Pages read in a session, as the reading history table counts them: ref_pages (ref_end - ref_start), on the
+    -- reference total in use. Not last - first + 1: the page where a session stops is the one where the next starts,
+    -- and it was counted twice
+    local function sessionRefPages(s)
+        if s.ref_pages then
+            local scale = (s.ref_total and s.ref_total > 0) and p.ref_total / s.ref_total or 1
+            return s.ref_pages * scale
+        end
+        return math.max(0, s.last_page - s.first_page)
+    end
+    -- Pages per hour of reading in the book (counted reading time)
+    local all_pages, all_secs = 0, 0
+    for _, s in ipairs(sessions) do
+        local secs = (s.read_secs and s.read_secs > 0) and s.read_secs or s.duration or 0
+        if secs > 0 then
+            all_pages = all_pages + sessionRefPages(s)
+            all_secs = all_secs + secs
+        end
+    end
+    self.pages_per_hour = all_secs > 0 and all_pages / all_secs * 3600 or nil
+    -- The page the first session started on
+    self.start_page = math.max(0, sessions[1].first_page or 0)
+    -- Today: pages and time, with the session in progress (unless it is already one of the saved ones)
+    self.today_pages, self.today_secs = 0, 0
+    for _, s in ipairs(sessions) do
+        if dayIndex(self.first_mid, s.start_time) == self.today_idx then
+            self.today_pages = self.today_pages + sessionRefPages(s)
+            self.today_secs = self.today_secs + (s.duration or 0)
+        end
+    end
+    if p.session and not p.session.stored then
+        self.today_secs = self.today_secs + (p.session.duration or 0)
+        self.today_pages = self.today_pages + math.max(0, (p.nb_current or 0) - 1)
+    end
+    -- Pace: how far you really advanced in the last 14 days (or since the first session), a day. Pages read again do
+    -- not count: they bring the end no closer
     local window = math.min(14, self.today_idx + 1)
     local from = now - window * 86400
-    local pages = 0
     self.window_secs = 0
     for _, s in ipairs(sessions) do
         if s.start_time >= from then
-            pages = pages + (s.last_page - s.first_page + 1)
             self.window_secs = self.window_secs + (s.duration or 0)
         end
     end
     if p.nb_current > 0 and p.session then
         self.window_secs = self.window_secs + (p.session.duration or 0)
     end
-    -- Pages per hour of reading in the book, and the page the first session started on
-    local all_pages, all_secs = 0, 0
-    for _, s in ipairs(sessions) do
-        local secs = (s.read_secs and s.read_secs > 0) and s.read_secs or s.duration or 0
-        if secs > 0 then
-            all_pages = all_pages + (s.last_page - s.first_page + 1)
-            all_secs = all_secs + secs
-        end
-    end
-    self.pages_per_hour = all_secs > 0 and all_pages / all_secs * 3600 or nil
-    self.start_page = math.max(0, (sessions[1].first_page or 1) - 1)
-    pages = pages + (p.nb_current or 0)
-    self.pace = pages / window
+    local before = self.today_idx - window
+    local from_page = before >= 0 and self.progress[before] or self.start_page
+    self.pace = math.max(0, self.progress[self.today_idx] - from_page) / window
     self.left = math.max(0, p.ref_total - p.cur_ref_page)
     if self.pace > 0 and self.left > 0 then
         self.days_left = math.ceil(self.left / self.pace)
         self.finish_idx = self.today_idx + math.min(self.days_left, 365)
     end
+    -- Where the parts start, for lines across the chart: the first level entries of the TOC that have chapters
+    -- under them. The other first level entries (cover, dedication, about the author...) are not parts. A TOC with
+    -- a single level: all its entries, only when they are few (many chapters would hide the bars)
+    local toc = p.toc or {}
+    local top_depth
+    for _, item in ipairs(toc) do
+        if not top_depth or item.depth < top_depth then top_depth = item.depth end
+    end
+    local with_chapters, all_top = {}, {}
+    for i, item in ipairs(toc) do
+        if item.depth == top_depth and item.page > 1 then
+            table.insert(all_top, item)
+            if toc[i + 1] and toc[i + 1].depth > top_depth then table.insert(with_chapters, item) end
+        end
+    end
+    self.parts = #with_chapters > 0 and with_chapters or all_top
+    if #self.parts > 12 then self.parts = {} end
 end
 
 -- The text under the progress chart
@@ -1262,6 +1305,14 @@ function SessionProgress:getNotes()
     else
         table.insert(notes, { "head", string.format("%.1f%% read · page %d of %d · %d pages left", pct, p.cur_ref_page,
             p.ref_total, self.left) })
+    end
+    -- Today
+    if self.today_secs > 0 or self.today_pages > 0 then
+        local pages = math.floor(self.today_pages + 0.5)
+        table.insert(notes, { "line", string.format("Today: %d %s in %s.", pages, pages == 1 and "page" or "pages",
+            shortDuration(self.today_secs)) })
+    else
+        table.insert(notes, { "line", "Today: nothing read yet." })
     end
     -- Pace and finish date
     local window = math.min(14, self.today_idx + 1)
@@ -1301,7 +1352,7 @@ function SessionProgress:getNotes()
         table.insert(notes, { "line", string.format("Best day: %s, %d pages (%.1f%% of the book).",
             os.date("%d/%m", self.first_mid + best_d * 86400 + 43200), best, best / math.max(1, p.ref_total) * 100) })
     end
-    table.insert(notes, { "muted", "Each bar is a day: the furthest page reached by its end. Dark: you read that day · light: you did not · dashed: the forecast at the pace of the last 14 days." })
+    table.insert(notes, { "muted", "Each bar is a day: the furthest page reached by its end. Dark: you read that day · light: you did not · dashed: the forecast at the pace of the last 14 days (new pages reached) · thin lines: where each part starts." })
     return notes
 end
 
@@ -1313,6 +1364,18 @@ function SessionProgress:paintTo(bb, x, y)
     local label_w = textWidth("0000", face) + Size.padding.small
     local cx0 = x + self.pad + label_w
     local cw = self.width - 2 * self.pad - label_w
+    -- A column on the right of the chart for the names of the parts, the short ones: "Part IV: The Talisman"
+    -- gives "Part IV". Its width does not depend on how many days are left
+    local part_names, part_w = {}, 0
+    for i, item in ipairs(self.parts) do
+        local title = item.title or ""
+        part_names[i] = title:match("^%s*(.-)%s*:") or title
+        if part_names[i] ~= "" then
+            part_w = math.max(part_w, textWidth(part_names[i], self.small_face))
+        end
+    end
+    part_w = math.min(part_w, math.floor(cw * 0.18)) -- longer names are cut
+    if part_w > 0 then cw = cw - part_w - Size.padding.small end
     local cy0 = y + th
     local ch = self.height - 3 * th - 2 * Size.padding.default - notes.h
     local base = cy0 + ch
@@ -1321,8 +1384,9 @@ function SessionProgress:paintTo(bb, x, y)
     local day_w = cw / nb_days
     local function xOf(d) return cx0 + math.floor(d * day_w) end
     local function yOf(page) return base - math.floor(page * ch / p.ref_total) end
-    -- Y grid and labels: 0, half, last page
-    for _, page in ipairs({ 0, math.floor(p.ref_total / 2), p.ref_total }) do
+    -- Y grid and labels: 0, half, last page. No half way line when the parts have theirs
+    local grid = #self.parts > 0 and { 0, p.ref_total } or { 0, math.floor(p.ref_total / 2), p.ref_total }
+    for _, page in ipairs(grid) do
         local ly = yOf(page)
         if page > 0 then
             for gx = cx0, cx0 + cw, Screen:scaleBySize(6) do
@@ -1340,6 +1404,18 @@ function SessionProgress:paintTo(bb, x, y)
         if self.progress[d] > 0 then
             bb:paintRect(bx, by, bw, base - by,
                          self.read_day[d] and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    -- Where each part starts: a thin line across the chart, with its name at its right end, outside the chart.
+    -- A name that would run into the one below it is left out
+    local label_y
+    for i, item in ipairs(self.parts) do
+        local ly = yOf(item.page)
+        bb:paintRect(cx0, ly, cw, Size.line.thin, Blitbuffer.COLOR_DARK_GRAY)
+        if part_names[i] ~= "" and (not label_y or label_y - ly >= self.small_h) then
+            paintText(bb, part_names[i], self.small_face, cx0 + cw + Size.padding.small,
+                      ly - math.floor(self.small_h / 2), part_w)
+            label_y = ly
         end
     end
     -- Forecast: dashed line from today to the last page
