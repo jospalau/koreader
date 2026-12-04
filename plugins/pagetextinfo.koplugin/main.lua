@@ -2207,6 +2207,16 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         self:onBottomDoubleTap("left", ges)
         return true
     end
+    if ges and ges.multiswipe_directions == "west east" then
+        -- Top reading sessions, directly on the Today view (top_reading_sessions.lua)
+        self:onShowTodayReading()
+        return true
+    end
+    if ges and ges.multiswipe_directions == "west east west" then
+        -- Top reading sessions, directly on the calendar of the month (Reading Days)
+        self:onShowReadingCalendar()
+        return true
+    end
     -- Not our gesture: let other handlers deal with it
     return false
 end

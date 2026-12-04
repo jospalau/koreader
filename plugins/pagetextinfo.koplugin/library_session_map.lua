@@ -59,7 +59,7 @@ Under each chart (months, speed, hours, fonts): the main finding in bold, a few 
 the last month or weeks, the trend over time, the parts of the day, how far a figure can be trusted...) and, in
 grey, how to read the chart.
 
-Usage: copy this file to the pagetextinfo plugin folder and add to main.lua, next to the other modules:
+Usage: copy this file and reading_common.lua to the pagetextinfo plugin folder and add to main.lua, next to the other modules:
     require("library_session_map")(PageTextInfo)
 Then the file manager calls self.pagetextinfo:onShowLibrarySessionMap() (two fingers down).
 ]]
@@ -82,194 +82,55 @@ local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local Widget = require("ui/widget/widget")
 local logger = require("logger")
+local Common = require("reading_common") -- shared with top_reading_sessions.lua
 local Screen = Device.screen
 
 -- ===== Helpers =====
 
-local function shortDuration(secs)
-    secs = tonumber(secs) or 0
-    local h = math.floor(secs / 3600)
-    local m = math.floor((secs % 3600) / 60)
-    if h > 0 then
-        return string.format("%dh%02d", h, m)
-    end
-    return string.format("%d min", m)
-end
+local shortDuration = Common.shortDuration
 
-local function longDuration(secs)
-    secs = tonumber(secs) or 0
-    local h = math.floor(secs / 3600)
-    local m = math.floor((secs % 3600) / 60)
-    if h > 0 then
-        return string.format("%d h %02d min", h, m)
-    end
-    return string.format("%d min", m)
-end
+local longDuration = Common.longDuration
 
 -- A one finger swipe that starts in this bottom part of the screen turns the screens, like two fingers do
-local BOTTOM_SWIPE_RATIO = 1 / 12
 
 -- +1 (next screen, swipe left) or -1 (previous, swipe right) for a horizontal swipe that starts at the bottom, nil
 -- for any other
-local function bottomSwipeDir(ges)
-    local limit = math.floor(Device.screen:getHeight() * (1 - BOTTOM_SWIPE_RATIO))
-    if not (ges and ges.pos and ges.pos.y >= limit) then return nil end
-    local d = ges.direction or ""
-    -- a slightly slanted swipe ("northwest", "southeast"...) counts as left / right
-    if d:find("west") then return 1 end
-    if d:find("east") then return -1 end
-end
+local bottomSwipeDir = Common.bottomSwipeDir
 
-local function paintText(bb, str, face, x, y, max_width)
-    local w = TextWidget:new{ text = str, face = face, padding = 0, max_width = max_width }
-    w:paintTo(bb, x, y)
-    local width = w:getWidth()
-    w:free()
-    return width
-end
+local paintText = Common.paintText
 
-local function textWidth(str, face)
-    local w = TextWidget:new{ text = str, face = face, padding = 0 }
-    local width = w:getWidth()
-    w:free()
-    return width
-end
+local textWidth = Common.textWidth
 
 -- wpm of a group of sessions: words / reading time when saved, else the average wpm weighted by duration
-local function newAcc()
-    return { secs = 0, words = 0, read_secs = 0, wpm_dur = 0, dur = 0, pages = 0, sessions = 0 }
-end
+local newAcc = Common.newAcc
 
-local function accAdd(acc, s, fraction)
-    fraction = fraction or 1
-    acc.secs = acc.secs + s.duration * fraction
-    if s.words and s.read_secs and s.read_secs > 0 then
-        acc.words = acc.words + s.words * fraction
-        acc.read_secs = acc.read_secs + s.read_secs * fraction
-    end
-    if s.wpm > 0 then
-        acc.wpm_dur = acc.wpm_dur + s.wpm * s.duration * fraction
-        acc.dur = acc.dur + s.duration * fraction
-    end
-end
+local accAdd = Common.accAdd
 
-local function accWpm(acc)
-    if acc.read_secs > 0 and acc.words > 0 then
-        return math.floor(acc.words / (acc.read_secs / 60))
-    elseif acc.dur > 0 then
-        return math.floor(acc.wpm_dur / acc.dur)
-    end
-    return 0
-end
+local accWpm = Common.accWpm
 
 -- ===== Notes: the text under the charts =====
 -- A list of { kind, text }: "head" (bold, the main finding), "line" (a point, with a small square before it)
 -- or "muted" (how to read the chart, in grey). Long lines wrap. buildNotes() measures them (so the chart can
 -- leave room), paintNotes() draws them under a thin rule and frees them.
 
-local NOTE_GAP = Size.padding.small
 
-local function buildNotes(notes, width)
-    local faces = {
-        head = Font:getFace("smallinfofont", 15),
-        line = Font:getFace("smallinfofont", 13),
-        muted = Font:getFace("smallinfofont", 12),
-    }
-    local bullet = Screen:scaleBySize(5)
-    local indent = bullet + Size.padding.default
-    local items, h = {}, Size.padding.default + Size.line.thin + Size.padding.default
-    for _, n in ipairs(notes) do
-        local kind = n[1]
-        local ind = kind == "line" and indent or 0
-        local tb = TextBoxWidget:new{
-            text = n[2],
-            face = faces[kind],
-            bold = kind == "head",
-            fgcolor = kind == "muted" and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_BLACK,
-            width = width - ind,
-        }
-        local th = tb:getSize().h
-        table.insert(items, { tb = tb, kind = kind, indent = ind, h = th,
-                              line_h = TextWidget.getTextHeight("0", faces[kind]) })
-        h = h + th + NOTE_GAP
-        if kind == "head" then h = h + Size.padding.small end
-    end
-    return { items = items, h = h, bullet = bullet }
-end
+local buildNotes = Common.buildNotes
 
-local function paintNotes(bb, block, x, y, width)
-    bb:paintRect(x, y + Size.padding.default, width, Size.line.thin, Blitbuffer.COLOR_LIGHT_GRAY)
-    local ty = y + Size.padding.default + Size.line.thin + Size.padding.default
-    for _, it in ipairs(block.items) do
-        if it.kind == "line" then
-            local b = block.bullet
-            bb:paintRect(x + 1, ty + math.floor((it.line_h - b) / 2), b, b, Blitbuffer.COLOR_DARK_GRAY)
-        end
-        it.tb:paintTo(bb, x + it.indent, ty)
-        it.tb:free()
-        ty = ty + it.h + NOTE_GAP
-        if it.kind == "head" then ty = ty + Size.padding.small end
-    end
-end
+local paintNotes = Common.paintNotes
 
 -- ===== Figures for the notes =====
 
 -- Speed of a session and its weight: words / reading time when saved, else the wpm saved and the duration
-local function sessionSpeed(s)
-    if s.words and s.read_secs and s.read_secs > 0 and s.words > 0 then
-        return s.words * 60 / s.read_secs, s.read_secs
-    end
-    if s.wpm and s.wpm > 0 and s.duration and s.duration > 0 then
-        return s.wpm, s.duration
-    end
-end
+local sessionSpeed = Common.sessionSpeed
 
 -- Weighted quantile (q in 0..1) of a list of { v, w }
-local function weightedQuantile(list, q)
-    if #list == 0 then return nil end
-    local sorted = {}
-    for i, e in ipairs(list) do sorted[i] = e end
-    table.sort(sorted, function(a, b) return a[1] < b[1] end)
-    local total = 0
-    for _, e in ipairs(sorted) do total = total + e[2] end
-    local acc = 0
-    for _, e in ipairs(sorted) do
-        acc = acc + e[2]
-        if acc >= q * total then return e[1] end
-    end
-    return sorted[#sorted][1]
-end
+local weightedQuantile = Common.weightedQuantile
 
 -- Weighted line y = a + b x over a list of { x, y, w }: returns b and its standard error (nil with < 4 points)
-local function weightedSlope(list)
-    local n = #list
-    if n < 4 then return nil end
-    local sw, sx, sy = 0, 0, 0
-    for _, e in ipairs(list) do sw = sw + e[3]; sx = sx + e[1] * e[3]; sy = sy + e[2] * e[3] end
-    local mx, my = sx / sw, sy / sw
-    local sxx, sxy = 0, 0
-    for _, e in ipairs(list) do
-        local w = e[3] * n / sw
-        sxx = sxx + w * (e[1] - mx) ^ 2
-        sxy = sxy + w * (e[1] - mx) * (e[2] - my)
-    end
-    if sxx <= 0 then return nil end
-    local b = sxy / sxx
-    local rss = 0
-    for _, e in ipairs(list) do
-        local w = e[3] * n / sw
-        rss = rss + w * (e[2] - my - b * (e[1] - mx)) ^ 2
-    end
-    return b, math.sqrt(rss / (n - 2) / sxx)
-end
+local weightedSlope = Common.weightedSlope
 
 -- "5% faster than" / "5% slower than" / "about the same as" (a against b)
-local function compareSpeed(a, b)
-    if not b or b <= 0 then return "" end
-    local d = (a - b) / b * 100
-    if math.abs(d) < 2 then return "about the same as" end
-    return string.format("%d%% %s than", math.floor(math.abs(d) + 0.5), d > 0 and "faster" or "slower")
-end
+local compareSpeed = Common.compareSpeed
 
 -- Height of the notes (built and freed: for the views that need it before painting)
 local function notesHeight(notes, width)
@@ -279,14 +140,9 @@ local function notesHeight(notes, width)
 end
 
 -- Local midnight of a timestamp, and day index between 2 midnights (safe with DST changes)
-local function midnight(ts)
-    local t = os.date("*t", ts)
-    return os.time{ year = t.year, month = t.month, day = t.day, hour = 0 }
-end
+local midnight = Common.midnight
 
-local function dayIndex(from_midnight, ts)
-    return math.floor((midnight(ts) - from_midnight) / 86400 + 0.5)
-end
+local dayIndex = Common.dayIndex
 
 -- Midnight of the Monday of the week of a timestamp
 local function weekStart(ts)
@@ -295,26 +151,10 @@ local function weekStart(ts)
     return os.time{ year = t.year, month = t.month, day = t.day - back, hour = 0 }
 end
 
-local function dashedLine(bb, x1, y1, x2, y2, thickness, color)
-    local len = math.max(math.abs(x2 - x1), math.abs(y2 - y1))
-    local dash, gap = Screen:scaleBySize(8), Screen:scaleBySize(5)
-    local pos = 0
-    while pos <= len do
-        if pos % (dash + gap) < dash then
-            local t = len > 0 and pos / len or 0
-            bb:paintRect(math.floor(x1 + (x2 - x1) * t), math.floor(y1 + (y2 - y1) * t), thickness, thickness, color)
-        end
-        pos = pos + 1
-    end
-end
+local dashedLine = Common.dashedLine
 
 -- Grey for a value between lo and hi: light (0xC8) for lo, black for hi
-local function toneColor(v, lo, hi)
-    local t = 1
-    if hi > lo then t = (v - lo) / (hi - lo) end
-    t = math.max(0, math.min(1, t))
-    return Blitbuffer.Color8(math.floor(0xC8 * (1 - t)))
-end
+local toneColor = Common.toneColor
 
 -- Months counted from year 0 (year * 12 + month - 1), to step through months easily
 local function monthKey(t) return t.year * 12 + (t.month - 1) end
@@ -489,12 +329,7 @@ function LibraryBooks:hasScreens()
     return #self.items > self.rows_per_screen
 end
 
-function LibraryBooks:scrollScreen(dir)
-    local new = self.first + dir * self.rows_per_screen
-    if new > #self.items then new = 1 end -- past the last screen: back to the first one
-    if new < 1 then return end
-    self.first = new
-end
+LibraryBooks.scrollScreen = Common.scrollRows
 
 -- Book at a screen position (or nil)
 function LibraryBooks:getBookAt(x, y)
@@ -573,8 +408,8 @@ end
 
 -- Fill of each level: 0 = a very light square (a day without reading), 4 = almost black
 local LEVEL_FILL = { [0] = 0xEE, 0xC8, 0x9B, 0x64, 0x1E }
-local COLOR_MUTED = Blitbuffer.Color8(0x6E)
-local COLOR_TRACK = Blitbuffer.Color8(0xE1)
+local COLOR_MUTED = Common.COLOR_MUTED
+local COLOR_TRACK = Common.COLOR_TRACK
 local MONTHS_PER_SCREEN = 6
 local FULL_MONTH_NAMES = { "January", "February", "March", "April", "May", "June", "July",
                            "August", "September", "October", "November", "December" }
@@ -754,9 +589,7 @@ function LibraryCalendar:paintMonth(bb, mx, my, key, today)
         local ny = cy + math.floor((size - self.num_h) / 2)
         if day > today then
             -- A day still to come: only an outline and a light number
-            roundedRect(bb, cx, cy, size, size, COLOR_TRACK, radius)
-            roundedRect(bb, cx + Size.border.thin, cy + Size.border.thin, size - 2 * Size.border.thin,
-                        size - 2 * Size.border.thin, Blitbuffer.COLOR_WHITE, math.max(0, radius - Size.border.thin))
+            Common.paintFutureCell(bb, cx, cy, size, radius)
             paintColored(bb, str, self.num_face, nx, ny, Blitbuffer.Color8(0x96))
         else
             local secs = data.day_secs[day]
@@ -770,8 +603,7 @@ function LibraryCalendar:paintMonth(bb, mx, my, key, today)
             end
             if day == today then
                 -- Today: a dark ring around the color of the day
-                roundedRect(bb, cx, cy, size, size, Blitbuffer.COLOR_BLACK, radius)
-                roundedRect(bb, cx + ring, cy + ring, size - 2 * ring, size - 2 * ring, fill, math.max(0, radius - ring))
+                Common.paintRingedCell(bb, cx, cy, size, radius, ring, Blitbuffer.COLOR_BLACK, fill)
             else
                 roundedRect(bb, cx, cy, size, size, fill, radius)
             end
@@ -1187,66 +1019,10 @@ local LibraryHours = Widget:extend{
 }
 
 function LibraryHours:init()
-    local data = self.parent.data
-    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
-    self.face = Font:getFace("smallinfofont", 14)
-    self.text_h = TextWidget.getTextHeight("0", self.face)
-    self.pad = Size.padding.large
-    self.hours = {}
-    for h = 0, 23 do self.hours[h] = newAcc() end
-    -- Each session split by the hours it covers
-    for _, s in ipairs(data.sessions) do
-        local t, left = s.start_time, s.duration
-        while left > 0 do
-            local lt = os.date("*t", t)
-            local chunk = math.min(left, 3600 - (lt.min * 60 + lt.sec))
-            if chunk <= 0 then chunk = math.min(left, 3600) end
-            accAdd(self.hours[lt.hour], s, s.duration > 0 and chunk / s.duration or 1)
-            t, left = t + chunk, left - chunk
-        end
-    end
-    self.max_secs, self.min_wpm, self.max_wpm = 0, nil, 0
-    for h = 0, 23 do
-        local acc = self.hours[h]
-        acc.wpm = accWpm(acc)
-        if acc.secs > self.max_secs then self.max_secs = acc.secs; self.most = h end
-        if acc.secs >= 300 and acc.wpm > 0 then -- at least 5 minutes to count for speed
-            if acc.wpm > self.max_wpm then self.max_wpm = acc.wpm; self.fastest = h end
-            if not self.min_wpm or acc.wpm < self.min_wpm then self.min_wpm = acc.wpm; self.slowest = h end
-        end
-    end
-    self.min_wpm = self.min_wpm or 0
+    Common.hoursInit(self, self.parent.data.sessions)
 end
 
-function LibraryHours:paintTo(bb, x, y)
-    self.dimen.x, self.dimen.y = x, y
-    local face, th = self.face, self.text_h
-    local cx0 = x + self.pad
-    local cw = self.width - 2 * self.pad
-    local notes = buildNotes(self:getNotes(), cw)
-    local cy0 = y + th
-    local ch = self.height - 3 * th - 2 * Size.padding.default - notes.h
-    local base = cy0 + ch
-    local slot = cw / 24
-    local gap = slot >= 6 and Screen:scaleBySize(2) or 0
-    for h = 0, 23 do
-        local acc = self.hours[h]
-        local bx = cx0 + math.floor(h * slot)
-        local bw = math.max(1, math.floor((h + 1) * slot) - math.floor(h * slot) - gap)
-        if acc.secs > 0 and self.max_secs > 0 then
-            local bh = math.max(2, math.floor(acc.secs * ch / self.max_secs))
-            bb:paintRect(bx, base - bh, bw, bh, toneColor(acc.wpm, self.min_wpm, self.max_wpm))
-            bb:paintRect(bx, base - bh, bw, Size.line.thick, Blitbuffer.COLOR_BLACK)
-        end
-        if h % 3 == 0 then
-            local str = tostring(h)
-            paintText(bb, str, face, bx + math.floor((bw - textWidth(str, face)) / 2),
-                      base + Size.line.thick + Size.padding.small)
-        end
-    end
-    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
-    paintNotes(bb, notes, cx0, base + Size.line.thick + Size.padding.small + th, cw)
-end
+LibraryHours.paintTo = Common.hoursPaint
 
 -- ===== Fonts: speed, time and pages with each font, in all the books =====
 
@@ -1257,42 +1033,12 @@ local LibraryFonts = Widget:extend{
 }
 
 function LibraryFonts:init()
-    local data = self.parent.data
     self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
     self.face = Font:getFace("smallinfofont", 15)
     self.small_face = Font:getFace("smallinfofont", 12)
     self.text_h = TextWidget.getTextHeight("0", self.face)
     self.pad = Size.padding.large
-    local by_font, order = {}, {}
-    for _, s in ipairs(data.sessions) do
-        local name = (s.font_name and s.font_name ~= "") and s.font_name or "—"
-        local acc = by_font[name]
-        if not acc then
-            acc = newAcc()
-            acc.name = name
-            acc.leg_sum, acc.leg_n = 0, 0
-            acc.books = {}
-            by_font[name] = acc
-            table.insert(order, acc)
-        end
-        accAdd(acc, s)
-        acc.pages = acc.pages + s.pages
-        acc.sessions = acc.sessions + 1
-        acc.books[s.id_book] = true
-        if s.legibility then
-            acc.leg_sum = acc.leg_sum + s.legibility
-            acc.leg_n = acc.leg_n + 1
-        end
-    end
-    self.max_wpm = 1
-    for _, acc in ipairs(order) do
-        acc.wpm = accWpm(acc)
-        acc.nb_books = 0
-        for _ in pairs(acc.books) do acc.nb_books = acc.nb_books + 1 end
-        if acc.wpm > self.max_wpm then self.max_wpm = acc.wpm end
-    end
-    table.sort(order, function(a, b) return a.wpm > b.wpm end)
-    self.rows = order
+    self.rows, self.max_wpm = Common.byFont(self.parent.data.sessions, function(s) return s.pages end)
     self.row_h = math.floor(self.text_h * 2.6)
     self.notes_h = notesHeight(self:getNotes(), self.width - 2 * self.pad)
     self.rows_per_screen = math.max(1, math.floor((self.height - self.text_h - self.notes_h) / self.row_h))
@@ -1494,61 +1240,13 @@ function LibrarySpeed:getNotes()
 end
 
 -- ===== The text under the Hours view =====
-local DAY_PARTS = {
-    { "night", 0, 5, "at night" }, { "morning", 6, 11, "in the morning" },
-    { "afternoon", 12, 17, "in the afternoon" }, { "evening", 18, 23, "in the evening" },
-}
 
 function LibraryHours:getNotes()
-    local data = self.parent.data
-    local notes = {}
-    if not self.most then
-        return { { "muted", "No reading saved yet." } }
-    end
-    local total = 0
-    for h = 0, 23 do total = total + self.hours[h].secs end
-    local most = self.hours[self.most]
-    table.insert(notes, { "head", string.format("You read the most at %d h: %s, %d%% of all your reading", self.most,
-        shortDuration(most.secs), math.floor(most.secs / math.max(1, total) * 100 + 0.5)) })
-    local parts, best = {}, nil
-    for _, dp in ipairs(DAY_PARTS) do
-        local acc = newAcc()
-        for h = dp[2], dp[3] do
-            local a = self.hours[h]
-            acc.secs = acc.secs + a.secs
-            acc.words = acc.words + a.words
-            acc.read_secs = acc.read_secs + a.read_secs
-            acc.wpm_dur = acc.wpm_dur + a.wpm_dur
-            acc.dur = acc.dur + a.dur
-        end
-        if acc.secs >= 60 then
-            local wpm = accWpm(acc)
-            table.insert(parts, string.format("%s %s (%d%%)%s", dp[1], shortDuration(acc.secs),
-                math.floor(acc.secs / math.max(1, total) * 100 + 0.5), wpm > 0 and string.format(" at %d wpm", wpm) or ""))
-            if acc.secs >= 1200 and wpm > 0 and (not best or wpm > best[2]) then best = { dp[4], wpm } end
-        end
-    end
-    if #parts > 0 then
-        local txt = table.concat(parts, " · ")
-        table.insert(notes, { "line", txt:sub(1, 1):upper() .. txt:sub(2) .. "." })
-    end
-    local avg = data.total.wpm
-    if best and avg > 0 then
-        table.insert(notes, { "line", string.format("You are fastest %s: %d wpm, %s your average of %d wpm.",
-            best[1], best[2], compareSpeed(best[2], avg), avg) })
-    end
-    if self.fastest and self.slowest and self.fastest ~= self.slowest then
-        local function hourTxt(h, wpm)
-            local secs = self.hours[h].secs
-            local t = string.format("%d h, %d wpm in %s", h, wpm, shortDuration(secs))
-            if secs < 1200 then t = t .. " (too little to trust)" end
-            return t
-        end
-        table.insert(notes, { "line", "Fastest hour: " .. hourTxt(self.fastest, self.max_wpm) ..
-            " · slowest: " .. hourTxt(self.slowest, self.min_wpm) .. "." })
-    end
-    table.insert(notes, { "muted", "One bar per hour of the day, all the books together: its height is the time read at that hour (sessions split by the hours they cover), its tone the wpm (dark = faster). Hours with less than 5 minutes do not count for speed." })
-    return notes
+    return Common.hoursNotes(self, self.parent.data.total.wpm, {
+        empty = "No reading saved yet.",
+        head = "You read the most at %d h: %s, %d%% of all your reading",
+        muted = "One bar per hour of the day, all the books together: its height is the time read at that hour (sessions split by the hours they cover), its tone the wpm (dark = faster). Hours with less than 5 minutes do not count for speed.",
+    })
 end
 
 -- ===== The text under the Fonts view =====
@@ -1629,31 +1327,7 @@ function LibraryHeader:getSize()
     return { w = self.width, h = self.height }
 end
 
-function LibraryHeader:paintTo(bb, x, y)
-    self.dimen.x, self.dimen.y = x, y
-    local W = self.width - 2 * self.pad
-    local n = #self.tiles
-    local tw = W / n
-    local ty = y + Size.padding.default
-    for i, t in ipairs(self.tiles) do
-        local tx = x + self.pad + math.floor((i - 1) * tw)
-        local w = math.floor(i * tw) - math.floor((i - 1) * tw)
-        local value = TextWidget:new{ text = t[1], face = self.value_face, bold = true, padding = 0, max_width = w }
-        value:paintTo(bb, tx + math.floor((w - value:getWidth()) / 2), ty)
-        value:free()
-        local label = TextWidget:new{ text = t[2], face = self.label_face, padding = 0, max_width = w,
-                                      fgcolor = Blitbuffer.COLOR_DARK_GRAY }
-        label:paintTo(bb, tx + math.floor((w - label:getWidth()) / 2), ty + self.value_h + Size.padding.small)
-        label:free()
-        if i > 1 then
-            bb:paintRect(tx, ty + Size.padding.small, Size.line.thin,
-                         self.value_h + self.label_h - Size.padding.small, Blitbuffer.COLOR_LIGHT_GRAY)
-        end
-    end
-    -- A rule under the tiles, between the header and the view
-    bb:paintRect(x + self.pad, y + self.height - Size.line.medium - Size.padding.small, W, Size.line.medium,
-                 Blitbuffer.COLOR_BLACK)
-end
+LibraryHeader.paintTo = Common.paintHeader
 
 -- ===== Book card: the details of one book, in a framed window over the map =====
 
@@ -1869,29 +1543,9 @@ BookCard.onSwipeClose = BookCard.onClose
 -- left / right): previous / next day. A tap outside the window, a swipe up or down, a multiswipe or Back closes it.
 
 local DAY_MAX_BOOKS = 5       -- books listed under the chart
-local DAY_SESSION_GAP = 120   -- seconds: readings closer than this are one session
-local DAY_COLORS = { "red", "orange", "yellow", "green", "olive", "cyan", "blue", "purple" }
 
--- Look of the book with the given rank: colour screens, one colour per rank; black and white, solid dark with white
--- text or white with a thick outline, alternating. Returns text colour, fill colour and border width
-local function dayRankStyle(rank)
-    if Screen.isColorEnabled and Screen:isColorEnabled() then
-        local ok, c = pcall(Blitbuffer.colorFromName, DAY_COLORS[(rank - 1) % #DAY_COLORS + 1])
-        if ok and c then return Blitbuffer.COLOR_BLACK, c, Size.border.thin end
-    end
-    if rank % 2 == 1 then
-        return Blitbuffer.COLOR_WHITE, Blitbuffer.Color8(48), Size.border.thin
-    end
-    return Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE, Screen:scaleBySize(2)
-end
-
--- "1h 8m" / "25m"
-local function hoursMinutes(secs)
-    secs = math.max(0, math.floor(tonumber(secs) or 0))
-    local h, m = math.floor(secs / 3600), math.floor((secs % 3600) / 60)
-    if h > 0 then return string.format("%dh %dm", h, m) end
-    return string.format("%dm", m)
-end
+local dayRankStyle = Common.rankStyle
+local hoursMinutes = Common.shortHM
 
 -- What the day card shows, from the sessions (times in seconds from midnight): { total, first, last, books =
 -- { { id, title, seconds, rank } }, hours = { [1..24] = { [rank] = seconds } }, best_hour, best_secs, longest,
@@ -1899,231 +1553,13 @@ end
 local function loadDayData(data, day)
     local dt = os.date("*t", day)
     local day_end = os.time{ year = dt.year, month = dt.month, day = dt.day + 1, hour = 0 }
-    local periods, by_book = {}, {}
+    local rows = {}
     for _, s in ipairs(data.sessions) do -- oldest first
         if s.start_time + s.duration > day and s.start_time < day_end then
-            local a = math.max(s.start_time, day) - day
-            local f = math.min(s.start_time + s.duration, day_end) - day
-            if f > a then
-                table.insert(periods, { book = s.id_book, s = a, f = f })
-                local b = by_book[s.id_book]
-                if not b then
-                    b = { id = s.id_book, title = s.book.title, seconds = 0 }
-                    by_book[s.id_book] = b
-                end
-                b.seconds = b.seconds + (f - a)
-            end
+            table.insert(rows, { book = s.id_book, title = s.book.title, start = s.start_time, duration = s.duration })
         end
     end
-    if #periods == 0 then return nil end
-    -- Books ranked by time (1 = the longest)
-    local books = {}
-    for _, b in pairs(by_book) do table.insert(books, b) end
-    table.sort(books, function(a, b)
-        if a.seconds ~= b.seconds then return a.seconds > b.seconds end
-        return a.id < b.id
-    end)
-    local rank_of, total = {}, 0
-    for i, b in ipairs(books) do
-        b.rank = i
-        rank_of[b.id] = i
-        total = total + b.seconds
-    end
-    local out = { total = total, books = books, hours = {}, day_start = day, longest = 0, longest_start = 0 }
-    for h = 1, 24 do out.hours[h] = {} end
-    local hour_total = {}
-    local cur_s, cur_f
-    for _, p in ipairs(periods) do
-        if not out.first or p.s < out.first then out.first = p.s end
-        if not out.last or p.f > out.last then out.last = p.f end
-        local rank = rank_of[p.book]
-        for h = math.floor(p.s / 3600), math.floor((p.f - 1) / 3600) do
-            if h >= 0 and h < 24 then
-                local sec = math.min(p.f, (h + 1) * 3600) - math.max(p.s, h * 3600)
-                if sec > 0 then
-                    out.hours[h + 1][rank] = (out.hours[h + 1][rank] or 0) + sec
-                    hour_total[h] = (hour_total[h] or 0) + sec
-                end
-            end
-        end
-        -- Readings less than DAY_SESSION_GAP apart count as one session
-        if cur_f and p.s - cur_f <= DAY_SESSION_GAP then
-            cur_f = math.max(cur_f, p.f)
-        else
-            cur_s, cur_f = p.s, p.f
-        end
-        if cur_f - cur_s > out.longest then
-            out.longest, out.longest_start = cur_f - cur_s, cur_s
-        end
-    end
-    out.best_hour, out.best_secs = 0, 0
-    for h, sec in pairs(hour_total) do
-        if sec > out.best_secs then out.best_hour, out.best_secs = h, sec end
-    end
-    -- The stretches read inside each hour (seconds from the start of the hour), readings that touch merged
-    out.hour_segments = {}
-    for h = 1, 24 do out.hour_segments[h] = {} end
-    for _, p in ipairs(periods) do
-        for h = math.floor(p.s / 3600), math.floor((p.f - 1) / 3600) do
-            if h >= 0 and h < 24 then
-                local a = math.max(p.s, h * 3600) - h * 3600
-                local b = math.min(p.f, (h + 1) * 3600) - h * 3600
-                if b > a then table.insert(out.hour_segments[h + 1], { a, b }) end
-            end
-        end
-    end
-    for h = 1, 24 do
-        local list = out.hour_segments[h]
-        table.sort(list, function(x, y) return x[1] < y[1] end)
-        local merged = {}
-        for _, seg in ipairs(list) do
-            local last = merged[#merged]
-            if last and seg[1] <= last[2] + DAY_SESSION_GAP / 4 then
-                last[2] = math.max(last[2], seg[2])
-            else
-                table.insert(merged, { seg[1], seg[2] })
-            end
-        end
-        out.hour_segments[h] = merged
-    end
-    return out
-end
-
--- The hours of the day on their side: one row per hour with reading (the hours without it are skipped), the hour on
--- the left, the time on the right and, between them, the hour as a light track with each stretch read drawn where it
--- happened. The axis on top is in minutes. rows = { { hour, secs } }
-local function dayHourRows(info)
-    local totals, rows = {}, {}
-    for h = 1, 24 do
-        local t = 0
-        for _, sec in pairs(info.hours[h]) do t = t + sec end
-        totals[h] = t
-        if t >= 30 then table.insert(rows, { hour = h, secs = t }) end
-    end
-    if #rows == 0 then -- very little reading: every hour that has some
-        for h = 1, 24 do
-            if totals[h] > 0 then table.insert(rows, { hour = h, secs = totals[h] }) end
-        end
-    end
-    return rows
-end
-
--- Green on a colour screen, dark grey on black and white
-local function dayHoursFill()
-    if Screen.isColorEnabled and Screen:isColorEnabled() then
-        local ok, c = pcall(Blitbuffer.colorFromName, "green")
-        if ok and c then return c end
-    end
-    return Blitbuffer.Color8(90)
-end
-
-local function paintDayHours(bb, x, y, w, rows, segments, face, row_h, current)
-    local th = TextWidget.getTextHeight("0", face)
-    local gap_l = Size.padding.large
-    local label_w, value_w, peak, max_secs = 0, 0, nil, 0
-    for _, r in ipairs(rows) do
-        label_w = math.max(label_w, textWidth("00", face))
-        value_w = math.max(value_w, textWidth(hoursMinutes(r.secs), face))
-        if r.secs > max_secs then max_secs, peak = r.secs, r.hour end
-    end
-    label_w, value_w = label_w + gap_l, value_w + gap_l
-    local plot_x, plot_w = x + label_w, w - label_w - value_w
-    local top = y + th + Size.padding.small
-    local rows_h = #rows * row_h
-    -- Soft band behind the current hour
-    for i, r in ipairs(rows) do
-        if r.hour == current then
-            bb:paintRect(x, top + (i - 1) * row_h, w, row_h, Blitbuffer.Color8(0xEE))
-        end
-    end
-    -- Grid: 0, 30 and 60 minutes, the axis on top
-    for i = 0, 2 do
-        local gx = plot_x + math.floor(plot_w * i / 2)
-        bb:paintRect(gx, top, Size.line.thin, rows_h, i == 0 and COLOR_MUTED or COLOR_TRACK)
-        local str = tostring(30 * i)
-        local tx = math.max(x, math.min(gx - math.floor(textWidth(str, face) / 2), x + w - textWidth(str, face)))
-        paintColored(bb, str, face, tx, y, COLOR_MUTED)
-    end
-    local fill = dayHoursFill()
-    local bar_h = math.floor(row_h * 0.62)
-    local border = Size.border.thin
-    for i, r in ipairs(rows) do
-        local ry = top + (i - 1) * row_h
-        local by = ry + math.floor((row_h - bar_h) / 2)
-        bb:paintRect(plot_x, by, plot_w, bar_h, COLOR_TRACK)
-        for _, seg in ipairs(segments[r.hour] or {}) do
-            local sx = plot_x + math.floor(plot_w * seg[1] / 3600)
-            local sw = math.max(3, math.floor(plot_w * (seg[2] - seg[1]) / 3600 + 0.5))
-            sw = math.min(sw, plot_x + plot_w - sx)
-            bb:paintRect(sx, by, sw, bar_h, Blitbuffer.COLOR_BLACK)
-            if sw - 2 * border > 0 and bar_h - 2 * border > 0 then
-                bb:paintRect(sx + border, by + border, sw - 2 * border, bar_h - 2 * border, fill)
-            end
-        end
-        local ty = ry + math.floor((row_h - th) / 2)
-        local ls = string.format("%02d", r.hour - 1)
-        paintColored(bb, ls, face, x + label_w - gap_l - textWidth(ls, face), ty,
-                     r.hour == current and Blitbuffer.COLOR_BLACK or COLOR_MUTED, r.hour == current or r.hour == peak)
-        local vs = hoursMinutes(r.secs)
-        paintColored(bb, vs, face, x + w - textWidth(vs, face), ty, Blitbuffer.COLOR_BLACK)
-    end
-end
-
--- Stacked bars of the day: one per hour, as tall as the minutes read in it, a segment per book (bottom: book 1)
-local function paintDayChart(bb, x, y, w, h, hours, nb_books, face)
-    local th = TextWidget.getTextHeight("0", face)
-    local totals, max_total = {}, 0
-    for i = 1, 24 do
-        local t = 0
-        for _, sec in pairs(hours[i]) do t = t + sec end
-        totals[i] = t
-        if t > max_total then max_total = t end
-    end
-    local max_min = max_total / 60
-    -- Axis maximum in minutes: 15, 30, 60, or a multiple of 60
-    local y_max = (max_min <= 15 and 15) or (max_min <= 30 and 30) or (math.ceil(max_min / 60) * 60)
-    local gap_l = Size.padding.large
-    local axis_w = textWidth(tostring(y_max), face) + gap_l
-    local plot_top = y + th + Size.padding.small
-    local plot_h = h - (th + Size.padding.small) - th - gap_l
-    local plot_x, plot_w = x + axis_w, w - axis_w
-    local base = plot_top + plot_h
-    local slot = plot_w / 24
-    local bar_w = math.max(2, math.floor(slot * 0.74))
-    -- Grid: 0, half and full scale, with their labels
-    for i = 0, 2 do
-        local gy = base - math.floor(plot_h * i / 2)
-        bb:paintRect(plot_x, gy, plot_w, Size.line.thin, i == 0 and COLOR_MUTED or COLOR_TRACK)
-        local str = tostring(math.floor(y_max * i / 2))
-        paintColored(bb, str, face, plot_x - gap_l - textWidth(str, face), gy - math.floor(th / 2), COLOR_MUTED)
-    end
-    for i = 1, 24 do
-        local cx = plot_x + math.floor((i - 0.5) * slot)
-        local bx = cx - math.floor(bar_w / 2)
-        local cursor = base
-        for rank = 1, nb_books do
-            local sec = hours[i][rank]
-            if sec and sec > 0 then
-                local sh = math.max(2, math.floor(plot_h * (sec / 60) / y_max + 0.5))
-                local _fg, fill, border = dayRankStyle(rank)
-                local sy = cursor - sh
-                local b = math.min(border, math.floor(bar_w / 2), math.floor(sh / 2))
-                bb:paintRect(bx, sy, bar_w, sh, Blitbuffer.COLOR_BLACK)
-                if b > 0 and sh - 2 * b > 0 then
-                    bb:paintRect(bx + b, sy + b, bar_w - 2 * b, sh - 2 * b, fill)
-                end
-                cursor = sy
-            end
-        end
-        if totals[i] >= 30 and cursor < base then
-            local str = tostring(math.floor(totals[i] / 60 + 0.5))
-            paintColored(bb, str, face, cx - math.floor(textWidth(str, face) / 2), cursor - th - 1, Blitbuffer.COLOR_BLACK)
-        end
-        if (i - 1) % 3 == 0 then
-            local str = string.format("%02d", i - 1)
-            paintColored(bb, str, face, cx - math.floor(textWidth(str, face) / 2), base + gap_l, COLOR_MUTED)
-        end
-    end
+    return Common.summarizeDay(rows, day, day_end)
 end
 
 local DayCard = InputContainer:extend{
@@ -2143,7 +1579,6 @@ function DayCard:init()
     self.sub_face = Font:getFace("smallinfofont", 18)
     self.value_face = Font:getFace("smallinfofont", 20)
     self.label_face = Font:getFace("smallinfofont", 12)
-    self.chart_face = Font:getFace("smallinfofont", 13)
     self.text_face = Font:getFace("smallinfofont", 15)
     self.title_h = TextWidget.getTextHeight("0", self.title_face)
     self.hero_h = TextWidget.getTextHeight("0", self.hero_face)
@@ -2172,6 +1607,7 @@ end
 -- Data and layout of the day shown (again after changing day: the number of books changes the height)
 function DayCard:build()
     local sw, sh = Screen:getWidth(), Screen:getHeight()
+    self:freeChart()
     self.info = loadDayData(self.parent.data, self.day)
     self.title = os.date("%A %d %B %Y", self.day)
     local h = self.pad + self.title_h + Size.padding.large
@@ -2182,16 +1618,32 @@ function DayCard:build()
         h = h + self.hero_h + Size.padding.large + self.tiles_h + Size.padding.large
         if self.mode == "today_hours" then
             -- One row per hour with reading; the rows get thinner when they would not fit
-            local ch = TextWidget.getTextHeight("0", self.chart_face)
-            self.hour_rows = dayHourRows(self.info)
-            local head = ch + Size.padding.small
-            local natural = math.max(Screen:scaleBySize(26), ch + Size.padding.default)
-            self.hour_row_h = math.max(ch + 2, math.min(natural,
-                math.floor((math.floor(sh * 0.45) - head) / math.max(1, #self.hour_rows))))
-            self.chart_h = head + #self.hour_rows * self.hour_row_h + Size.padding.small
+            local totals = {}
+            for i = 1, 24 do
+                local t = 0
+                for _, sec in pairs(self.info.hours[i]) do t = t + sec end
+                totals[i] = t
+            end
+            local now = os.date("*t")
+            local d = os.date("*t", self.day)
+            local is_today = d.year == now.year and d.yday == now.yday
+            self.chart = Common.HoursBarsChart:new{
+                width = self.inner_w,
+                hours = totals,
+                current = is_today and (now.hour + 1) or nil, -- a band on the current hour
+                minutes = true,
+                segments = self.info.hour_segments,
+                max_h = math.floor(sh * 0.45),
+            }
+            self.chart_h = self.chart:getSize().h
             h = h + self.chart_h + self.pad
         else
             self.chart_h = math.min(Screen:scaleBySize(200), math.floor(sh * 0.26))
+            local ranks = {}
+            for i = 1, #self.info.books do ranks[i] = i end
+            self.chart = Common.TodayChart:new{
+                width = self.inner_w, height = self.chart_h, hours = self.info.hours, ranks = ranks,
+            }
             local shown = math.min(#self.info.books, DAY_MAX_BOOKS)
             self.more = #self.info.books - shown
             h = h + self.chart_h + Size.padding.large + shown * self.row_h
@@ -2246,16 +1698,12 @@ function DayCard:paintTo(bb, x, y)
     }, self.value_face, self.label_face, self.value_h)
     cy = cy + self.tiles_h + Size.padding.large
     if self.mode == "today_hours" then
-        -- The same day by hour (the current hour has a band when the day is today)
-        local now = os.date("*t")
-        local d = os.date("*t", self.day)
-        local is_today = d.year == now.year and d.yday == now.yday
-        paintDayHours(bb, ix, cy, W, self.hour_rows, info.hour_segments, self.chart_face, self.hour_row_h,
-                      is_today and (now.hour + 1) or nil)
+        -- The same day by hour
+        self.chart:paintTo(bb, ix, cy)
         return
     end
     -- Chart of the hours
-    paintDayChart(bb, ix, cy, W, self.chart_h, info.hours, nb, self.chart_face)
+    self.chart:paintTo(bb, ix, cy)
     cy = cy + self.chart_h + Size.padding.large
     -- The books: rank in a badge, title with a bar (share of the longest book), time on the right
     local longest = info.books[1].seconds
@@ -2288,6 +1736,14 @@ function DayCard:paintTo(bb, x, y)
                      cy + shown * self.row_h, COLOR_MUTED)
     end
 end
+
+function DayCard:freeChart()
+    if self.chart then
+        self.chart:free()
+        self.chart = nil
+    end
+end
+DayCard.onCloseWidget = DayCard.freeChart
 
 -- Previous (-1) / next (+1) day: not past today, not before the first session
 function DayCard:move(step)
@@ -2472,9 +1928,7 @@ function MonthCard:paintTo(bb, x, y)
         local ny = cy + math.floor((size - self.num_h) / 2)
         if day > today then
             -- A day still to come: only an outline and a light number
-            roundedRect(bb, cx, cy, size, size, COLOR_TRACK, radius)
-            roundedRect(bb, cx + Size.border.thin, cy + Size.border.thin, size - 2 * Size.border.thin,
-                        size - 2 * Size.border.thin, Blitbuffer.COLOR_WHITE, math.max(0, radius - Size.border.thin))
+            Common.paintFutureCell(bb, cx, cy, size, radius)
             paintColored(bb, str, self.num_face, nx, ny, Blitbuffer.Color8(0x96))
         else
             local level = dayLevel(data.day_secs[day])
@@ -2483,8 +1937,7 @@ function MonthCard:paintTo(bb, x, y)
                 table.insert(self.day_hits, { x = cx, y = cy, w = step, h = step, day = day })
             end
             if day == today then
-                roundedRect(bb, cx, cy, size, size, Blitbuffer.COLOR_BLACK, radius)
-                roundedRect(bb, cx + ring, cy + ring, size - 2 * ring, size - 2 * ring, fill, math.max(0, radius - ring))
+                Common.paintRingedCell(bb, cx, cy, size, radius, ring, Blitbuffer.COLOR_BLACK, fill)
             else
                 roundedRect(bb, cx, cy, size, size, fill, radius)
             end
@@ -2715,9 +2168,7 @@ function HeatmapCard:paintTo(bb, x, y)
         for _, c in ipairs(yr.cells) do
             local cx, cy = gx + c.col * self.cell, y0 + yr.gy + c.row * self.cell
             if c.future then
-                roundedRect(bb, cx, cy, size, size, COLOR_TRACK, radius)
-                roundedRect(bb, cx + Size.border.thin, cy + Size.border.thin, size - 2 * Size.border.thin,
-                            size - 2 * Size.border.thin, Blitbuffer.COLOR_WHITE, math.max(0, radius - Size.border.thin))
+                Common.paintFutureCell(bb, cx, cy, size, radius)
             else
                 roundedRect(bb, cx, cy, size, size, Blitbuffer.Color8(LEVEL_FILL[c.level]), radius)
             end
@@ -2848,19 +2299,9 @@ local VIEW_CLASSES = {
     fonts = LibraryFonts,
 }
 
-local function nextIn(list, current)
-    for i, v in ipairs(list) do
-        if v == current then return list[i % #list + 1] end
-    end
-    return list[1]
-end
+local nextIn = Common.nextIn
 
-local function prevIn(list, current)
-    for i, v in ipairs(list) do
-        if v == current then return list[(i - 2) % #list + 1] end
-    end
-    return list[1]
-end
+local prevIn = Common.prevIn
 
 local LibrarySessionMap = InputContainer:extend{
     data = nil,
