@@ -480,6 +480,15 @@ function ReadingHoursWindow:onShow()
 	return true
 end
 
+-- Refresh only the area of the window, with "ui" (it never flashes). Without this, closing leaves the repaint with
+-- no refresh asked, and UIManager does a "partial" one of the whole screen, which every few times is a full flash
+function ReadingHoursWindow:onCloseWidget()
+	local region = self[1] and self[1][1] and self[1][1].dimen
+	UIManager:setDirty(nil, function()
+		return "ui", region
+	end)
+end
+
 function ReadingHoursWindow:onClose()
 	UIManager:close(self)
 	return true
