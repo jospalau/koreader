@@ -51,7 +51,8 @@ Hours
 Fonts
 - One row per font, the fastest first: wpm bar, time, pages, sessions, books and legibility.
 
-In every view: swipe up or two fingers left = next page of the view, two fingers right = previous page.
+In every view: swipe up or two fingers left = next page of the view, two fingers right = previous page. One finger
+left / right at the very bottom of the screen does the same as two fingers, when the view has more than one page.
 Swipe down, any multiswipe or the close button: close. Taps never change the view.
 
 Under each chart (months, speed, hours, fonts): the main finding in bold, a few points of analysis (against
@@ -103,6 +104,20 @@ local function longDuration(secs)
         return string.format("%d h %02d min", h, m)
     end
     return string.format("%d min", m)
+end
+
+-- A one finger swipe that starts in this bottom part of the screen turns the screens, like two fingers do
+local BOTTOM_SWIPE_RATIO = 1 / 12
+
+-- +1 (next screen, swipe left) or -1 (previous, swipe right) for a horizontal swipe that starts at the bottom, nil
+-- for any other
+local function bottomSwipeDir(ges)
+    local limit = math.floor(Device.screen:getHeight() * (1 - BOTTOM_SWIPE_RATIO))
+    if not (ges and ges.pos and ges.pos.y >= limit) then return nil end
+    local d = ges.direction or ""
+    -- a slightly slanted swipe ("northwest", "southeast"...) counts as left / right
+    if d:find("west") then return 1 end
+    if d:find("east") then return -1 end
 end
 
 local function paintText(bb, str, face, x, y, max_width)
@@ -470,6 +485,10 @@ function LibraryBooks:init()
     self.first = 1
 end
 
+function LibraryBooks:hasScreens()
+    return #self.items > self.rows_per_screen
+end
+
 function LibraryBooks:scrollScreen(dir)
     local new = self.first + dir * self.rows_per_screen
     if new > #self.items then new = 1 end -- past the last screen: back to the first one
@@ -667,6 +686,10 @@ function LibraryCalendar:init()
         if secs > self.best_secs then self.best_day, self.best_secs = d, secs end
     end
     self.avg_day = self.days_read > 0 and total / self.days_read or 0
+end
+
+function LibraryCalendar:hasScreens()
+    return self.now_key - MONTHS_PER_SCREEN >= self.first_key
 end
 
 function LibraryCalendar:scrollScreen(dir)
@@ -884,6 +907,7 @@ function LibrarySessions:init()
 end
 
 LibrarySessions.scrollScreen = LibraryBooks.scrollScreen
+LibrarySessions.hasScreens = LibraryBooks.hasScreens
 
 function LibrarySessions:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
@@ -965,6 +989,13 @@ local function paintBars(self, bb, x, y, buckets, value_of, max_value, tone_of, 
     return base + th + 2 * Size.padding.default
 end
 
+-- Where you are in a view with several screens, centred: what is on the screen and "screen / screens" (1 = the
+-- most recent one)
+local function paintWhere(bb, what, screen, screens, face, x, y, width)
+    local str = string.format("%s  ·  %d/%d", what, screen, screens)
+    paintText(bb, str, face, x + math.max(0, math.floor((width - textWidth(str, face)) / 2)), y, width)
+end
+
 -- ===== Months: time read (height) and wpm (tone) per month =====
 
 local LibraryMonths = Widget:extend{
@@ -1011,6 +1042,10 @@ function LibraryMonths:init()
     self.min_wpm = self.min_wpm or 0
 end
 
+function LibraryMonths:hasScreens()
+    return self.last_key - self.nb >= self.first_key
+end
+
 function LibraryMonths:scrollScreen(dir)
     local new = self.offset + dir
     if new < 0 then return end
@@ -1035,11 +1070,19 @@ function LibraryMonths:paintTo(bb, x, y)
     end
     local W = self.width - 2 * self.pad
     local notes = buildNotes(self:getNotes(), W)
+    -- With several screens, a line between the chart and the notes says which months these are
+    local where_h = self:hasScreens() and self.text_h or 0
     local ty = paintBars(self, bb, x, y, buckets,
         function(bk) return bk.acc and bk.acc.secs end, self.max_secs,
         function(bk) return toneColor(bk.acc.wpm, self.min_wpm, self.max_wpm) end,
-        function(bk) return string.format("%dh", math.floor(bk.acc.secs / 3600 + 0.5)) end, nil, notes.h)
-    paintNotes(bb, notes, x + self.pad, ty - Size.padding.default, W)
+        function(bk) return string.format("%dh", math.floor(bk.acc.secs / 3600 + 0.5)) end, nil, notes.h + where_h)
+    if where_h > 0 then
+        local function name(key) return string.format("%s %d", MONTH_NAMES[key % 12 + 1], math.floor(key / 12)) end
+        paintWhere(bb, name(newest - self.nb + 1) .. " – " .. name(newest), self.offset + 1,
+                   math.floor((self.last_key - self.first_key) / self.nb) + 1,
+                   self.face, x + self.pad, ty - Size.padding.default, W)
+    end
+    paintNotes(bb, notes, x + self.pad, ty - Size.padding.default + where_h, W)
 end
 
 -- ===== Speed: wpm per week =====
@@ -1083,6 +1126,10 @@ function LibrarySpeed:init()
     self.offset = 0
 end
 
+function LibrarySpeed:hasScreens()
+    return self.this_week - self.nb * 7 * 86400 >= self.first_week
+end
+
 function LibrarySpeed:scrollScreen(dir)
     local new = self.offset + dir
     if new < 0 then return end
@@ -1112,12 +1159,23 @@ function LibrarySpeed:paintTo(bb, x, y)
     end
     local W = self.width - 2 * self.pad
     local notes = buildNotes(self:getNotes(), W)
+    -- With several screens, a line between the chart and the notes says which weeks these are
+    local where_h = self:hasScreens() and self.text_h or 0
     local ty = paintBars(self, bb, x, y, buckets,
         function(bk) return bk.acc and bk.acc.wpm end, self.top,
         function(bk) return toneColor(bk.acc.wpm, self.min_wpm, self.max_wpm) end,
         function(bk) return tostring(bk.acc.wpm) end,
-        data.total.wpm, notes.h)
-    paintNotes(bb, notes, x + self.pad, ty - Size.padding.default, W)
+        data.total.wpm, notes.h + where_h)
+    if where_h > 0 then
+        local t = os.date("*t", newest) -- Monday of the last week shown: up to its Sunday, or today
+        local sunday = os.time{ year = t.year, month = t.month, day = t.day + 6, hour = 0 }
+        local what = os.date("%d/%m/%y", weeksBefore(newest, self.nb - 1)) .. " – "
+            .. os.date("%d/%m/%y", math.min(sunday, os.time()))
+        paintWhere(bb, what, self.offset + 1,
+                   math.floor((self.this_week - self.first_week) / (self.nb * 7 * 86400)) + 1,
+                   self.face, x + self.pad, ty - Size.padding.default, W)
+    end
+    paintNotes(bb, notes, x + self.pad, ty - Size.padding.default + where_h, W)
 end
 
 -- ===== Hours: time read at each hour of the day, in all the books =====
@@ -1241,6 +1299,10 @@ function LibraryFonts:init()
     self.first = 1
 end
 
+function LibraryFonts:hasScreens()
+    return #self.rows > self.rows_per_screen
+end
+
 function LibraryFonts:scrollScreen(dir)
     local new = self.first + dir * self.rows_per_screen
     if new > #self.rows then new = 1 end
@@ -1282,9 +1344,16 @@ function LibraryFonts:paintTo(bb, x, y)
             bb:paintRect(x + self.pad, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
-    -- The notes, under the rows (always at the same height, whatever the screen of rows shown)
-    paintNotes(bb, buildNotes(self:getNotes(), W), x + self.pad,
-               y + Size.padding.small + self.rows_per_screen * self.row_h, W)
+    -- The notes, under the rows (always at the same height, whatever the screen of rows shown). With several
+    -- screens, a line above them says which fonts these are
+    local ny = y + Size.padding.small + self.rows_per_screen * self.row_h
+    if self:hasScreens() then
+        paintWhere(bb, string.format("Fonts %d–%d of %d", self.first, last, #self.rows),
+                   math.floor((self.first - 1) / self.rows_per_screen) + 1,
+                   math.ceil(#self.rows / self.rows_per_screen), face, x + self.pad, ny, W)
+        ny = ny + th
+    end
+    paintNotes(bb, buildNotes(self:getNotes(), W), x + self.pad, ny, W)
 end
 
 -- ===== The text under the Months view =====
@@ -2942,7 +3011,13 @@ end
 function LibrarySessionMap:onSwipe(_, ges)
     local direction = ges.direction
     -- One finger: left / right = next / previous view, up = next page of the view, down = close.
-    -- Two fingers left / right turn the pages of the view.
+    -- Two fingers left / right turn the pages of the view, and so does one finger left / right at the very bottom
+    -- (BOTTOM_SWIPE_RATIO). When the view has a single screen, the bottom changes the view like the rest.
+    local turn = bottomSwipeDir(ges)
+    local view = self.view_widget
+    if turn and view and view.hasScreens and view:hasScreens() then
+        return self:scrollView(turn)
+    end
     if direction == "west" then
         self:setView(nextIn(VIEWS, self.view_mode))
     elseif direction == "east" then

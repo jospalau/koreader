@@ -5,9 +5,12 @@ A book map like the KOReader one, but built from wpm_stat_data and its stable re
 (ref_total, ref_start, ref_end), so it does not get out of place when the font, the margins or
 the CSS change the number of pages of the book.
 
-Eight views. Swipe left / right: next / previous view. The menu icon at the top left also goes to the next one:
-table -> grid -> list -> speed -> progress -> hours -> fonts -> map.
+Nine views. Swipe left / right: next / previous view. The menu icon at the top left also goes to the next one:
+table -> grid -> chapters -> list -> speed -> progress -> hours -> fonts -> map.
 Taps never change the view; a tap outside the table window closes. It always opens on the table.
+Screens (pages) of a view: swipe up, two fingers left / right, or one finger left / right at the bottom of the
+screen (BOTTOM_SWIPE_RATIO). The typography window too. In a view with
+a single screen, one finger left / right changes the view wherever it starts.
 
 Table
 - The Reading History Popup Table Plus (its code is inside this file), full screen, as it is.
@@ -25,6 +28,13 @@ Grid (calendar-like)
 - Thick frame: current position. Black bar on the left edge of a square: a part starts on that page (full
   height) or a chapter (half height, at the top).
 - Rows of 10 pages when possible. Swipe up: next screen if the book does not fit in one (after the last, the first).
+
+Chapters (the grid, by chapter)
+- One row per chapter (parts and chapters): its title, pages read and time, one square per page with the tones
+  of the grid, and the speed in that chapter (a session in two chapters is shared out by its pages).
+- Bold title: the chapter you are in. Tap on a square: the same card as in the grid.
+- Two fingers up / down: smaller / bigger rows (3 sizes; the smaller ones leave out pages and time).
+- Swipe up: next screen. It opens on the screen of the current position.
 
 Map (like the KOReader book map)
 - Every saved session is a block of bars, alternating black / dark grey, so each session can be told
@@ -65,7 +75,7 @@ Typography (a window opened with a long press on the table, not one of the views
 - Font: one row per font with its wpm at the average place in the book, ± 1 standard error (a thin line on
   the bar), the wpm it was read at and its average place.
 
-Grid and map: tap on a page to see a card with where it is (part, chapter, section, page of the chapter) and the
+Grid, chapters and map: tap on a page to see a card with where it is (part, chapter, section, page of the chapter) and the
 sessions that read it (date, time, pages, wpm, font...), with buttons to go to that page or to the chapter start.
 Chapters are put on the stable pages with the reader's page map (the page where each one really starts).
 In every view: swipe up or two fingers left = next screen (next table page...), two fingers right =
@@ -139,6 +149,20 @@ local function formatDuration(secs)
         return string.format("%d h %02d min", h, m)
     end
     return string.format("%d min", m)
+end
+
+-- A one finger swipe that starts in this bottom part of the screen turns the screens, like two fingers do
+local BOTTOM_SWIPE_RATIO = 1 / 12
+
+-- +1 (next screen, swipe left) or -1 (previous, swipe right) for a horizontal swipe that starts at the bottom, nil
+-- for any other
+local function bottomSwipeDir(ges)
+    local limit = math.floor(Screen:getHeight() * (1 - BOTTOM_SWIPE_RATIO))
+    if not (ges and ges.pos and ges.pos.y >= limit) then return nil end
+    local d = ges.direction or ""
+    -- a slightly slanted swipe ("northwest", "southeast"...) counts as left / right
+    if d:find("west") then return 1 end
+    if d:find("east") then return -1 end
 end
 
 -- Layout page (1..nb_pages) -> range of reference pages (1..ref_total)
@@ -543,6 +567,10 @@ function SessionGrid:init()
     end
 end
 
+function SessionGrid:hasScreens()
+    return self.nb_rows > self.rows_per_screen
+end
+
 function SessionGrid:scrollScreen(dir)
     local new = self.first_row + dir * self.rows_per_screen
     if new >= self.nb_rows then new = 0 end -- past the last screen: back to the first one
@@ -846,6 +874,10 @@ function SessionList:init()
     self.bar_w = rest - self.pos_w
     self.rows_per_screen = math.max(1, math.floor((self.height - Size.padding.small) / self.row_h))
     self.first = 1
+end
+
+function SessionList:hasScreens()
+    return #self.items > self.rows_per_screen
 end
 
 function SessionList:scrollScreen(dir)
@@ -1605,6 +1637,270 @@ function SessionFonts:paintTo(bb, x, y)
     paintNotes(bb, notes, x + self.pad, y + Size.padding.small + shown * self.row_h, W)
 end
 
+-- ===== Chapters: the squares of the grid, one row per chapter, with its speed and time =====
+
+-- The chapters as consecutive page ranges: { title, level, first, last, header }. Two levels at most (parts and
+-- chapters): a part that is only its title page is a header with no squares
+local function chapterSegments(toc, ref_total)
+    local top
+    for _, item in ipairs(toc) do
+        if not top or item.depth < top then top = item.depth end
+    end
+    if not top then return {} end
+    local list = {}
+    for _, item in ipairs(toc) do
+        local level = item.depth - top + 1
+        if level <= 2 then
+            table.insert(list, { title = item.title or "", level = level, first = item.page })
+        end
+    end
+    -- Pages before the first chapter
+    if list[1].first > 1 then table.insert(list, 1, { title = "Start", level = 1, first = 1 }) end
+    for i, seg in ipairs(list) do
+        local nxt = list[i + 1]
+        seg.last = nxt and math.max(seg.first, nxt.first - 1) or ref_total
+        seg.header = seg.level == 1 and nxt ~= nil and nxt.level == 2 and nxt.first - seg.first <= 1
+    end
+    return list
+end
+
+-- Sizes, from the normal one to the smallest (two fingers up / down): font of the rows, square and gap between
+-- squares, space between rows, and whether pages and time are written under the title
+local CHAPTER_ZOOMS = {
+    { font = 14, cell = 11, gap = 2, pad = "default", details = true },
+    { font = 13, cell = 9, gap = 2, pad = "small", details = false },
+    { font = 10, cell = 7, gap = 1, pad = "small", details = false },
+}
+local _chapter_zoom = 1 -- the size in use, kept while KOReader runs
+
+-- Height of a capital letter above the baseline: what the eye takes as the middle of a line of text. The line box
+-- of a font is no good for that, every font splits it differently
+local function capHeight(face)
+    local ok, glyph = pcall(function() return require("ui/rendertext"):getGlyph(face, string.byte("H")) end)
+    if ok and glyph and glyph.t and glyph.t > 0 then return glyph.t end
+    return math.floor(TextWidget.getTextHeight("0", face) / 2)
+end
+
+-- Text with its baseline at y = baseline. align_right: x is where it ends
+local function paintOnBaseline(bb, str, face, x, baseline, max_width, bold, align_right)
+    local w = TextWidget:new{ text = str, face = face, bold = bold, padding = 0, max_width = max_width }
+    if align_right then x = x - w:getWidth() end
+    w:paintTo(bb, x, baseline - w:getBaseline())
+    w:free()
+end
+
+local SessionChapters = Widget:extend{
+    width = nil,
+    height = nil,
+    parent = nil, -- the SessionBookMap
+}
+
+-- Same tones and legend as the grid
+SessionChapters.wpmValue = SessionGrid.wpmValue
+SessionChapters.wpmColor = SessionGrid.wpmColor
+SessionChapters.paintLegend = SessionGrid.paintLegend
+
+function SessionChapters:init()
+    local p = self.parent
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.pad = Size.padding.large
+    self.face = Font:getFace("smallinfofont", 14)
+    self.small_face = Font:getFace("smallinfofont", 12)
+    self.text_h = TextWidget.getTextHeight("0", self.face)
+    self.small_h = TextWidget.getTextHeight("0", self.small_face)
+    self.legend_h = self.text_h + 2 * Size.padding.default
+    self.hits = {}
+    self.segments = chapterSegments(p.toc, p.ref_total)
+    -- Speed and time of each chapter: each session shared out by the pages it has in it
+    for _, seg in ipairs(self.segments) do
+        if not seg.header then
+            local acc = newAcc()
+            for _, s in ipairs(p.data.sessions) do
+                local n = math.min(seg.last, s.last_page) - math.max(seg.first, s.first_page) + 1
+                if n > 0 then accAdd(acc, s, n / (s.last_page - s.first_page + 1)) end
+            end
+            local read = 0
+            for page = seg.first, seg.last do
+                if p.session_by_page[page] or p.current_pages[page] then read = read + 1 end
+            end
+            seg.wpm, seg.secs, seg.read = accWpm(acc), acc.secs, read
+        end
+    end
+    self:layout()
+end
+
+-- Everything that depends on the size: columns, height of each row and the screens
+function SessionChapters:layout()
+    local p = self.parent
+    local zoom = CHAPTER_ZOOMS[_chapter_zoom]
+    self.details = zoom.details
+    self.row_face = Font:getFace("smallinfofont", zoom.font)
+    self.row_text_h = TextWidget.getTextHeight("0", self.row_face)
+    self.row_pad = Size.padding[zoom.pad]
+    self.cap_h = capHeight(self.row_face)
+    self.small_cap_h = capHeight(self.small_face)
+    -- Columns: title (pages and time under it, in the normal size) | squares | wpm
+    local W = self.width - 2 * self.pad
+    self.gap = Screen:scaleBySize(zoom.gap)
+    self.cell = Screen:scaleBySize(zoom.cell)
+    self.name_w = math.floor(W * 0.36)
+    self.num_w = textWidth("000 wpm", self.row_face)
+    self.strip_x = self.pad + self.name_w + Size.padding.default
+    local strip_w = W - self.name_w - self.num_w - 2 * Size.padding.default
+    self.cols = math.max(1, math.floor((strip_w + self.gap) / self.cell))
+    local title_h = self.row_text_h + (self.details and self.small_h or 0)
+    for _, seg in ipairs(self.segments) do
+        if seg.header then
+            seg.h = self.row_text_h + self.row_pad
+        else
+            local lines = math.ceil((seg.last - seg.first + 1) / self.cols)
+            -- with 2 or more lines of squares, more room so they do not touch the separators
+            seg.h = math.max(title_h, lines * self.cell) + self.row_pad * (lines > 1 and 2 or 1)
+        end
+    end
+    local area_h = self.height - self.legend_h - 2 * Size.padding.small
+    self.screens = { 1 }
+    local used = 0
+    for i, seg in ipairs(self.segments) do
+        local need = seg.h
+        -- a part title never stays alone at the bottom of a screen
+        if seg.header and self.segments[i + 1] then need = need + self.segments[i + 1].h end
+        if used > 0 and used + need > area_h then
+            table.insert(self.screens, i)
+            used = 0
+        end
+        used = used + seg.h
+    end
+    -- The last segment of each screen. The last screen is then filled from the end, repeating rows of the one
+    -- before, so it is not left almost empty
+    local n = #self.screens
+    self.screen_ends = {}
+    for i = 1, n do self.screen_ends[i] = (self.screens[i + 1] or (#self.segments + 1)) - 1 end
+    if n > 1 then
+        local k, h = self.screens[n], 0
+        for i = k, #self.segments do h = h + self.segments[i].h end
+        while k > 1 and h + self.segments[k - 1].h <= area_h do
+            k = k - 1
+            h = h + self.segments[k].h
+        end
+        self.screens[n] = k
+    end
+    -- Start on the screen that has the current position
+    local screen = 1
+    for i, first in ipairs(self.screens) do
+        if self.segments[first] and self.segments[first].first <= p.cur_ref_page then screen = i end
+    end
+    -- (first_row, nb_rows and rows_per_screen: what paintLegend() reads to write "screen / screens")
+    self.first_row, self.nb_rows, self.rows_per_screen = screen - 1, #self.screens, 1
+end
+
+function SessionChapters:hasScreens()
+    return self.nb_rows > 1 -- nb_rows: here the number of screens
+end
+
+function SessionChapters:scrollScreen(dir)
+    local new = self.first_row + dir
+    if new >= self.nb_rows then new = 0 end -- past the last screen: back to the first one
+    if new < 0 then return end
+    self.first_row = new
+end
+
+-- dir 1: smaller, -1: bigger. Returns false when it is already the smallest / biggest
+function SessionChapters:zoom(dir)
+    local new = math.max(1, math.min(#CHAPTER_ZOOMS, _chapter_zoom + dir))
+    if new == _chapter_zoom then return false end
+    _chapter_zoom = new
+    self:layout()
+    return true
+end
+
+-- The page of the square at screen position (x, y), or nil
+function SessionChapters:getPageAt(x, y)
+    for _, hit in ipairs(self.hits) do
+        if x >= hit.x and y >= hit.y and y < hit.y + hit.h then
+            local col, line = math.floor((x - hit.x) / self.cell), math.floor((y - hit.y) / self.cell)
+            if col < self.cols then
+                local page = hit.first + line * self.cols + col
+                if page <= hit.last then return page end
+            end
+        end
+    end
+end
+
+function SessionChapters:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local p = self.parent
+    local left, W = x + self.pad, self.width - 2 * self.pad
+    self.hits = {}
+    if #self.segments == 0 then
+        paintText(bb, "No chapters saved for this book.", self.face, left, y + self.text_h, W)
+        return
+    end
+    local s = self.cell - self.gap
+    local border = Size.border.thin
+    local stripe = math.max(1, math.floor(self.cell / 5))
+    local ry = y + Size.padding.small
+    local first = self.screens[self.first_row + 1]
+    local last = self.screen_ends[self.first_row + 1] or 0
+    local half_pad = math.floor(self.row_pad / 2)
+    for i = first, last do
+        local seg = self.segments[i]
+        -- The room of the row: between the separator above it and the one below
+        local top, room = ry - half_pad, seg.h - 1
+        -- baseline of a line of text centred in it
+        local mid_baseline = top + math.floor((room + self.cap_h) / 2)
+        local indent = seg.level == 2 and Screen:scaleBySize(8) or 0
+        local here = p.cur_ref_page >= seg.first and p.cur_ref_page <= seg.last
+        if seg.header then
+            paintOnBaseline(bb, seg.title, self.row_face, left, mid_baseline, W, true)
+        else
+            local total = seg.last - seg.first + 1
+            -- Title, with pages and time under it: both lines centred as one block
+            local title_baseline = mid_baseline
+            if self.details then
+                title_baseline = top + math.floor((room - self.cap_h - self.small_h) / 2) + self.cap_h
+            end
+            paintOnBaseline(bb, seg.title, self.row_face, left + indent, title_baseline, self.name_w - indent, here)
+            if self.details then
+                local details = seg.read == 0 and string.format("%d pages", total)
+                    or string.format("%d/%d pages · %s", seg.read, total, shortDuration(seg.secs))
+                paintOnBaseline(bb, details, self.small_face, left + indent, title_baseline + self.small_h,
+                                self.name_w - indent)
+            end
+            -- One square per page, all the lines of squares centred in the row
+            local lines = math.ceil(total / self.cols)
+            local sx, sy = x + self.strip_x, top + math.floor((room - (lines * self.cell - self.gap)) / 2)
+            table.insert(self.hits, { x = sx, y = sy, h = lines * self.cell, first = seg.first, last = seg.last })
+            for page = seg.first, seg.last do
+                local k = page - seg.first
+                local cx = sx + (k % self.cols) * self.cell
+                local cy = sy + math.floor(k / self.cols) * self.cell
+                local info = p.session_by_page[page]
+                if info then
+                    bb:paintRect(cx, cy, s, s, self:wpmColor(info.wpm))
+                else
+                    bb:paintBorder(cx, cy, s, s, border, Blitbuffer.COLOR_GRAY)
+                end
+                if p.current_pages[page] then
+                    bb:hatchRect(cx, cy, s, s, stripe, Blitbuffer.COLOR_BLACK)
+                end
+                if page == p.cur_ref_page then
+                    -- Current position: a thick frame around the square
+                    local fw = math.max(2, self.gap)
+                    bb:paintBorder(cx - fw, cy - fw, s + 2 * fw, s + 2 * fw, fw, Blitbuffer.COLOR_BLACK)
+                end
+            end
+            local num = seg.wpm > 0 and string.format("%d wpm", seg.wpm) or "–"
+            paintOnBaseline(bb, num, self.row_face, x + self.width - self.pad, mid_baseline, nil, false, true)
+        end
+        ry = ry + seg.h
+        if i < last and not seg.header then
+            bb:paintRect(left, ry - half_pad - 1, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    self:paintLegend(bb, x, y)
+end
+
 -- ===== Typography: speed against the x-height, the font, the line length... =====
 -- One variable at a time (TYPO_VARS). A number (x-height, characters per line, line spacing, legibility):
 --   a dot per session (x = the value, y = speed, size = time read, shade = where in the book: light at the
@@ -2357,8 +2653,8 @@ function SessionBookMap:buildFrame(content)
 end
 
 -- Views, in the order the menu icon goes through them
-local VIEWS = { "table", "grid", "list", "speed", "progress", "hours", "fonts", "map" }
-local VIEWS_NO_DOC = { "table", "grid", "list", "speed", "progress", "hours", "fonts" }
+local VIEWS = { "table", "grid", "chapters", "list", "speed", "progress", "hours", "fonts", "map" }
+local VIEWS_NO_DOC = { "table", "grid", "chapters", "list", "speed", "progress", "hours", "fonts" }
 
 -- The views of this map: all of them, or all but the book map when the book is not open
 function SessionBookMap:getViewsList()
@@ -2369,6 +2665,7 @@ end
 local VIEW_TITLES = {
     table = "Reading history",
     grid = "Session map",
+    chapters = "Chapters",
     list = "Sessions",
     speed = "Speed",
     progress = "Progress",
@@ -2378,6 +2675,7 @@ local VIEW_TITLES = {
 }
 local VIEW_CLASSES = {
     grid = SessionGrid,
+    chapters = SessionChapters,
     list = SessionList,
     speed = SessionSpeed,
     progress = SessionProgress,
@@ -2478,7 +2776,12 @@ function TypoWindow:onClose()
     return true
 end
 TypoWindow.onTapClose = TypoWindow.onClose
-TypoWindow.onSwipeClose = TypoWindow.onClose
+-- A swipe left / right at the bottom: next / previous variable; any other swipe closes
+function TypoWindow:onSwipeClose(_, ges)
+    local dir = bottomSwipeDir(ges)
+    if dir then return self:switch(dir) end
+    return self:onClose()
+end
 TypoWindow.onHoldClose = TypoWindow.onClose
 
 -- ===== Reading History Popup Table Plus (embedded) =====
@@ -4120,7 +4423,7 @@ local function prevIn(list, current)
     return list[1]
 end
 
--- Menu icon: next view (grid -> list -> speed -> progress -> hours -> fonts -> map -> grid)
+-- Menu icon: next view (grid -> chapters -> list -> speed -> progress -> hours -> fonts -> map -> grid)
 function SessionBookMap:toggleView()
     if not self:ensureMapReady() then return end -- views_list
     self:setView(nextIn(self.views_list, self.view_mode))
@@ -4865,7 +5168,7 @@ function SessionBookMap:onTap(_, ges)
         return true
     end
     if self.view_widget then
-        if self.view_mode ~= "grid" then
+        if self.view_mode ~= "grid" and self.view_mode ~= "chapters" then
             return true -- taps do not change the view (swipe left / right does)
         end
         local page = self.view_widget.getPageAt and self.view_widget:getPageAt(ges.pos.x, ges.pos.y)
@@ -4887,10 +5190,29 @@ function SessionBookMap:onTap(_, ges)
     return true
 end
 
+-- True when the view on the screen has more than one screen, that is, when two fingers left / right do something
+function SessionBookMap:canTurnScreens()
+    if self.view_mode == "table" then
+        return self.history_table ~= nil and self.history_table._pagination_hits ~= nil
+    end
+    if self.view_widget then
+        return self.view_widget.hasScreens ~= nil and self.view_widget:hasScreens()
+    end
+    -- the book map: only when it does not fit
+    return self.cropping_widget ~= nil and self.cropping_widget._is_scrollable == true
+end
+
 function SessionBookMap:onSwipe(_, ges)
     local direction = ges.direction
     -- One finger: left / right = next / previous view, up = next screen (next table page, next
-    -- part of the map...), down = close. Two fingers left / right turn the screens.
+    -- part of the map...), down = close. Two fingers left / right turn the screens, and so does one finger
+    -- left / right at the very bottom (BOTTOM_SWIPE_RATIO). When the view has a single screen
+    -- (speed, progress, a book that fits...) the bottom changes the view like the rest.
+    local turn = bottomSwipeDir(ges)
+    if turn and self:canTurnScreens() then
+        if turn > 0 then return self:onScrollPageDown() end
+        return self:onScrollPageUp()
+    end
     if direction == "west" then
         if not self:ensureMapReady() then return true end -- views_list
         self:setView(nextIn(self.views_list, self.view_mode))
@@ -4921,6 +5243,11 @@ function SessionBookMap:onTwoFingerSwipe(_, ges)
         if self.history_table then
             self.history_table:toggleOrder()
             self:showTable()
+        end
+    elseif (direction == "north" or direction == "south") and self.view_mode == "chapters" and self.view_widget then
+        -- Up: smaller (more chapters on the screen), down: bigger, as in the book map
+        if self.view_widget:zoom(direction == "north" and 1 or -1) then
+            UIManager:setDirty(self, function() return "ui", self.dimen end)
         end
     elseif (direction == "north" or direction == "south") and self.view_mode == "map" and not self.view_widget then
         local new = direction == "north" and math.ceil(self.pages_per_row * 1.5)
