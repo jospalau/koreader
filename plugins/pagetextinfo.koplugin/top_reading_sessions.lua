@@ -5193,6 +5193,28 @@ return function(PageTextInfo)
         title = _("Show longest reading sessions"),
         general = true,
     })
+    -- The same window, opened directly on the Today view (e.g. for a multiswipe)
+    Dispatcher:registerAction("show_today_reading", {
+        category = "none",
+        event = "ShowTodayReading",
+        title = _("Show today's reading"),
+        general = true,
+    })
+
+    -- The same window, opened on the calendar of the month (Reading Days)
+    Dispatcher:registerAction("show_reading_calendar", {
+        category = "none",
+        event = "ShowReadingCalendar",
+        title = _("Show reading calendar"),
+        general = true,
+    })
+
+    local function showView(build)
+        if not build then return showWindow() end
+        for i, v in ipairs(VIEWS) do
+            if v.build == build then return showWindow(i) end
+        end
+    end
 
     -- Name of the device that inserted the last session into the statistics
     -- database (id_device of the newest row of wpm_stat_data). Used by the title
@@ -5231,8 +5253,9 @@ return function(PageTextInfo)
         return widget ~= nil
     end
 
-    -- Reader: the plugin receives the event
-    function PageTextInfo:onShowLongestSessions()
+    -- Reader: the plugin receives the events. All of them open the window the same way; `build` picks the view
+    -- (nil: the first one, the Reading Summary)
+    local function openFromReader(self, build)
         Perf.open_t0 = Perf.start()
         local t_total = Perf.open_t0
         -- the session in progress BEFORE insertDB() (its pages are lost after it while it is not valid)
@@ -5243,22 +5266,30 @@ return function(PageTextInfo)
             self.ui.statistics:insertDB()
             Perf.log("statistics:insertDB", t_db)
         end
-        showWindow()
-        Perf.log("onShowLongestSessions TOTAL (sync)", t_total)
+        showView(build)
+        Perf.log("openFromReader TOTAL (sync)", t_total)
         return true
     end
+
+    function PageTextInfo:onShowLongestSessions() return openFromReader(self) end
+    function PageTextInfo:onShowTodayReading() return openFromReader(self, buildTodayView) end
+    function PageTextInfo:onShowReadingCalendar() return openFromReader(self, buildMonthView) end
 
     -- File manager: the plugin may not be loaded there, so the event is
     -- handled by the file manager itself
     local FileManager = require("apps/filemanager/filemanager")
-    function FileManager:onShowLongestSessions()
+    local function openFromFileManager(build)
         Perf.open_t0 = Perf.start()
         local t_total = Perf.open_t0
         ShowLongestSessionsWindow.session_snap = nil   -- no book open: no session in progress
-        showWindow()
-        Perf.log("onShowLongestSessions TOTAL (sync, FM)", t_total)
+        showView(build)
+        Perf.log("openFromFileManager TOTAL (sync)", t_total)
         return true
     end
+
+    function FileManager:onShowLongestSessions() return openFromFileManager() end
+    function FileManager:onShowTodayReading() return openFromFileManager(buildTodayView) end
+    function FileManager:onShowReadingCalendar() return openFromFileManager(buildMonthView) end
 
     logger.dbg("Longest sessions module loaded")
 end
