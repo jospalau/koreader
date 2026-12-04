@@ -1600,11 +1600,16 @@ function Tokens.expand(format, book, state)
     -- single :find pays off vs the full conditional + datetime + 30-
     -- token gsub pipeline below. Cheap (~0.5µs) when there ARE tokens.
     if not format:find("[%%[{]") then return format end
+    -- "#%series_num" reads "Vol. 4" / "Ch. 153" for a MangaDex book.
+    if book and format:find("#%series_num", 1, true) then
+        format = require("lib/bookshelf_series_badge").template(format, book)
+    end
     local result = expandWrappedTokens(format)
     result = expandDatetimeBraces(result, state)
     result = expandConditionals(result, book, state)
     result = Tokens.expandCalibreBraces(result, book)
     result = Tokens.expandCalibre2Braces(result, book)
+    result = expandPublishedBraces(result, book)
     local names = tokenNamesByLengthDesc()
     for _i, name in ipairs(names) do
         -- Only rewrite the string for a token the template actually contains.
