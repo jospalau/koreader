@@ -4360,6 +4360,11 @@ function ShowLongestSessionsWindow:onCloseWidget()
 end
 
 function ShowLongestSessionsWindow:onClose()
+    -- a day or a month opened from another view: closing it (swipe down, tap outside or Back) goes back there
+    if self.back then
+        self:replaceWith(self.back)
+        return true
+    end
     local frame_dimen = self[1] and self[1][1] and self[1][1].dimen
     UIManager:close(self, "ui", frame_dimen)
     -- the snapshot of the session in progress only lives while the window is open
@@ -4595,7 +4600,7 @@ function ShowLongestSessionsWindow:onMonthSwipe(arg, ges)
     local m = (self.month_m or now.month) + step
     if m < 1 then y, m = y - 1, 12 elseif m > 12 then y, m = y + 1, 1 end
     if y > now.year or (y == now.year and m > now.month) then return true end   -- no months to come
-    self:replaceWith{ current_view = self.current_view, month_y = y, month_m = m }
+    self:replaceWith{ current_view = self.current_view, month_y = y, month_m = m, back = self.back }
     return true
 end
 
