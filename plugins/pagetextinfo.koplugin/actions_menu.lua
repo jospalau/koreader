@@ -61,6 +61,27 @@ return function(PageTextInfo)
         return ok and mod or nil
     end
 
+    -- IP of this device in the local network, or nil when it is not connected. Connecting a UDP socket sends
+    -- nothing: the system only picks the interface it would use, so it is instant and works on every device.
+    -- First towards the rsync server (also works in a network without internet), then towards any outside address.
+    local function getDeviceIP()
+        local targets = {}
+        local server = G_reader_settings:readSetting("rsync_server") or "192.168.50.252"
+        -- only a numeric address: a name would have to be resolved, which can block
+        if tostring(server):match("^%d+%.%d+%.%d+%.%d+$") then targets[1] = server end
+        targets[#targets + 1] = "203.0.113.1"
+        for __, target in ipairs(targets) do
+            local ok, ip = pcall(function()
+                local udp = require("socket").udp()
+                local addr = udp:setpeername(target, 53) and udp:getsockname()
+                udp:close()
+                return addr
+            end)
+            -- 127.x: the server is this computer (emulator); 0.0.0.0: no address
+            if ok and ip and not ip:match("^127%.") and ip ~= "0.0.0.0" then return ip end
+        end
+    end
+
     -- Per-platform paths (defined once, shared by both functions)
     local function getPlatformPaths()
         if Device:isKobo() then
@@ -706,6 +727,7 @@ return function(PageTextInfo)
 
         local actions = {
             { header = sync_header,
+              subheader = "IP " .. (getDeviceIP() or _("Not connected")),   -- second line: this device
               -- Tap on the header: rsync server/port settings
               header_callback = function() self:showRsyncSettings() end,
               label = "Sync code",  callback = function() self:onSynchronizeCode() end },
@@ -773,12 +795,12 @@ return function(PageTextInfo)
             callback = function() self:onToggleDebugVerbose() end,
         })
 
-        -- "Miscellaneous" section: last book (if any). Holding that entry opens
+        -- "General" section: last book (if any), Restart and Exit. Holding that entry opens
         -- the Reading Summary window.
         local last = self:getLastBook()
         if last then
             table.insert(actions, {
-                header = "Miscellaneous",
+                header = "General",
                 label = "Continue reading: " .. last.title,
                 full_width = true,
                 callback = function()
@@ -801,7 +823,8 @@ return function(PageTextInfo)
             })
         end
 
-        table.insert(actions, { header = "Restart or Exit", label = "Restart", callback = function() PageTextInfo.restartKOReader() end })
+        -- With no last book, the section header goes on Restart
+        table.insert(actions, { header = not last and "General" or nil, label = "Restart", callback = function() PageTextInfo.restartKOReader() end })
         table.insert(actions, { label = "Exit", callback = function() self.ui:handleEvent(Event:new("Exit")) end })
         return actions
     end
@@ -1052,6 +1075,21 @@ return function(PageTextInfo)
         local HorizontalGroup = require("ui/widget/horizontalgroup")
         local VerticalGroup = require("ui/widget/verticalgroup")
         local Screen = Device.screen
+        local RenderText = require("ui/rendertext")
+
+        -- Centre the visible letters, not the font's line box: every font splits that box
+        -- differently, so the text looks high or low. The height of a capital "H" is measured
+        -- and the baseline is placed so that it sits in the middle of box_h.
+        local function centerText(tw, box_h)
+            local h = box_h or tw:getSize().h
+            tw:getSize() -- loads the final face (bold variant included)
+            local ok, glyph = pcall(RenderText.getGlyph, RenderText, tw.face, string.byte("H"), tw.bold)
+            if ok and glyph and glyph.t and glyph.t > 0 then
+                tw.forced_height = h
+                tw.forced_baseline = math.floor((h + glyph.t) / 2)
+            end
+            return tw
+        end
 
         -- Don't open a second menu
         if self.actions_dialog then return true end
@@ -1069,7 +1107,6 @@ return function(PageTextInfo)
         local font_px = Screen:scaleBySize(FONT_SIZE)
         local cell_h = math.floor(font_px * 2.8)
         local text_h = math.floor(font_px * 1.6)
-        local baseline = math.floor(font_px * 1.15)
         local thin = Screen:scaleBySize(1)
         local header_h = math.floor(font_px * 2.0)
         local cells = {}  -- { frame, callback }
@@ -1120,13 +1157,13 @@ return function(PageTextInfo)
         -- One centred line per entry (the second one, "Push <device>", only if there is one)
         local title_group = VerticalGroup:new{ align = "center" }
         for __, line in ipairs(title_lines) do
-            table.insert(title_group, TextWidget:new{
+            table.insert(title_group, centerText(TextWidget:new{
                 text = line,
                 face = self:getMenuFace(FONT_SIZE - 1),
                 bold = true,
                 fgcolor = Blitbuffer.COLOR_WHITE,
                 max_width = title_w - 2 * Size.padding.small,
-            })
+            }))
         end
         local title_h = math.max(header_h, title_group:getSize().h + 2 * Size.padding.small)
         local title_frame = FrameContainer:new{
@@ -1148,6 +1185,27 @@ return function(PageTextInfo)
                     table.insert(grid, row)
                     row = HorizontalGroup:new{}
                 end
+                local header_text = centerText(TextWidget:new{
+                    text = action.header,
+                    face = self:getMenuFace(FONT_SIZE - 3),
+                    bold = true,
+                    max_width = cell_w * COLUMNS - 2 * Size.padding.small,
+                })
+                local header_content, this_header_h = header_text, header_h
+                if action.subheader then
+                    -- second line under the header: the header grows to fit both
+                    header_content = VerticalGroup:new{
+                        align = "center",
+                        header_text,
+                        centerText(TextWidget:new{
+                            text = action.subheader,
+                            face = self:getMenuFace(FONT_SIZE - 3), -- same look as the first line
+                            bold = true,
+                            max_width = cell_w * COLUMNS - 2 * Size.padding.small,
+                        }),
+                    }
+                    this_header_h = math.max(header_h, header_content:getSize().h + 2 * Size.padding.small)
+                end
                 local header_frame = FrameContainer:new{
                     bordersize = thin,
                     color = Blitbuffer.COLOR_BLACK,
@@ -1155,13 +1213,8 @@ return function(PageTextInfo)
                     margin = 0,
                     padding = 0,
                     CenterContainer:new{
-                        dimen = Geom:new{ w = cell_w * COLUMNS - 2 * thin, h = header_h - 2 * thin },
-                        TextWidget:new{
-                            text = action.header,
-                            face = self:getMenuFace(FONT_SIZE - 3),
-                            bold = true,
-                            max_width = cell_w * COLUMNS - 2 * Size.padding.small,
-                        },
+                        dimen = Geom:new{ w = cell_w * COLUMNS - 2 * thin, h = this_header_h - 2 * thin },
+                        header_content,
                     },
                 }
                 table.insert(grid, header_frame)
@@ -1181,10 +1234,9 @@ return function(PageTextInfo)
                 text = action.label,
                 face = self:getMenuFace(FONT_SIZE),
                 fgcolor = is_active and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK,
-                forced_height = text_h,
-                forced_baseline = baseline,
                 max_width = this_w - 2 * Size.padding.small,
             }
+            centerText(text_widget, text_h)
             local cell_frame = FrameContainer:new{
                 bordersize = thin,
                 color = is_active and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK,
