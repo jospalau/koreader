@@ -418,12 +418,16 @@ local function loadData(ui, session)
     if data.missing_column then
         return nil, "The wpm_stat_data table on this device has no " .. data.missing_column .. " column."
     end
-    if #data.sessions == 0 then
+    -- A new book (nothing saved yet) opens too, with the session in progress only, as long as the open book has
+    -- stable pages: they give the scale of the map
+    local reader_total = session and session.now_ref_total
+    if #data.sessions == 0 and not (reader_total and reader_total > 0) then
         return nil, "This book has no sessions with reference pages in wpm_stat_data yet."
     end
     -- The scale in use: the reader's stable pages now (book open), else the one of the most recent
     -- session. Sessions saved with another total are put on it (sessionRange)
-    data.ref_total = data.sessions[#data.sessions].ref_total
+    local newest = data.sessions[#data.sessions]
+    data.ref_total = newest and newest.ref_total
     if session and session.now_ref_total and session.now_ref_total > 0 then
         data.ref_total = session.now_ref_total
     end
@@ -1047,7 +1051,8 @@ function SessionProgress:init()
     self.small_h = TextWidget.getTextHeight("0", self.small_face)
     self.pad = Size.padding.large
     local sessions = p.data.sessions
-    self.first_mid = midnight(sessions[1].start_time)
+    -- (a new book has no saved session yet: it starts today)
+    self.first_mid = midnight(sessions[1] and sessions[1].start_time or os.time())
     local now = os.time()
     self.today_idx = dayIndex(self.first_mid, now)
     -- Furthest page reached at the end of each day, and days with reading
@@ -1086,7 +1091,15 @@ function SessionProgress:init()
     end
     self.pages_per_hour = all_secs > 0 and all_pages / all_secs * 3600 or nil
     -- The page the first session started on
-    self.start_page = math.max(0, sessions[1].first_page or 0)
+    -- (in a new book: the page before the first one of the session in progress, else where you are)
+    local start_page = sessions[1] and sessions[1].first_page
+    if not sessions[1] then
+        for page in pairs(p.current_pages) do
+            if not start_page or page - 1 < start_page then start_page = page - 1 end
+        end
+        start_page = start_page or p.cur_ref_page
+    end
+    self.start_page = math.max(0, start_page or 0)
     -- Today: pages and time, with the session in progress (unless it is already one of the saved ones)
     self.today_pages, self.today_secs = 0, 0
     for _, s in ipairs(sessions) do
@@ -1415,6 +1428,107 @@ function SessionFonts:paintTo(bb, x, y)
     paintNotes(bb, notes, x + self.pad, y + Size.padding.small + shown * self.row_h, W)
 end
 
+-- ===== Predicted speed (for what has not been read yet) =====
+-- In this order: the speed in this book (20 minutes saved or more); else in the other books of similar complexity
+-- (score within SPREAD, from calibre.lua or book_complexity.lua, 20 minutes or more); else in all the other books.
+-- The session in progress is not used: a few pages say little.
+local Predict = { SPREAD = 10, MIN_SECS = 1200 }
+
+-- Complexity score and words of a book file, nil when unknown
+function Predict.bookInfo(file)
+    local function load(global, name)
+        local t = rawget(_G, global)
+        if type(t) == "table" and next(t) ~= nil then return t end
+        if Predict[name] == nil then
+            local ok, data = pcall(dofile, DataStorage:getSettingsDir() .. "/" .. name .. ".lua")
+            Predict[name] = ok and type(data) == "table" and data or false
+        end
+        return Predict[name] or {}
+    end
+    local name = file:match("([^/]+)$") or file
+    local row = load("calibre_data", "calibre")[name]
+    local entry = load("book_complexity", "book_complexity")[name]
+    if type(row) ~= "table" then row = {} end
+    if type(entry) ~= "table" then entry = {} end
+    local words = tonumber(row.words) or 0
+    if words <= 0 then words = tonumber(entry.words_calc) or 0 end
+    return tonumber(row.complexity_score) or tonumber(entry.score), words > 0 and words or nil
+end
+
+-- { wpm, source, words (of this book, may be nil) }, or nil
+function Predict.compute(map)
+    local DocSettings = require("docsettings")
+    local function md5Of(file)
+        local ok, md5 = pcall(function() return DocSettings:open(file):readSetting("partial_md5_checksum") end)
+        return ok and md5 or nil
+    end
+    local history = require("readhistory").hist or {}
+    local file = map.ui.document and map.ui.document.file
+    if not file and map.data.md5 then -- opened from the library: find the file of the book
+        for _, item in ipairs(history) do
+            if item.file and md5Of(item.file) == map.data.md5 then file = item.file break end
+        end
+    end
+    local score, words
+    if file then score, words = Predict.bookInfo(file) end
+
+    if map.total_read_secs >= Predict.MIN_SECS and map.total_words > 0 then
+        return { wpm = map.total_words * 60 / map.total_read_secs, source = "this book", words = words }
+    end
+
+    -- words and reading time of every other book, by MD5
+    local books = {}
+    local conn = SQ3.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
+    local ok, err = pcall(function()
+        local stmt = conn:prepare([[
+            SELECT b.md5, SUM(w.words), SUM(w.read_secs)
+            FROM wpm_stat_data w JOIN book b ON b.id = w.id_book
+            WHERE w.words > 0 AND w.read_secs > 0 AND w.id_book <> ?
+            GROUP BY b.md5;
+        ]])
+        local res, nb = stmt:reset():bind(map.ui.statistics and map.ui.statistics.id_curr_book or -1):resultset("i")
+        stmt:close()
+        for i = 1, res and nb or 0 do
+            books[tostring(res[1][i])] = { words = tonumber(res[2][i]) or 0, secs = tonumber(res[3][i]) or 0 }
+        end
+    end)
+    conn:close()
+    if not ok then error(err, 0) end
+
+    local function speed(list)
+        local w, secs = 0, 0
+        for _, b in pairs(list) do w, secs = w + b.words, secs + b.secs end
+        if secs >= Predict.MIN_SECS then return w * 60 / secs end
+    end
+    if score then
+        local similar = {}
+        for _, item in ipairs(history) do
+            if item.file and item.file ~= file then
+                local other = Predict.bookInfo(item.file)
+                -- the sidecar is only opened for the books that are close enough
+                if other and math.abs(other - score) <= Predict.SPREAD then
+                    local md5 = md5Of(item.file)
+                    if md5 and md5 ~= map.data.md5 then similar[md5] = books[md5] end
+                end
+            end
+        end
+        local wpm = speed(similar)
+        if wpm then return { wpm = wpm, source = "similar books", words = words } end
+    end
+    local wpm = speed(books)
+    if wpm then return { wpm = wpm, source = "all books", words = words } end
+end
+
+-- The prediction of a map, worked out once
+function Predict.of(map)
+    if map.prediction == nil then
+        local ok, result = pcall(Predict.compute, map)
+        if not ok then logger.warn("SessionBookMap: no speed prediction:", result) end
+        map.prediction = ok and result or false
+    end
+    return map.prediction or nil
+end
+
 -- ===== Chapters: the squares of the grid, one row per chapter, with its speed and time =====
 
 -- The chapters as consecutive page ranges: { title, level, first, last, header }. Two levels at most (parts and
@@ -1497,9 +1611,17 @@ function SessionChapters:init()
                 local n = math.min(seg.last, s.last_page) - math.max(seg.first, s.first_page) + 1
                 if n > 0 then accAdd(acc, s, n / (s.last_page - s.first_page + 1)) end
             end
-            local read = 0
+            local read, now = 0, 0
             for page = seg.first, seg.last do
                 if p.session_by_page[page] or p.current_pages[page] then read = read + 1 end
+                if p.current_pages[page] then now = now + 1 end
+            end
+            -- the session in progress
+            if now > 0 then
+                local secs = p.session and p.session.duration or 0
+                local wpm = p.session_wpm or 0
+                accAdd(acc, { duration = secs, wpm = wpm,
+                    words = wpm > 0 and wpm * secs / 60 or nil, read_secs = secs }, now / p.nb_current)
             end
             seg.wpm, seg.secs, seg.read = accWpm(acc), acc.secs, read
         end
@@ -1522,7 +1644,7 @@ function SessionChapters:layout()
     self.gap = Screen:scaleBySize(zoom.gap)
     self.cell = Screen:scaleBySize(zoom.cell)
     self.name_w = math.floor(W * 0.36)
-    self.num_w = textWidth("000 wpm", self.row_face)
+    self.num_w = textWidth("≈000 wpm", self.row_face)
     self.strip_x = self.pad + self.name_w + Size.padding.default
     local strip_w = W - self.name_w - self.num_w - 2 * Size.padding.default
     self.cols = math.max(1, math.floor((strip_w + self.gap) / self.cell))
@@ -1621,6 +1743,7 @@ function SessionChapters:paintTo(bb, x, y)
     local first = self.screens[self.first_row + 1]
     local last = self.screen_ends[self.first_row + 1] or 0
     local half_pad = math.floor(self.row_pad / 2)
+    local guess = Predict.of(p)
     for i = first, last do
         local seg = self.segments[i]
         -- The room of the row: between the separator above it and the one below
@@ -1633,6 +1756,11 @@ function SessionChapters:paintTo(bb, x, y)
             paintOnBaseline(bb, seg.title, self.row_face, left, mid_baseline, W, true)
         else
             local total = seg.last - seg.first + 1
+            -- predicted time of a chapter not read yet (the predicted speed is only in the header)
+            local estimate
+            if seg.read == 0 and guess and guess.words then
+                estimate = "≈" .. shortDuration(guess.words * total / p.ref_total / guess.wpm * 60)
+            end
             -- Title, with pages and time under it: both lines centred as one block
             local title_baseline = mid_baseline
             if self.details then
@@ -1640,7 +1768,9 @@ function SessionChapters:paintTo(bb, x, y)
             end
             paintOnBaseline(bb, seg.title, self.row_face, left + indent, title_baseline, self.name_w - indent, here)
             if self.details then
-                local details = seg.read == 0 and string.format("%d pages", total)
+                local unread = string.format("%d pages", total)
+                if estimate then unread = unread .. " · " .. estimate end
+                local details = seg.read == 0 and unread
                     or string.format("%d/%d pages · %s", seg.read, total, shortDuration(seg.secs))
                 paintOnBaseline(bb, details, self.small_face, left + indent, title_baseline + self.small_h,
                                 self.name_w - indent)
@@ -1668,7 +1798,9 @@ function SessionChapters:paintTo(bb, x, y)
                     bb:paintBorder(cx - fw, cy - fw, s + 2 * fw, s + 2 * fw, fw, Blitbuffer.COLOR_BLACK)
                 end
             end
-            local num = seg.wpm > 0 and string.format("%d wpm", seg.wpm) or "–"
+            local num = seg.wpm > 0 and string.format("%d wpm", seg.wpm)
+                -- small rows have no second line: the time goes here
+                or (not self.details and estimate) or "–"
             paintOnBaseline(bb, num, self.row_face, x + self.width - self.pad, mid_baseline, nil, false, true)
         end
         ry = ry + seg.h
@@ -4212,6 +4344,7 @@ function SessionBookMap:prepareData()
         end
     end
     self.total_secs = total_secs
+    self.total_words, self.total_read_secs = total_words, total_read_secs
     if total_read_secs > 0 and total_words > 0 then
         self.avg_wpm = math.floor(total_words / (total_read_secs / 60))
     elseif wpm_n > 0 then
@@ -4356,11 +4489,26 @@ end
 -- The tiles of the header: sessions, time, wpm, how much of the book is read, and the session in
 -- progress (or the pages left when there is none)
 function SessionBookMap:getSummaryTiles()
-    local pct = math.floor(self.nb_read * 100 / self.ref_total + 0.5)
+    -- the session in progress counts too
+    local count, secs, wpm, nb_read = #self.data.sessions, self.total_secs, self.avg_wpm, self.nb_read
+    if self.nb_current > 0 then
+        local now_secs = self.session and self.session.duration or 0
+        local now_wpm = self.session_wpm or 0
+        count, secs = count + 1, secs + now_secs
+        if now_wpm > 0 and self.total_read_secs + now_secs > 0 and (self.total_read_secs > 0 or wpm == 0) then
+            wpm = math.floor((self.total_words + now_wpm * now_secs / 60) * 60 / (self.total_read_secs + now_secs))
+        end
+        for page in pairs(self.current_pages) do
+            if not self.read_pages[page] then nb_read = nb_read + 1 end
+        end
+    end
+    local guess = Predict.of(self)
+    local pct = math.floor(nb_read * 100 / self.ref_total + 0.5)
     local tiles = {
-        { tostring(#self.data.sessions), #self.data.sessions == 1 and "session" or "sessions" },
-        { shortDuration(self.total_secs), "read" },
-        { self.avg_wpm > 0 and tostring(self.avg_wpm) or "–", "wpm" },
+        { tostring(count), count == 1 and "session" or "sessions" },
+        { shortDuration(secs), "read" },
+        { wpm > 0 and tostring(wpm) or "–",
+          guess and string.format("wpm · ≈%d", math.floor(guess.wpm + 0.5)) or "wpm" },
         { string.format("%d%%", pct), string.format("of %d pages", self.ref_total) },
     }
     if self.nb_current > 0 then
