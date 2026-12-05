@@ -91,7 +91,8 @@ end
 
 local SESSION_GAP = 120   -- seconds: readings closer than this are one session
 
--- Figures of the day [day_start, day_end) from rows { book, title, start, duration }, oldest first. Returns
+-- Figures of the day [day_start, day_end) from rows { book, title, start, duration, device (optional) }, oldest first.
+-- Each of the hour_segments is { from, to, device, rank of the book (nil when there is only one book) }. Returns
 --   { total, first, last, books = { {id, rank, title, seconds}... }, hours = { [1..24] = { [rank] = seconds } },
 --     hour_segments, best_hour, best_secs, longest, longest_start, day_start }
 -- (times in seconds from midnight), or nil when nothing was read that day.
@@ -102,7 +103,7 @@ function Common.summarizeDay(rows, day_start, day_end)
         local s = math.max(r.start, day_start) - day_start
         local f = math.min(r.start + r.duration, day_end) - day_start
         if f > s then
-            periods[#periods + 1] = { book = r.book, s = s, f = f }
+            periods[#periods + 1] = { book = r.book, s = s, f = f, device = r.device }
             local b = by_book[r.book]
             if not b then
                 b = { id = r.book, title = r.title, seconds = 0 }
@@ -161,7 +162,7 @@ function Common.summarizeDay(rows, day_start, day_end)
     end
     out.day_start = day_start
 
-    -- the stretches read inside each hour (seconds from the start of the hour), readings that touch merged
+    -- the stretches read inside each hour (seconds from the start of the hour), readings of one book and device that touch merged
     out.hour_segments = {}
     for h = 1, 24 do out.hour_segments[h] = {} end
     for _i, p in ipairs(periods) do
@@ -171,7 +172,7 @@ function Common.summarizeDay(rows, day_start, day_end)
                 local b = math.min(p.f, (h + 1) * 3600) - h * 3600
                 if b > a then
                     local list = out.hour_segments[h + 1]
-                    list[#list + 1] = { a, b }
+                    list[#list + 1] = { a, b, p.device, #books > 1 and rank_of[p.book] or nil }
                 end
             end
         end
@@ -182,10 +183,10 @@ function Common.summarizeDay(rows, day_start, day_end)
         local merged = {}
         for _i, seg in ipairs(list) do
             local last = merged[#merged]
-            if last and seg[1] <= last[2] + SESSION_GAP / 4 then
+            if last and last[3] == seg[3] and last[4] == seg[4] and seg[1] <= last[2] + SESSION_GAP / 4 then
                 last[2] = math.max(last[2], seg[2])
             else
-                merged[#merged + 1] = { seg[1], seg[2] }
+                merged[#merged + 1] = { seg[1], seg[2], seg[3], seg[4] }
             end
         end
         out.hour_segments[h] = merged
@@ -332,6 +333,7 @@ Common.TodayChart = TodayChart
 
 -- An hour with less reading than this is not listed
 local HOURS_MIN_LISTED_SECONDS = 30
+local FONT_DEVICE = 11  -- device name on the stretches
 
 -- Look of the bars of the hours chart: green on a color screen, dark gray on black and white
 function Common.hoursFill()
@@ -350,7 +352,8 @@ local HoursBarsChart = Widget:extend{
     hours = nil,       -- hours[1..24] = seconds
     current = nil,     -- hour (1..24) to highlight
     minutes = false,   -- true: the axis is in minutes (one day); false: in hours (all the reading)
-    segments = nil,    -- segments[1..24] = { { from, to }, ... } seconds inside the hour: draws each stretch read
+    segments = nil,    -- segments[1..24] = { { from, to, device, book rank }, ... } seconds inside the hour: draws each stretch read
+    device_label = nil, -- function(device) -> { full, short, code }: names each stretch: book number and device
     max_h = nil,       -- the rows get thinner so the chart fits in this height (nil: no limit)
     font_size = FONT_CAPTION,
 }
@@ -421,7 +424,96 @@ function HoursBarsChart:init()
         self.row_h = math.max(self.text_h + 2, math.min(self.row_h, fit))
     end
     self.fill = Common.hoursFill()
-    self.dimen = Geom:new{ w = self.width, h = self.head_h + #self.rows * self.row_h + SPACE.s }
+    self:layoutRows()
+    self.dimen = Geom:new{ w = self.width, h = self.head_h + self.rows_h + SPACE.s }
+end
+
+-- Left edge and width of a stretch, from the start of the plot
+local function segmentSpan(seg, plot_w)
+    local sx = math.floor(plot_w * seg[1] / 3600)
+    local sw = math.max(3, math.floor(plot_w * (seg[2] - seg[1]) / 3600 + 0.5))
+    return sx, math.min(sw, plot_w - sx)
+end
+
+-- Height of every row, and where the names (book number and device) go: inside the stretch when the full or the short name fits,
+-- otherwise above it (that row gets taller). Names above never overlap: a repeated one is left out.
+function HoursBarsChart:layoutRows()
+    local plot_w = self.width - self.label_w - self.value_w
+    local bar_h = math.floor(self.row_h * 0.62)
+    local margin = math.floor((self.row_h - bar_h) / 2)
+    local face = getFace(FONT_DEVICE)
+    -- black on the green of a color screen, white on the dark gray
+    local inside_color = (Screen.isColorEnabled and Screen:isColorEnabled())
+        and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
+    local function widget(text, color)
+        return TextWidget:new{ text = text, face = face, fgcolor = color, padding = 0 }
+    end
+
+    local seen, devices, last_device = {}, 0, nil
+    for _i, row in ipairs(self.rows) do
+        for _k, seg in ipairs(self.segments and self.segments[row.hour] or {}) do
+            if seg[3] and not seen[seg[3]] then seen[seg[3]], devices = true, devices + 1 end
+        end
+    end
+
+    self.rows_h = 0
+    for _i, row in ipairs(self.rows) do
+        row.names = {}
+        local above_h, free_x, last_above = 0, 0, nil
+        local segments = self.device_label and self.segments and self.segments[row.hour] or {}
+        for _k, seg in ipairs(segments) do
+            if seg[3] or seg[4] then
+                -- the device is named only when it changes (never when the whole day was read on one)
+                local names = devices > 1 and seg[3] and seg[3] ~= last_device and self.device_label(seg[3])
+                last_device = seg[3] or last_device
+                if seg[4] then
+                    local n = tostring(seg[4])
+                    names = names and { n .. " \xC2\xB7 " .. names[1], n .. " \xC2\xB7 " .. names[2],
+                        n .. "\xC2\xB7" .. names[3] } or { n, n, n }
+                end
+                local key = names and names[3]  -- same book and device
+                local sx, sw = segmentSpan(seg, plot_w)
+                local placed
+                for _n, text in ipairs(names and { names[1], names[2] } or {}) do
+                    local w = widget(text, inside_color)
+                    local size = w:getSize()
+                    if size.w + 2 * SPACE.s <= sw and size.h <= bar_h then
+                        placed = { widget = w, x = sx + math.floor((sw - size.w) / 2), inside = true }
+                        break
+                    end
+                    w:free()
+                end
+                if names and not placed then
+                    for _n, text in ipairs({ names[2], names[3] }) do
+                        local w = widget(text, COLOR_TEXT)
+                        local size = w:getSize()
+                        local x = math.max(free_x, math.min(sx, plot_w - size.w))
+                        -- it must stay over its own stretch and inside the plot
+                        if x <= sx + sw and x + size.w <= plot_w then
+                            placed = { widget = w, x = x }
+                            free_x = x + size.w + SPACE.s
+                            above_h = math.max(above_h, size.h)
+                            last_above = key
+                            break
+                        end
+                        w:free()
+                    end
+                    -- no room next to the previous name: fine if it says the same
+                    if not placed and last_above ~= key then
+                        local w = widget(names[3], COLOR_TEXT)
+                        local size = w:getSize()
+                        placed = { widget = w, x = math.min(free_x, plot_w - size.w) }
+                        above_h = math.max(above_h, size.h)
+                        last_above = key
+                    end
+                end
+                if placed then row.names[#row.names + 1] = placed end
+            end
+        end
+        row.extra = math.max(0, above_h - margin)  -- more height for the names above
+        row.top = self.rows_h
+        self.rows_h = self.rows_h + self.row_h + row.extra
+    end
 end
 
 function HoursBarsChart:getSize()
@@ -433,12 +525,12 @@ function HoursBarsChart:paintTo(bb, x, y)
     local plot_x = x + self.label_w
     local plot_w = self.width - self.label_w - self.value_w
     local top = y + self.head_h
-    local rows_h = #self.rows * self.row_h
+    local rows_h = self.rows_h
 
     -- soft band behind the current hour
-    for i, row in ipairs(self.rows) do
+    for _i, row in ipairs(self.rows) do
         if row.hour == self.current then
-            bb:paintRect(x, top + (i - 1) * self.row_h, self.width, self.row_h, COLOR_SOFT)
+            bb:paintRect(x, top + row.top, self.width, self.row_h + row.extra, COLOR_SOFT)
         end
     end
 
@@ -455,16 +547,15 @@ function HoursBarsChart:paintTo(bb, x, y)
 
     local bar_h = math.floor(self.row_h * 0.62)
     local border = Size.border.thin
-    for i, row in ipairs(self.rows) do
-        local ry = top + (i - 1) * self.row_h
+    for _i, row in ipairs(self.rows) do
+        local ry = top + row.top + row.extra  -- the bar's part of the row, under the names above
         local by = ry + math.floor((self.row_h - bar_h) / 2)
         if self.segments then
             -- the hour as a light track, with each stretch read where it happened inside the hour
             bb:paintRect(plot_x, by, plot_w, bar_h, COLOR_TRACK)
             for _k, seg in ipairs(self.segments[row.hour] or {}) do
-                local sx = plot_x + math.floor(plot_w * seg[1] / 3600)
-                local sw = math.max(3, math.floor(plot_w * (seg[2] - seg[1]) / 3600 + 0.5))
-                sw = math.min(sw, plot_x + plot_w - sx)
+                local sx, sw = segmentSpan(seg, plot_w)
+                sx = plot_x + sx
                 bb:paintRect(sx, by, sw, bar_h, Blitbuffer.COLOR_BLACK)
                 if sw - 2 * border > 0 and bar_h - 2 * border > 0 then
                     bb:paintRect(sx + border, by + border, sw - 2 * border, bar_h - 2 * border, self.fill)
@@ -477,6 +568,11 @@ function HoursBarsChart:paintTo(bb, x, y)
                 bb:paintRect(plot_x, by + border, bw - border, bar_h - 2 * border, self.fill)
             end
         end
+        for _k, name in ipairs(row.names) do
+            local size = name.widget:getSize()
+            local ny = name.inside and (by + math.floor((bar_h - size.h) / 2)) or (by - size.h)
+            name.widget:paintTo(bb, plot_x + name.x, ny)
+        end
         local ls, vs = row.label_widget:getSize(), row.value_widget:getSize()
         row.label_widget:paintTo(bb, x + self.label_w - SPACE.l - ls.w, ry + math.floor((self.row_h - ls.h) / 2))
         row.value_widget:paintTo(bb, x + self.width - vs.w, ry + math.floor((self.row_h - vs.h) / 2))
@@ -487,6 +583,7 @@ function HoursBarsChart:free()
     for _i, row in ipairs(self.rows) do
         row.label_widget:free()
         row.value_widget:free()
+        for _k, name in ipairs(row.names) do name.widget:free() end
     end
     for _k, w in ipairs(self.tick_widgets) do w:free() end
 end

@@ -1560,6 +1560,19 @@ function ShowLongestSessionsWindow.snapshotSession(ui)
     return s
 end
 
+-- A big figure and a smaller label after it, with both texts on the same baseline: aligned by the bottom of their
+-- boxes the smaller one sits lower, so it is raised by the difference of what each has under its baseline.
+-- (a field, not a local: the file is at Lua's limit of 200 top-level locals)
+function ShowLongestSessionsWindow.baselineRow(big, small)
+    local raise = (big:getSize().h - big:getBaseline()) - (small:getSize().h - small:getBaseline())
+    return HorizontalGroup:new{
+        align = "bottom",
+        big,
+        HorizontalSpan:new{ width = SPACE.xl },
+        VerticalGroup:new{ small, VerticalSpan:new{ width = math.max(0, raise) } },
+    }
+end
+
 -- ── Cards ────────────────────────────────────────────────────────────────────
 
 local CARD_PAD = SPACE.xl
@@ -2893,12 +2906,9 @@ local function buildShelfCard(card_w)
     for i, st in ipairs(SHELF_STATUS) do
         cols[i] = { tostring(counts[st[1]]), st[2] }
     end
-    local header = HorizontalGroup:new{
-        align = "bottom",
+    local header = ShowLongestSessionsWindow.baselineRow(
         TextWidget:new{ text = tostring(total), face = getFace(FONT_HERO), bold = true, fgcolor = COLOR_TEXT },
-        HorizontalSpan:new{ width = SPACE.xl },
-        TextWidget:new{ text = _("Books"), face = getFace(FONT_SUBTITLE), bold = true, fgcolor = COLOR_MUTED },
-    }
+        TextWidget:new{ text = _("Books"), face = getFace(FONT_SUBTITLE), bold = true, fgcolor = COLOR_MUTED })
     local row = buildColumns(inner_w, cols, true)
     local vg = VerticalGroup:new{
         align = "center",
@@ -3192,7 +3202,8 @@ local function loadTodayData(day_t)
     local day_end = os.time{ year = t.year, month = t.month, day = t.day + 1, hour = 0, min = 0, sec = 0 }
 
     local rows, err = queryAll(string.format([[
-        SELECT wpm_stat_data.id_book, book.title, wpm_stat_data.start_time, wpm_stat_data.duration
+        SELECT wpm_stat_data.id_book, book.title, wpm_stat_data.start_time, wpm_stat_data.duration,
+               wpm_stat_data.id_device
         FROM wpm_stat_data
         INNER JOIN book ON wpm_stat_data.id_book = book.id
         WHERE wpm_stat_data.start_time + wpm_stat_data.duration > %d AND wpm_stat_data.start_time < %d
@@ -3200,7 +3211,7 @@ local function loadTodayData(day_t)
     ]], day_start, day_end), function(row)
         return {
             book = tonumber(row[1]), title = row[2] or _("Unknown"),
-            start = tonumber(row[3]) or 0, duration = tonumber(row[4]) or 0,
+            start = tonumber(row[3]) or 0, duration = tonumber(row[4]) or 0, device = tonumber(row[5]),
         }
     end)
     if not rows then return nil, err end
@@ -3209,6 +3220,10 @@ local function loadTodayData(day_t)
     local is_today = day_start <= now and now < day_end
     local live = is_today and getLiveSessionRow(rows, now) or nil
     if live then
+        -- not saved yet: this device is taken to be the one that saved the newest session
+        local last = queryAll("SELECT id_device FROM wpm_stat_data ORDER BY rowid DESC LIMIT 1",
+            function(row) return tonumber(row[1]) or false end)
+        live.device = last and last[1] or nil
         rows[#rows + 1] = live
         table.sort(rows, function(x, y) return x.start < y.start end)
     end
@@ -3224,13 +3239,13 @@ local TodayChart = Common.TodayChart
 
 -- A book of the list: its rank in a badge (same look as its chart segments),
 -- the title with a bar (share of the longest book), and its time on the right.
-local function buildTodayBookRow(w_width, book, longest)
+local function buildTodayBookRow(w_width, book, longest, alone)  -- alone: the only book, no number
     local fg, fill, border = todayRankStyle(book.rank)
     local face = getFace(FONT_TEXT)
     local gap = SPACE.xl
     local badge_size = TextWidget:new{ text = "0", face = face, bold = true }:getSize().h + SPACE.m
     local time_w = Screen:scaleBySize(70)
-    local text_w = w_width - badge_size - time_w - 2 * gap
+    local text_w = w_width - time_w - gap - (alone and 0 or badge_size + gap)
     local badge = FrameContainer:new{
         width = badge_size, height = badge_size,
         margin = 0, padding = 0,
@@ -3253,10 +3268,8 @@ local function buildTodayBookRow(w_width, book, longest)
         },
     }
     local row_h = left:getSize().h + SPACE.m
-    return HorizontalGroup:new{
+    local row = HorizontalGroup:new{
         align = "center",
-        CenterContainer:new{ dimen = Geom:new{ w = badge_size, h = row_h }, badge },
-        HorizontalSpan:new{ width = gap },
         LeftContainer:new{ dimen = Geom:new{ w = text_w, h = row_h }, left },
         HorizontalSpan:new{ width = gap },
         RightContainer:new{
@@ -3264,6 +3277,11 @@ local function buildTodayBookRow(w_width, book, longest)
             TextWidget:new{ text = secondsToShortHM(book.seconds), face = face, bold = true },
         },
     }
+    if not alone then
+        table.insert(row, 1, CenterContainer:new{ dimen = Geom:new{ w = badge_size, h = row_h }, badge })
+        table.insert(row, 2, HorizontalSpan:new{ width = gap })
+    end
+    return row
 end
 
 local function buildTodayDayView(w_width, day_t)
@@ -3272,17 +3290,9 @@ local function buildTodayDayView(w_width, day_t)
 
     local function clock(secs) return os.date("%H:%M", data.day_start + secs) end
 
-    -- total of the day, big, and how many books
-    local hero = HorizontalGroup:new{
-        align = "bottom",
-        TextWidget:new{
-            text = secondsToHM(data.total), face = getFace(FONT_HERO), bold = true, fgcolor = COLOR_TEXT,
-        },
-        HorizontalSpan:new{ width = SPACE.xl },
-        TextWidget:new{
-            text = string.format("%d %s", #data.books, #data.books == 1 and _("book") or _("books")),
-            face = getFace(FONT_SUBTITLE), bold = true, fgcolor = COLOR_MUTED,
-        },
+    -- total of the day, big
+    local hero = TextWidget:new{
+        text = secondsToHM(data.total), face = getFace(FONT_HERO), bold = true, fgcolor = COLOR_TEXT,
     }
 
     local stats = buildColumns(w_width, {
@@ -3339,18 +3349,7 @@ local function buildTodayDayView(w_width, day_t)
         stats,
         makeVerticalSpacing(SPACE.xl),
         chart,
-        makeVerticalSpacing(SPACE.xl),
     } do widgets[#widgets + 1] = w end
-    local longest = data.books[1].seconds
-    for i = 1, math.min(#data.books, TODAY_MAX_BOOKS) do
-        if i > 1 then widgets[#widgets + 1] = makeSeparator(w_width) end
-        widgets[#widgets + 1] = buildTodayBookRow(w_width, data.books[i], longest)
-    end
-    if #data.books > TODAY_MAX_BOOKS then
-        widgets[#widgets + 1] = makeVerticalSpacing(SPACE.m)
-        widgets[#widgets + 1] = makeSummaryLine(w_width,
-            string.format("+ %d %s", #data.books - TODAY_MAX_BOOKS, _("more")))
-    end
     return widgets
 end
 
@@ -3422,15 +3421,12 @@ local function buildHoursBarsWidgets(w_width, data, parent)
         sums[p] = sums[p] + data.hours[h]
     end
 
-    local hero = HorizontalGroup:new{
-        align = "bottom",
+    local hero = ShowLongestSessionsWindow.baselineRow(
         TextWidget:new{ text = secondsToHM(data.total), face = getFace(FONT_HERO), bold = true, fgcolor = COLOR_TEXT },
-        HorizontalSpan:new{ width = SPACE.xl },
         TextWidget:new{
             text = string.format("%d %s", data.sessions, data.sessions == 1 and _("session") or _("sessions")),
             face = getFace(FONT_SUBTITLE), bold = true, fgcolor = COLOR_MUTED,
-        },
-    }
+        })
     -- the share of each part of the day (the busiest hour is the longest bar of the chart)
     local cols = {}
     for i, p in ipairs(DAY_PERIODS) do
@@ -3462,6 +3458,22 @@ local function buildHoursBarsWidgets(w_width, data, parent)
     return widgets
 end
 
+-- Names of a device for the stretches of the chart, longest first: "Kobo Libra 2", "Libra 2", "L2"
+-- (a field, not a local: the file is at Lua's limit of 200 top-level locals)
+function ShowLongestSessionsWindow.deviceLabel(id)
+    local full = DEVICE_NAMES[id] or string.format(_("Device %s"), tostring(id))
+    local short = full:gsub("^Kobo ", ""):gsub("^Kindle ", ""):gsub("^Boox ", ""):gsub("^Xiaomi ", "")
+    local code = ""
+    for word in short:gmatch("%S+") do
+        if word:match("^%d") then
+            code = code .. word
+        else
+            code = code .. word:match("^[%z\1-\127\194-\244][\128-\191]*") .. (word:match("%d+") or "")
+        end
+    end
+    return { full, short, code }
+end
+
 -- The widgets of the look "today_hours": the Today view on its side, in green, with the reading of TODAY in each hour
 -- (the session in progress included). The same top as the Today view: the total and the books, and four figures.
 local function buildTodayHoursWidgets(w_width, data, parent)
@@ -3475,17 +3487,29 @@ local function buildTodayHoursWidgets(w_width, data, parent)
         hours[h] = sum
     end
 
-    local hero = HorizontalGroup:new{
-        align = "bottom",
+    -- the whole day on one device: it is named once, next to the total (otherwise the chart names them)
+    local device, several
+    for h = 1, 24 do
+        for _k, seg in ipairs(data.hour_segments[h]) do
+            if seg[3] then
+                if device and seg[3] ~= device then several = true end
+                device = seg[3]
+            end
+        end
+    end
+    local books_text = string.format("%d %s", #data.books, #data.books == 1 and _("book") or _("books"))
+    if device and not several then
+        books_text = books_text .. TITLE_SEPARATOR .. ShowLongestSessionsWindow.deviceLabel(device)[2]
+    end
+
+    local hero = ShowLongestSessionsWindow.baselineRow(
         TextWidget:new{
             text = secondsToHM(data.total), face = getFace(FONT_HERO), bold = true, fgcolor = COLOR_TEXT,
         },
-        HorizontalSpan:new{ width = SPACE.xl },
         TextWidget:new{
-            text = string.format("%d %s", #data.books, #data.books == 1 and _("book") or _("books")),
+            text = books_text,
             face = getFace(FONT_SUBTITLE), bold = true, fgcolor = COLOR_MUTED,
-        },
-    }
+        })
     local stats = buildColumns(w_width, {
         { clock(data.first),                         _("Started") },
         { clock(data.last),                          _("Last read") },
@@ -3499,6 +3523,7 @@ local function buildTodayHoursWidgets(w_width, data, parent)
         current = data.current_hour,
         minutes = true,
         segments = data.hour_segments,
+        device_label = ShowLongestSessionsWindow.deviceLabel,
     }
     local widgets = {
         CenterContainer:new{ dimen = Geom:new{ w = w_width, h = hero:getSize().h }, hero },
@@ -3506,7 +3531,19 @@ local function buildTodayHoursWidgets(w_width, data, parent)
         stats,
         makeVerticalSpacing(SPACE.xl),
     }
-    local max_h = math.floor(sh * 0.5)
+    -- the books of the day under the chart, with the number its stretches show
+    local list = VerticalGroup:new{ align = "left", makeVerticalSpacing(SPACE.l) }
+    local longest = data.books[1].seconds
+    for i = 1, math.min(#data.books, TODAY_MAX_BOOKS) do
+        if i > 1 then list[#list + 1] = makeSeparator(w_width) end
+        list[#list + 1] = buildTodayBookRow(w_width, data.books[i], longest, #data.books == 1)
+    end
+    if #data.books > TODAY_MAX_BOOKS then
+        list[#list + 1] = makeSummaryLine(w_width,
+            string.format("+ %d %s", #data.books - TODAY_MAX_BOOKS, _("more")))
+    end
+    -- the chart takes the height the list leaves (it scrolls when taller)
+    local max_h = math.max(math.floor(sh * 0.25), math.floor(sh * 0.6) - list:getSize().h)
     if chart:getSize().h > max_h then
         widgets[#widgets + 1] = SwipePassthroughScrollable:new{
             dimen = Geom:new{ w = w_width, h = max_h },
@@ -3516,17 +3553,18 @@ local function buildTodayHoursWidgets(w_width, data, parent)
     else
         widgets[#widgets + 1] = chart
     end
+    widgets[#widgets + 1] = list
     return widgets
 end
 
 -- The Today view. It is one window with three looks (parent.today_mode):
+--   "today_hours"  the main look (opens first), on its side, in green: the reading of today in each hour
 --   "today"        the hours of today (the stacked chart)
---   "today_hours"  the same design on its side, in green: the reading of today in each hour
 --   "all_hours"    the same design on its side, in green: the time of ALL the sessions in each hour
--- A tap switches between "today" and "today_hours", a hold between "all_hours" and "today" (see
+-- A tap switches between "today_hours" and "today", a hold between "all_hours" and "today_hours" (see
 -- ShowLongestSessionsWindow).
 local function buildTodayView(w_width, parent)
-    local mode = parent and parent.today_mode or "today"
+    local mode = parent and parent.today_mode or "today_hours"
     local day_t = parent and parent.day_t   -- a day picked in the month view (nil = today)
     if mode == "all_hours" then
         local data, err = loadHourlyData()
@@ -3826,7 +3864,7 @@ local VIEWS = {
     {
         -- not a list: it builds its own widgets (hourly chart of today, or of all the reading: see buildTodayView)
         title = function(win)
-            local mode = win and win.today_mode or "today"
+            local mode = win and win.today_mode or "today_hours"
             if win and win.day_t and mode ~= "all_hours" then
                 local day = os.date("%d %B %Y", win.day_t)
                 return mode == "today_hours" and (day .. TITLE_SEPARATOR .. _("by hour")) or day
@@ -4463,10 +4501,10 @@ end
 function ShowLongestSessionsWindow:onHoldExplain(arg, ges)
     -- the hold that opened this window is still going on: not a hold on it
     if self.ignore_hold then return true end
-    -- a hold on the window of the Today view: the hours of all the reading (and back to today); outside it, nothing
+    -- a hold on the window of the Today view: the hours of all the reading (and back to today by hour); outside it, nothing
     if VIEWS[self.current_view].build == buildTodayView then
         if self:isOnWindow(ges) then
-            self:switchTodayMode(self.today_mode == "all_hours" and "today" or "all_hours")
+            self:switchTodayMode(self.today_mode == "all_hours" and "today_hours" or "all_hours")
         end
         return true
     end
@@ -4617,7 +4655,7 @@ function ShowLongestSessionsWindow:onTapClose(arg, ges)
             end
             if today_view then
                 self:replaceWith{
-                    current_view = today_view, today_mode = "today",
+                    current_view = today_view, today_mode = "today_hours",
                     day_t = os.time{ year = grid.year, month = grid.month, day = day, hour = 12 },
                     -- where a tap outside goes back to: this month (and from it, where the month came from)
                     back = { current_view = self.current_view, month_y = grid.year, month_m = grid.month,
@@ -4683,10 +4721,10 @@ function ShowLongestSessionsWindow:onTapClose(arg, ges)
         self:switchMonthMode(self.month_mode == "books" and "hours" or "books")
         return true
     end
-    -- on the Today view a tap on the window does not close it: it changes between today and the reading of today by
-    -- hour (swipe down or Back close it). A tap outside the window closes it as always.
+    -- on the Today view a tap on the window does not close it: it changes between the reading of today by hour and the
+    -- stacked chart (swipe down or Back close it). A tap outside the window closes it as always.
     if VIEWS[self.current_view].build == buildTodayView and self:isOnWindow(ges) then
-        self:switchTodayMode(self.today_mode == "today_hours" and "today" or "today_hours")
+        self:switchTodayMode((self.today_mode or "today_hours") == "today_hours" and "today" or "today_hours")
         return true
     end
     -- on the summary, a tap on a zone (TBR, MBR, Finished) closes the window and then acts
