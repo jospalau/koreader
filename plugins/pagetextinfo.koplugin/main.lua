@@ -2207,6 +2207,11 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         self:onBottomDoubleTap("left", ges)
         return true
     end
+    if ges and ges.multiswipe_directions == "east west" then
+        -- Session map, opened directly on its chapters view
+        self:onShowSessionBookMap("chapters")
+        return true
+    end
     if ges and ges.multiswipe_directions == "west east" then
         -- Top reading sessions, directly on the Today view (top_reading_sessions.lua)
         self:onShowTodayReading()

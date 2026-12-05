@@ -1190,7 +1190,9 @@ function MonthGrid:paintTo(bb, x, y)
             bb:paintRoundedRect(cx, cy, size, size, monthCellColor(cell.level), radius)
         end
         local ws = cell.widget:getSize()
-        cell.widget:paintTo(bb, cx + math.floor((size - ws.w) / 2), cy + math.floor((size - ws.h) / 2))
+        -- centered by the digits themselves, not by the line box of the font
+        cell.widget:paintTo(bb, cx + math.floor((size - ws.w) / 2),
+            cy + math.floor(size / 2 - Common.digitsMiddle(cell.widget) + 0.5))
     end
 
     paintHeatLegend(bb, x + self.width, grid_y + self.rows * self.cell + self.legend_gap,
@@ -4496,6 +4498,19 @@ local function buildReadingExplainItems()
     return items
 end
 
+-- Hold on the calendar of the month (Reading Days): the reading heatmap card (reading_common.lua), over this
+-- window. A tap on a month of the heatmap shows that month here.
+-- (a field, not a local: the file is at Lua's limit of 200 top-level locals)
+function ShowLongestSessionsWindow.showCalendarHeatmap(win)
+    local ok, err = pcall(Common.showHeatmap, function(year, month)
+        win:replaceWith{ current_view = win.current_view, month_y = year, month_m = month, back = win.back }
+    end)
+    if not ok then
+        logger.warn("longest sessions: could not show the heatmap:", err)
+        UIManager:show(InfoMessage:new{ text = "Heatmap error:\n" .. tostring(err):sub(1, 600) })
+    end
+end
+
 -- Hold on the right card of the book card (bottom right of the summary): a window explaining its four figures.
 -- A hold anywhere else on this window is swallowed, so it never reaches the reader underneath.
 function ShowLongestSessionsWindow:onHoldExplain(arg, ges)
@@ -4506,6 +4521,11 @@ function ShowLongestSessionsWindow:onHoldExplain(arg, ges)
         if self:isOnWindow(ges) then
             self:switchTodayMode(self.today_mode == "all_hours" and "today_hours" or "all_hours")
         end
+        return true
+    end
+    -- a hold on the window of the calendar: the heatmap
+    if VIEWS[self.current_view].build == buildMonthView then
+        if self:isOnWindow(ges) then ShowLongestSessionsWindow.showCalendarHeatmap(self) end
         return true
     end
     if VIEWS[self.current_view].build ~= buildSummaryView or not (ges and ges.pos) then
@@ -4561,8 +4581,8 @@ function ShowLongestSessionsWindow:onHoldReleaseExplain(arg, ges)
         self.ignore_hold = nil
         return true
     end
-    -- on the Today view only the hold changes the look (its release must not change it again)
-    if VIEWS[self.current_view].build == buildTodayView then
+    -- on the Today view and the calendar only the hold acts (its release must not do it again)
+    if VIEWS[self.current_view].build == buildTodayView or VIEWS[self.current_view].build == buildMonthView then
         return true
     end
     return self:onHoldExplain(arg, ges)
