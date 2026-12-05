@@ -232,13 +232,19 @@ function ReaderStatus:markBook(mark_read)
     self.ui.doc_settings:flush()
 
     local Repo = require("lib/bookshelf_book_repository")
-    if Repo.invalidateProgressCache then Repo.invalidateProgressCache() end
-    if Repo.invalidateBookCache then Repo.invalidateBookCache("StatusChanged") end
+    -- The same steps as a status change made from Bookshelf itself (the Edit tab of the book popup)
+    if Repo.invalidateLightMeta then Repo.invalidateLightMeta() end -- the records the shelves are built from
+    -- with the file, so what Bookshelf keeps for this book is dropped too
+    if Repo.invalidateProgressCache then Repo.invalidateProgressCache(self.document.file) end
+    if Repo.invalidateBookCache then Repo.invalidateBookCache("edit-status") end
+    if BookList.resetBookInfoCache then BookList.resetBookInfoCache(self.document.file) end
     local FileManager = require("apps/filemanager/filemanager")
     local bs = self.ui.bookshelf
         or (FileManager.instance and FileManager.instance.bookshelf)
 
-    if bs and bs.refreshLiveShelves then bs:markMetadataDirty() end
+    -- Bookshelf's own refresh: drops the lists the shelf keeps (_spine_fetch_cache) and its caches, then rebuilds
+    -- the shelves (now if it is showing, else on the way back to it), so the book shows up in Finished at once
+    if bs and bs.onBookshelfRefresh then bs:onBookshelfRefresh() end
 end
 
 local end_actions = {
