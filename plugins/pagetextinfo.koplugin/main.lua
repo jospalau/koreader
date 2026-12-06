@@ -2836,7 +2836,17 @@ function PageTextInfo:getPictureBottomMargin()
     end
     if custombg.getCurrentDocBg then
         local ok, bg = pcall(custombg.getCurrentDocBg, custombg)
-        if ok and bg ~= nil then return PageTextInfo.picture_bottom_margin end
+        if ok and bg ~= nil then
+            -- Strip background: the margin is measured from the real height of the strip (like the hero), so the text ends
+            -- just above it on any screen. Backgrounds that are not a bottom strip keep the fixed margin.
+            if custombg.getBackgroundBottomPx then
+                local ok_px, px = pcall(custombg.getBackgroundBottomPx, custombg)
+                if ok_px and px and px > 0 then
+                    return self:pxToBottomMargin(px) + PageTextInfo.picture_bottom_air
+                end
+            end
+            return PageTextInfo.picture_bottom_margin
+        end
     end
     return nil
 end

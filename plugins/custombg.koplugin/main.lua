@@ -943,6 +943,67 @@ function CustomBg:getCurrentDocBg()
     end
 end
 
+-- Height in pixels (screen scale) of the picture a strip background paints at the bottom of the screen, or nil when the
+-- background is not a bottom strip (frame, texture, full page picture, nothing at the bottom).
+-- It counts the rows with real ink from the bottom edge upwards (up to the first nearly empty row): the height of a strip, or
+-- the thickness of the bottom border of a frame. A fade to white at the top of the strip counts only while it is visible. Used by pagetextinfo for the bottom margin.
+-- The result is remembered per image (and screen size): the scan is done once.
+local BG_STRIP_INK = 245        -- gray below this is ink (the white paper and the faintest fade are not)
+local BG_STRIP_MIN_FRAC = 0.02  -- a row is ink when at least this fraction of its width is ink
+local BG_STRIP_MAX_FRAC = 0.40  -- taller than this fraction of the screen: not a strip
+
+function CustomBg:getBackgroundBottomPx()
+    if self:getBottomMode() then return nil end
+    local name = self:getCurrentDocBg()
+    if not name then return nil end
+    local path = self:getCurrentImageCache()[name]
+    if not path then return nil end
+    local W, H = Screen:getWidth(), Screen:getHeight()
+    self._strip_px = self._strip_px or {}
+    local key = path .. "|" .. srcStamp(path) .. "|" .. W .. "x" .. H
+    local cached = self._strip_px[key]
+    if cached ~= nil then return cached or nil end
+    local px = false
+    local ok, err = pcall(function()
+        local scaled = getScaledPath(path)
+        if not scaled then return end
+        local RenderImage = require("ui/renderimage")
+        local src = RenderImage:renderImageFile(scaled, false, nil, nil)
+        if not src then return end
+        if src:getWidth() ~= W or src:getHeight() ~= H then
+            local sc = RenderImage:scaleBlitBuffer(src, W, H, true)
+            src:free()
+            src = sc
+            if not src then return end
+        end
+        local gray = Blitbuffer.new(W, H, Blitbuffer.TYPE_BB8)
+        gray:fill(Blitbuffer.COLOR_WHITE)
+        gray:blitFrom(src, 0, 0, 0, 0, W, H)
+        src:free()
+        local gp = ffi.cast("uint8_t*", gray.data)
+        local stride = tonumber(gray.stride)
+        local need = math.max(1, math.floor((W / 3) * BG_STRIP_MIN_FRAC))
+        -- from the bottom edge upwards while the rows have ink: the height of the strip, or the thickness of the bottom
+        -- border of a frame (the first nearly empty row ends it)
+        local h = 0
+        for y = H - 1, 0, -1 do
+            local row = y * stride
+            local n = 0
+            for x = 0, W - 1, 3 do
+                if gp[row + x] < BG_STRIP_INK then n = n + 1 end
+            end
+            if n < need then break end
+            h = h + 1
+        end
+        gray:free()
+        if h == 0 then return end
+        if h <= H * BG_STRIP_MAX_FRAC then px = h end
+    end)
+    if not ok then logger.warn("CustomBg: strip height not measured:", err) end
+    self._strip_px[key] = px
+    return px or nil
+end
+
 -- Random background (used when the book follows the global background but no global image is selected).
 -- Chosen once per session and per day/night mode, so it does not change on every repaint.
 function CustomBg:getRandomBg()
