@@ -845,6 +845,22 @@ local function loadImageList(folder, scene_mode)
     return images
 end
 
+-- Second folder with backgrounds: <koreader>/settings/custombg/ (survives plugin updates). Created when missing.
+-- Its images are added to the ones of the plugin's own folder; with the same name the one in settings wins.
+local function getSettingsBackgroundsFolder()
+    local dir = DataStorage:getSettingsDir() .. "/custombg/"
+    local attr = lfs.attributes(dir)
+    if not attr then pcall(function() lfs.mkdir(dir) end) end
+    return dir
+end
+
+local function loadAllImages(scene_mode)
+    local images = loadImageList(getBackgroundsFolder(), scene_mode)
+    local extra = loadImageList(getSettingsBackgroundsFolder(), scene_mode)
+    for name, path in pairs(extra) do images[name] = path end
+    return images
+end
+
 -- Backgrounds are listed in the order of their numeric filename prefix (01_..., 02_..., 10_...),
 -- compared as NUMBERS (so 2 comes before 10 even without zero padding), and then alphabetically (case-insensitive).
 -- Names without a numeric prefix go after the numbered ones, also in alphabetical order.
@@ -1019,19 +1035,16 @@ end
 
 -- ===== Global default background operations (stored separately per scene) =====
 function CustomBg:setGlobalDefaultBg(name)
-    local scene = self:getSceneMode()
-    local key = scene == SCENE_NIGHT and GLOBAL_DEFAULT_BG_NIGHT_KEY or GLOBAL_DEFAULT_BG_DAY_KEY
-    CFG:saveSetting(key, name)
+    -- one choice for day and night (the same images are used, night shows their negative)
+    CFG:saveSetting(GLOBAL_DEFAULT_BG_DAY_KEY, name)
+    CFG:saveSetting(GLOBAL_DEFAULT_BG_NIGHT_KEY, name)
     pcall(function() CFG:flush() end)   -- do not wait for a clean exit to persist it
 end
 
 function CustomBg:getGlobalDefaultBg()
-    local scene = self:getSceneMode()
-    local key = scene == SCENE_NIGHT and GLOBAL_DEFAULT_BG_NIGHT_KEY or GLOBAL_DEFAULT_BG_DAY_KEY
-    local val = CFG:readSetting(key)
-    if (val == nil or val == "") and scene == SCENE_NIGHT then
-        val = CFG:readSetting(GLOBAL_DEFAULT_BG_DAY_KEY)   -- night follows the day one when it has none (same name, see the image cache)
-    end
+    -- the day choice rules in both scenes (an old, different night choice must not stay)
+    local val = CFG:readSetting(GLOBAL_DEFAULT_BG_DAY_KEY)
+    if val == nil or val == "" then val = CFG:readSetting(GLOBAL_DEFAULT_BG_NIGHT_KEY) end
     if val == nil then
         -- Legacy single global-default key compatibility (migration): old settings still apply after upgrading
         val = CFG:readSetting(GLOBAL_DEFAULT_BG_KEY)
@@ -1137,11 +1150,10 @@ end
 function CustomBg:switchScene(new_scene)
     if new_scene == self:getSceneMode() then return end
     CFG:saveSetting(BG_SCENE_KEY, new_scene)
-    local folder = getBackgroundsFolder()
     if new_scene == SCENE_DAY then
-        self.cache_day = loadImageList(folder, SCENE_DAY)
+        self.cache_day = loadAllImages(SCENE_DAY)
     else
-        self.cache_night = loadImageList(folder, SCENE_NIGHT)
+        self.cache_night = loadAllImages(SCENE_NIGHT)
     end
     -- Reload the current document setting or global default
     self:loadBackgroundByName(nil)
@@ -1151,9 +1163,8 @@ function CustomBg:refreshImageCache()
     if self.scanning then return end
     self.scanning = true
     UIManager:nextTick(function()
-        local folder = getBackgroundsFolder()
-        self.cache_day = loadImageList(folder, SCENE_DAY)
-        self.cache_night = loadImageList(folder, SCENE_NIGHT)
+        self.cache_day = loadAllImages(SCENE_DAY)
+        self.cache_night = loadAllImages(SCENE_NIGHT)
         self.scanning = false
     end)
 end
@@ -3630,9 +3641,8 @@ function CustomBg:init()
     -- the flag also expires by itself so a later, explicit full refresh is never touched.
     self._open_pending = true
     UIManager:scheduleIn(5, function() self._open_pending = nil end)
-    local folder = getBackgroundsFolder()
-    self.cache_day = loadImageList(folder, SCENE_DAY)
-    self.cache_night = loadImageList(folder, SCENE_NIGHT)
+    self.cache_day = loadAllImages(SCENE_DAY)
+    self.cache_night = loadAllImages(SCENE_NIGHT)
     self:hookReaderRolling()
     self:hookScreenRotation()
     self:hookSleepScreen()
@@ -4422,7 +4432,7 @@ function CustomBg:addToMainMenu(menu_items)
                         keep_menu_open = true,
                         callback = function()
                             UIManager:show(InfoMessage:new{
-                                text = _("Background images folder:\n") .. bg_path.."\nNight mode only loads images whose filename ends with -night; day mode excludes images ending with -night",
+                                text = _("Background images folders:\n") .. bg_path .. "\n" .. getSettingsBackgroundsFolder() .. "\n(the second one is kept when the plugin is updated; with the same name it wins)",
                             })
                         end,
                     })
