@@ -654,6 +654,8 @@ function CustomBg:_setOverlay(source_path)
     local multiply = CFG:readSetting(OVERLAY_BLEND_KEY) ~= "cover"
     self._overlay_multiply = multiply
     self._overlay_color = overlayIsColor()
+    -- A "-night" image is made as the picture to be SHOWN at night (already negative): it is painted as it is, not negated again
+    self._overlay_night_file = false
     -- (colour pieces keep their RGB and are multiplied per channel while painting, see _paintOverlay)
     for _, pc in ipairs((multiply and not self._overlay_color) and pieces or {}) do
         local pb = pc.bb
@@ -682,11 +684,27 @@ function CustomBg:_multiplyColorPiece(bb, p, dx, dy)
     local sstride = tonumber(p.bb.stride)
     local bw, bh = bb:getWidth(), bb:getHeight()
     local direct = bb:getType() == Blitbuffer.TYPE_BBRGB32 and bb:getRotation() == 0 and bb:getInverse() == 0
+    local inv_direct = bb:getType() == Blitbuffer.TYPE_BBRGB32 and bb:getRotation() == 0 and bb:getInverse() == 1
     local dst, dstride
-    if direct then
+    local stored_negative = false
+    if direct or inv_direct then
         dst = ffi.cast("uint8_t*", bb.data)
         dstride = tonumber(bb.stride)
     end
+    if inv_direct then
+        -- measured polarity of the stored page (see _paintBottomColor): dark background = stored as the negative
+        local samples = {}
+        for iy = 0, 7 do
+            for ix = 0, 7 do
+                local sy2 = math.min(bh - 1, math.max(0, dy + math.floor((iy + 0.5) * p.h / 8)))
+                local sx2 = math.min(bw - 1, math.max(0, dx + math.floor((ix + 0.5) * p.w / 8)))
+                samples[#samples + 1] = dst[sy2 * dstride + sx2 * 4 + 1]
+            end
+        end
+        table.sort(samples)
+        stored_negative = samples[32] < 128
+    end
+    local night_file = self._overlay_night_file
     for y = 0, p.h - 1 do
         local py = dy + y
         if py >= 0 and py < bh then
@@ -696,7 +714,19 @@ function CustomBg:_multiplyColorPiece(bb, p, dx, dy)
                 local so = srow + 4 * x
                 if src[so + 3] ~= 0 and px >= 0 and px < bw then
                     local r, g, b = src[so], src[so + 1], src[so + 2]
-                    if direct then
+                    if night_file and not direct then r, g, b = 255 - r, 255 - g, 255 - b end   -- "-night": shown as it is
+                    if inv_direct then
+                        local o = py * dstride + px * 4
+                        if stored_negative then
+                            dst[o] = 255 - math.floor((255 - dst[o]) * r / 255)
+                            dst[o + 1] = 255 - math.floor((255 - dst[o + 1]) * g / 255)
+                            dst[o + 2] = 255 - math.floor((255 - dst[o + 2]) * b / 255)
+                        else
+                            dst[o] = math.floor(dst[o] * r / 255)
+                            dst[o + 1] = math.floor(dst[o + 1] * g / 255)
+                            dst[o + 2] = math.floor(dst[o + 2] * b / 255)
+                        end
+                    elseif direct then
                         local o = py * dstride + px * 4
                         dst[o] = math.floor(dst[o] * r / 255)
                         dst[o + 1] = math.floor(dst[o + 1] * g / 255)
@@ -713,8 +743,8 @@ function CustomBg:_multiplyColorPiece(bb, p, dx, dy)
 end
 
 -- Gray pieces ("multiply" layer: gray 0, alpha = 255 - gray) on the INVERTED screen buffer of the night mode (the blit
--- functions do not show them there): direct memory access, the stored values are the inverted ones, so
--- stored = 255 - (255 - stored) * gray / 255. Unrotated RGB32 or 8 bit screen buffers only.
+-- functions do not show them there): direct memory access. The buffer holds the page as in day mode (the display shows
+-- its negative), so stored = stored * gray / 255, as in day mode. Unrotated RGB32 or 8 bit screen buffers only.
 function CustomBg:_multiplyGrayPieceInverse(bb, p, dx, dy)
     local t = bb:getType()
     local bpp = (t == Blitbuffer.TYPE_BBRGB32 and 4) or (t == Blitbuffer.TYPE_BB8 and 1) or nil
@@ -725,6 +755,18 @@ function CustomBg:_multiplyGrayPieceInverse(bb, p, dx, dy)
     local sstride = tonumber(p.bb.stride)
     local bw, bh = bb:getWidth(), bb:getHeight()
     local nch = (bpp == 4) and 3 or 1
+    -- Polarity of what is stored (measured, see _paintBottomColor): in the night mode of the emulator the page is stored
+    -- already as its negative (dark background), so the piece is multiplied in the negative: 255 - (255 - stored) * gray / 255
+    local samples = {}
+    for iy = 0, 7 do
+        for ix = 0, 7 do
+            local py = math.min(bh - 1, math.max(0, dy + math.floor((iy + 0.5) * p.h / 8)))
+            local px = math.min(bw - 1, math.max(0, dx + math.floor((ix + 0.5) * p.w / 8)))
+            samples[#samples + 1] = dst[py * dstride + px * bpp]
+        end
+    end
+    table.sort(samples)
+    local stored_negative = samples[32] < 128
     for y = 0, p.h - 1 do
         local py = dy + y
         if py >= 0 and py < bh then
@@ -732,10 +774,14 @@ function CustomBg:_multiplyGrayPieceInverse(bb, p, dx, dy)
                 local a = src[y * sstride + 2 * xx + 1]
                 local px = dx + xx
                 if a ~= 0 and px >= 0 and px < bw then
-                    local g = 255 - a
+                    local g = self._overlay_night_file and a or (255 - a)   -- "-night" files: shown as they are
                     local o = py * dstride + px * bpp
                     for c = 0, nch - 1 do
-                        dst[o + c] = 255 - math.floor((255 - dst[o + c]) * g / 255)
+                        if stored_negative then
+                            dst[o + c] = 255 - math.floor((255 - dst[o + c]) * g / 255)
+                        else
+                            dst[o + c] = math.floor(dst[o + c] * g / 255)
+                        end
                     end
                 end
             end
@@ -829,8 +875,9 @@ function CustomBg:sortBgNameList(names, scene, used_time)
 end
 
 function CustomBg:getCurrentImageCache()
-    local scene = self:getSceneMode()
-    return scene == SCENE_DAY and (self.cache_day or {}) or (self.cache_night or {})
+    -- The "-night" images are not used any more: the same (normal) images are shown day and night, and in night mode the
+    -- screen shows their negative, like the text of the page.
+    return self.cache_day or {}
 end
 
 function CustomBg:getUsageKey(name)
@@ -861,6 +908,9 @@ end
 
 -- Get the background used by the current document (document setting first; if unset, the global default; if there is no global default, nil)
 function CustomBg:getCurrentDocBg()
+    -- A bottom picture (hero / cover text) and a background exclude each other, in day AND in night mode: the choice of the
+    -- other scene (made earlier) must not bring a background back when the night mode is switched
+    if self:getBottomMode() then return nil end
     local val = self:readBgChoice()
     if val == nil then
         -- No choice stored yet: background OFF (it is only shown after the toggle is turned on)
@@ -900,8 +950,9 @@ end
 
 -- Save the document background setting; name=nil clears it (follow global), name="" means no background
 function CustomBg:saveDocBg(name)
-    local key = self:getSceneMode() == SCENE_DAY and DOC_BG_DAY or DOC_BG_NIGHT
-    CFG:saveSetting(key, name)   -- nil clears it
+    -- day and night share the choice (the night mode shows the "-night" image, or the negative of the day one)
+    CFG:saveSetting(DOC_BG_DAY, name)   -- nil clears it
+    CFG:saveSetting(DOC_BG_NIGHT, name)
     pcall(function() CFG:flush() end)
 end
 
@@ -933,8 +984,15 @@ end
 
 -- Current background choice (day or night): nil = off, "" = explicitly none, "@global" = global image, or an image name
 function CustomBg:readBgChoice()
-    local key = self:getSceneMode() == SCENE_DAY and DOC_BG_DAY or DOC_BG_NIGHT
-    return CFG:readSetting(key)
+    if self:getSceneMode() == SCENE_DAY then return CFG:readSetting(DOC_BG_DAY) end
+    -- Night: it follows the day choice when it has none of its own (an old "no background" left by a bottom picture
+    -- must not keep the background off at night; the choice is saved for both scenes, see saveDocBg)
+    local v = CFG:readSetting(DOC_BG_NIGHT)
+    if v == nil or v == DOC_BG_NONE then
+        local d = CFG:readSetting(DOC_BG_DAY)
+        if d ~= nil and d ~= DOC_BG_NONE then return d end
+    end
+    return v
 end
 
 -- One-time migration of OLD per-book values found in the sidecar:
@@ -971,6 +1029,9 @@ function CustomBg:getGlobalDefaultBg()
     local scene = self:getSceneMode()
     local key = scene == SCENE_NIGHT and GLOBAL_DEFAULT_BG_NIGHT_KEY or GLOBAL_DEFAULT_BG_DAY_KEY
     local val = CFG:readSetting(key)
+    if (val == nil or val == "") and scene == SCENE_NIGHT then
+        val = CFG:readSetting(GLOBAL_DEFAULT_BG_DAY_KEY)   -- night follows the day one when it has none (same name, see the image cache)
+    end
     if val == nil then
         -- Legacy single global-default key compatibility (migration): old settings still apply after upgrading
         val = CFG:readSetting(GLOBAL_DEFAULT_BG_KEY)
@@ -2504,6 +2565,9 @@ function CustomBg:setBottomMode(mode)
         if self:getCurrentDocBg() then
             self:applyBackground(DOC_BG_NONE)
         end
+        -- also the background chosen for the other scene (day / night): it is turned off too
+        CFG:saveSetting(DOC_BG_DAY, DOC_BG_NONE)
+        CFG:saveSetting(DOC_BG_NIGHT, DOC_BG_NONE)
         CFG:saveSetting(BOTTOM_MODE_KEY, mode)
         CFG:saveSetting(TOGGLE_KIND_KEY, mode)                -- the toggle gesture now brings this picture back
     else
@@ -2566,24 +2630,45 @@ function CustomBg:_paintBottomColor(bb, img, dx, dy)
     local rw, rh = x1 - x0, y1 - y0
     local sx, sy = x0 - dx, y0 - dy
     if bb:getInverse() == 1 then
-        -- Night mode without hardware inversion (emulator, ...): the screen buffer stores the INVERTED values (what is
-        -- shown = what is stored). The page is logically "page * picture / 255", so what is stored must be
-        -- 255 - (255 - stored) * picture / 255: the same picture as in day mode, inverted, like the text of the page.
+        -- Night mode (the buffer has the inverse flag): KOReader paints everything as in day mode, in this buffer, and the
+        -- screen shows its negative when it is displayed (probe: paintRect stores the colour as it is on an inverted
+        -- buffer). So the picture is multiplied with the page exactly as in day mode, on the stored values; the display
+        -- turns it into the negative, like the text of the page. (The previous formula inverted twice: with a white page
+        -- the picture did not change anything and it disappeared.)
         -- Direct memory access, so only for an unrotated buffer.
         if bb:getRotation() ~= 0 then error("inverted and rotated screen buffer") end
         local dst = ffi.cast("uint8_t*", bb.data)
         local dstride = tonumber(bb.stride)
         local src = ffi.cast("uint8_t*", img.data)
         local sstride = tonumber(img.stride)
+        -- Polarity of what is stored: the page is mostly background, so the median of a grid of samples tells whether the
+        -- stored page is "day-look" (light background, the display negates it) or already the negative (dark background).
+        local samples = {}
+        for iy = 0, 7 do
+            for ix = 0, 7 do
+                local py = y0 + math.floor((iy + 0.5) * rh / 8)
+                local px = x0 + math.floor((ix + 0.5) * rw / 8)
+                samples[#samples + 1] = dst[py * dstride + px * 4 + 1]
+            end
+        end
+        table.sort(samples)
+        local median = samples[32]
+        local stored_negative = median < 128
         for y = 0, rh - 1 do
             local so = (sy + y) * sstride + sx * 4
             local d = (y0 + y) * dstride + x0 * 4
             for _ = 0, rw - 1 do
                 local r, g, b = src[so], src[so + 1], src[so + 2]
                 if r ~= 255 or g ~= 255 or b ~= 255 then
-                    dst[d] = 255 - math.floor((255 - dst[d]) * r / 255)
-                    dst[d + 1] = 255 - math.floor((255 - dst[d + 1]) * g / 255)
-                    dst[d + 2] = 255 - math.floor((255 - dst[d + 2]) * b / 255)
+                    if stored_negative then
+                        dst[d] = 255 - math.floor((255 - dst[d]) * r / 255)
+                        dst[d + 1] = 255 - math.floor((255 - dst[d + 1]) * g / 255)
+                        dst[d + 2] = 255 - math.floor((255 - dst[d + 2]) * b / 255)
+                    else
+                        dst[d] = math.floor(dst[d] * r / 255)
+                        dst[d + 1] = math.floor(dst[d + 1] * g / 255)
+                        dst[d + 2] = math.floor(dst[d + 2] * b / 255)
+                    end
                 end
                 so = so + 4
                 d = d + 4
