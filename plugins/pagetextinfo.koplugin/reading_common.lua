@@ -20,12 +20,105 @@ local Common = {}
 
 local COLOR_TEXT = Blitbuffer.COLOR_BLACK
 local COLOR_MUTED = Blitbuffer.Color8(110)  -- secondary text
-local COLOR_ACCENT = Blitbuffer.Color8(30)  -- highlighted bars and dots
-local COLOR_BAR = Blitbuffer.Color8(150)    -- regular bars and card borders
+-- Colour screen: dark green for what is highlighted, mid green for the regular bars (grays otherwise)
+local HAS_COLOR = false
+pcall(function()
+    HAS_COLOR = (Screen.isColorEnabled and Screen:isColorEnabled()) or Device:hasColorScreen() or false
+end)
+local COLOR_ACCENT = HAS_COLOR and Blitbuffer.ColorRGB32(0x1B, 0x6B, 0x32, 0xFF) or Blitbuffer.Color8(30)  -- highlighted bars and dots
+local COLOR_BAR = HAS_COLOR and Blitbuffer.ColorRGB32(0x7B, 0xC4, 0x7F, 0xFF) or Blitbuffer.Color8(150)    -- regular bars and card borders
 local COLOR_TRACK = Blitbuffer.Color8(225)  -- grid lines, separators and empty tracks
 local COLOR_SOFT = Blitbuffer.Color8(238)   -- card background and empty heatmap cells
 Common.COLOR_MUTED, Common.COLOR_ACCENT, Common.COLOR_BAR = COLOR_MUTED, COLOR_ACCENT, COLOR_BAR
 Common.COLOR_TRACK, Common.COLOR_SOFT = COLOR_TRACK, COLOR_SOFT
+
+-- ── Colour ramp (colour screens with color rendering on) ─────────────────────
+-- One green ramp; in night mode it is shown inverted, like the text.
+local logged_color
+local function colorOn()
+    local on = Screen.isColorEnabled and Screen:isColorEnabled() or false
+    if logged_color ~= on then
+        logged_color = on
+        require("logger").warn("reading_common: colour =", on, "night =", Screen.night_mode)
+    end
+    return on
+end
+Common.colorOn = colorOn
+
+-- Blitbuffer:paintRect() / paintRoundedRect() fill a colour screen's colours as grays (only the soft edges of a rounded
+-- square kept their colour: those go through setPixel). Every fill of these views goes through Common.rect() and
+-- Common.roundedRect(): a colour (RGB32) is filled pixel by pixel with setPixel, which keeps it (and the night mode
+-- inversion); grays and everything else go to the normal functions.
+local function slowSetter(bb, x, y, c) return bb:setPixel(x, y, c) end
+local function isRGB(c)
+    if not c then return false end
+    local ok, r = pcall(function() return c.r end)
+    return ok and r ~= nil
+end
+
+-- A colour as the gray it is on a black and white screen
+local function toGray(c)
+    return Blitbuffer.Color8(math.floor(0.299 * c.r + 0.587 * c.g + 0.114 * c.b + 0.5))
+end
+
+function Common.rect(bb, x, y, w, h, color, setter)
+    if setter == nil and isRGB(color) then
+        -- color rendering off (or a black and white screen): the same, in gray
+        if not (Screen.isColorEnabled and Screen:isColorEnabled()) then
+            return bb:paintRect(x, y, w, h, toGray(color))
+        end
+        return Blitbuffer.paintRectColor(bb, x, y, w, h, color)
+    end
+    return bb:paintRect(x, y, w, h, color, setter)
+end
+
+-- (kept on the Blitbuffer table so it is the same function for every file)
+function Blitbuffer.paintRectColor(bb, x, y, w, h, color)
+    if w <= 0 or h <= 0 then return end
+    return bb:paintRect(x, y, w, h, color, slowSetter)
+end
+
+function Common.roundedRect(bb, x, y, w, h, color, radius)
+    radius = radius or 0
+    if isRGB(color) and not (Screen.isColorEnabled and Screen:isColorEnabled()) then
+        color = toGray(color)
+    end
+    if isRGB(color) and radius > 0 then
+        local r = math.min(radius, math.floor(math.min(w, h) / 2))
+        for i = 0, r - 1 do
+            local d = r - i - 0.5
+            local inset = r - math.floor(math.sqrt(math.max(0, r * r - d * d)) + 0.5)
+            Common.rect(bb, x + inset, y + i, w - 2 * inset, 1, color)
+            Common.rect(bb, x + inset, y + h - 1 - i, w - 2 * inset, 1, color)
+        end
+        if h - 2 * r > 0 then Common.rect(bb, x, y + r, w, h - 2 * r, color) end
+        return
+    end
+    if bb.paintRoundedRect and radius > 0 then
+        return bb:paintRoundedRect(x, y, w, h, color, radius)
+    end
+    return bb:paintRect(x, y, w, h, color)
+end
+
+local function hexRGB(h)
+    return math.floor(h / 65536) % 256, math.floor(h / 256) % 256, h % 256
+end
+
+-- Colour to paint so that r, g, b is what is shown on the screen
+local function shownColor(r, g, b)
+    -- Night mode: nothing to do, the buffer shows the negative of what is painted (as with the text)
+    return Blitbuffer.ColorRGB32(r, g, b, 0xFF)
+end
+Common.shownColor = shownColor
+
+local DAY_LEVELS = { 0xB7E0B0, 0x7BC47F, 0x3A9A4D, 0x1B6B32 }
+local DAY_TONE = { 0xC8E6C9, 0x1B5E20 }    -- slowest -> fastest
+
+local function lerpHex(a, b, t)
+    local ar, ag, ab = hexRGB(a)
+    local br, bg, bb = hexRGB(b)
+    return math.floor(ar + (br - ar) * t + 0.5), math.floor(ag + (bg - ag) * t + 0.5), math.floor(ab + (bb - ab) * t + 0.5)
+end
 
 local FONT_CAPTION = 13
 
@@ -89,15 +182,15 @@ end
 
 -- A day still to come: only an outline
 function Common.paintFutureCell(bb, x, y, size, radius)
-    bb:paintRoundedRect(x, y, size, size, COLOR_TRACK, radius)
-    bb:paintRoundedRect(x + Size.border.thin, y + Size.border.thin, size - 2 * Size.border.thin,
+    Common.roundedRect(bb, x, y, size, size, COLOR_TRACK, radius)
+    Common.roundedRect(bb, x + Size.border.thin, y + Size.border.thin, size - 2 * Size.border.thin,
         size - 2 * Size.border.thin, Blitbuffer.COLOR_WHITE, math.max(0, radius - Size.border.thin))
 end
 
 -- Today: a ring around the color of the day
 function Common.paintRingedCell(bb, x, y, size, radius, ring, ring_color, fill)
-    bb:paintRoundedRect(x, y, size, size, ring_color, radius)
-    bb:paintRoundedRect(x + ring, y + ring, size - 2 * ring, size - 2 * ring, fill, math.max(0, radius - ring))
+    Common.roundedRect(bb, x, y, size, size, ring_color, radius)
+    Common.roundedRect(bb, x + ring, y + ring, size - 2 * ring, size - 2 * ring, fill, math.max(0, radius - ring))
 end
 
 -- ── One day ──────────────────────────────────────────────────────────────────
@@ -294,7 +387,7 @@ function TodayChart:paintTo(bb, x, y)
     -- grid: 0, half and full scale, with their labels
     for i = 0, 2 do
         local gy = base - math.floor(plot_h * i / 2)
-        bb:paintRect(plot_x, gy, plot_w, Size.line.thin, i == 0 and COLOR_BAR or COLOR_TRACK)
+        Common.rect(bb, plot_x, gy, plot_w, Size.line.thin, i == 0 and COLOR_BAR or COLOR_TRACK)
         local tw = self.tick_widgets[i + 1]
         local ts = tw:getSize()
         tw:paintTo(bb, plot_x - SPACE.l - ts.w, gy - math.floor(ts.h / 2))
@@ -305,7 +398,7 @@ function TodayChart:paintTo(bb, x, y)
         local bx = cx - math.floor(bar_w / 2)
         if h == self.current then
             -- soft column behind the current hour
-            bb:paintRect(plot_x + math.floor((h - 1) * slot), plot_top - SPACE.s,
+            Common.rect(bb, plot_x + math.floor((h - 1) * slot), plot_top - SPACE.s,
                 math.ceil(slot), plot_h + SPACE.s, COLOR_SOFT)
         end
         local cursor = base
@@ -316,9 +409,9 @@ function TodayChart:paintTo(bb, x, y)
                 local _fg, fill, border = Common.rankStyle(rank)
                 local sy = cursor - sh
                 local b = math.min(border, math.floor(bar_w / 2), math.floor(sh / 2))
-                bb:paintRect(bx, sy, bar_w, sh, Blitbuffer.COLOR_BLACK)
+                Common.rect(bb, bx, sy, bar_w, sh, Blitbuffer.COLOR_BLACK)
                 if b > 0 and sh - 2 * b > 0 then
-                    bb:paintRect(bx + b, sy + b, bar_w - 2 * b, sh - 2 * b, fill)
+                    Common.rect(bb, bx + b, sy + b, bar_w - 2 * b, sh - 2 * b, fill)
                 end
                 cursor = sy
             end
@@ -352,7 +445,9 @@ local FONT_DEVICE = 11  -- device name on the stretches
 function Common.hoursFill()
     if Screen.isColorEnabled and Screen:isColorEnabled() then
         local ok, c = pcall(Blitbuffer.colorFromName, "green")
-        if ok and c then return c end
+        if ok and c then
+            return c
+        end
     end
     return Blitbuffer.Color8(90)
 end
@@ -455,7 +550,7 @@ function HoursBarsChart:layoutRows()
     local bar_h = math.floor(self.row_h * 0.62)
     local margin = math.floor((self.row_h - bar_h) / 2)
     local face = getFace(FONT_DEVICE)
-    -- black on the green of a color screen, white on the dark gray
+    -- black (as shown) on the green of a color screen, white on the dark gray
     local inside_color = (Screen.isColorEnabled and Screen:isColorEnabled())
         and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
     local function widget(text, color)
@@ -543,14 +638,14 @@ function HoursBarsChart:paintTo(bb, x, y)
     -- soft band behind the current hour
     for _i, row in ipairs(self.rows) do
         if row.hour == self.current then
-            bb:paintRect(x, top + row.top, self.width, self.row_h + row.extra, COLOR_SOFT)
+            Common.rect(bb, x, top + row.top, self.width, self.row_h + row.extra, COLOR_SOFT)
         end
     end
 
     -- grid: 0, half and full scale, with the axis on top
     for i = 0, 2 do
         local gx = plot_x + math.floor(plot_w * i / 2)
-        bb:paintRect(gx, top, Size.line.thin, rows_h, i == 0 and COLOR_BAR or COLOR_TRACK)
+        Common.rect(bb, gx, top, Size.line.thin, rows_h, i == 0 and COLOR_BAR or COLOR_TRACK)
         local tw = self.tick_widgets[i + 1]
         local ts = tw:getSize()
         local tx = gx - math.floor(ts.w / 2)
@@ -565,20 +660,20 @@ function HoursBarsChart:paintTo(bb, x, y)
         local by = ry + math.floor((self.row_h - bar_h) / 2)
         if self.segments then
             -- the hour as a light track, with each stretch read where it happened inside the hour
-            bb:paintRect(plot_x, by, plot_w, bar_h, COLOR_TRACK)
+            Common.rect(bb, plot_x, by, plot_w, bar_h, COLOR_TRACK)
             for _k, seg in ipairs(self.segments[row.hour] or {}) do
                 local sx, sw = segmentSpan(seg, plot_w)
                 sx = plot_x + sx
-                bb:paintRect(sx, by, sw, bar_h, Blitbuffer.COLOR_BLACK)
+                Common.rect(bb, sx, by, sw, bar_h, Blitbuffer.COLOR_BLACK)
                 if sw - 2 * border > 0 and bar_h - 2 * border > 0 then
-                    bb:paintRect(sx + border, by + border, sw - 2 * border, bar_h - 2 * border, self.fill)
+                    Common.rect(bb, sx + border, by + border, sw - 2 * border, bar_h - 2 * border, self.fill)
                 end
             end
         else
             local bw = math.max(3, math.floor(plot_w * (row.secs / self.unit_secs) / self.y_max + 0.5))
-            bb:paintRect(plot_x, by, bw, bar_h, Blitbuffer.COLOR_BLACK)
+            Common.rect(bb, plot_x, by, bw, bar_h, Blitbuffer.COLOR_BLACK)
             if bw - border > 0 and bar_h - 2 * border > 0 then
-                bb:paintRect(plot_x, by + border, bw - border, bar_h - 2 * border, self.fill)
+                Common.rect(bb, plot_x, by + border, bw - border, bar_h - 2 * border, self.fill)
             end
         end
         for _k, name in ipairs(row.names) do
@@ -677,12 +772,12 @@ function Common.buildNotes(notes, width)
 end
 
 function Common.paintNotes(bb, block, x, y, width)
-    bb:paintRect(x, y + Size.padding.default, width, Size.line.thin, Blitbuffer.COLOR_LIGHT_GRAY)
+    Common.rect(bb, x, y + Size.padding.default, width, Size.line.thin, Blitbuffer.COLOR_LIGHT_GRAY)
     local ty = y + Size.padding.default + Size.line.thin + Size.padding.default
     for _, it in ipairs(block.items) do
         if it.kind == "line" then
             local b = block.bullet
-            bb:paintRect(x + 1, ty + math.floor((it.line_h - b) / 2), b, b, Blitbuffer.COLOR_DARK_GRAY)
+            Common.rect(bb, x + 1, ty + math.floor((it.line_h - b) / 2), b, b, Blitbuffer.COLOR_DARK_GRAY)
         end
         it.tb:paintTo(bb, x + it.indent, ty)
         it.tb:free()
@@ -786,7 +881,7 @@ function Common.dashedLine(bb, x1, y1, x2, y2, thickness, color)
     while pos <= len do
         if pos % (dash + gap) < dash then
             local t = len > 0 and pos / len or 0
-            bb:paintRect(math.floor(x1 + (x2 - x1) * t), math.floor(y1 + (y2 - y1) * t), thickness, thickness, color)
+            Common.rect(bb, math.floor(x1 + (x2 - x1) * t), math.floor(y1 + (y2 - y1) * t), thickness, thickness, color)
         end
         pos = pos + 1
     end
@@ -796,7 +891,19 @@ function Common.toneColor(v, lo, hi)
     local t = 1
     if hi > lo then t = (v - lo) / (hi - lo) end
     t = math.max(0, math.min(1, t))
+    if colorOn() then
+        local ramp = DAY_TONE
+        return shownColor(lerpHex(ramp[1], ramp[2], t))
+    end
     return Blitbuffer.Color8(math.floor(0xC8 * (1 - t)))
+end
+
+-- Green stand-in for a gray of the data bars/dots on a color screen (same darkness order); the gray itself otherwise
+local INK_TONE = { black = 1, dark = 0.8, gray = 0.5, gray5 = 0.35, light = 0.2 }
+function Common.ink(kind)
+    if colorOn() then return Common.toneColor(INK_TONE[kind], 0, 1) end
+    return ({ black = Blitbuffer.COLOR_BLACK, dark = Blitbuffer.COLOR_DARK_GRAY, gray = Blitbuffer.COLOR_GRAY,
+              gray5 = Blitbuffer.COLOR_GRAY_5, light = Blitbuffer.COLOR_LIGHT_GRAY })[kind]
 end
 
 function Common.bottomSwipeDir(ges)
@@ -846,12 +953,12 @@ function Common.paintHeader(self, bb, x, y)
         label:paintTo(bb, tx + math.floor((w - label:getWidth()) / 2), ty + self.value_h + Size.padding.small)
         label:free()
         if i > 1 then
-            bb:paintRect(tx, ty + Size.padding.small, Size.line.thin,
+            Common.rect(bb, tx, ty + Size.padding.small, Size.line.thin,
                          self.value_h + self.label_h - Size.padding.small, Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
     -- A rule under the tiles, between the header and the view
-    bb:paintRect(x + self.pad, y + self.height - Size.line.medium - Size.padding.small, W, Size.line.medium,
+    Common.rect(bb, x + self.pad, y + self.height - Size.line.medium - Size.padding.small, W, Size.line.medium,
                  Blitbuffer.COLOR_BLACK)
 end
 
@@ -904,8 +1011,8 @@ function Common.hoursPaint(self, bb, x, y)
         local bw = math.max(1, math.floor((h + 1) * slot) - math.floor(h * slot) - gap)
         if acc.secs > 0 and self.max_secs > 0 then
             local bh = math.max(2, math.floor(acc.secs * ch / self.max_secs))
-            bb:paintRect(bx, base - bh, bw, bh, Common.toneColor(acc.wpm, self.min_wpm, self.max_wpm))
-            bb:paintRect(bx, base - bh, bw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+            Common.rect(bb, bx, base - bh, bw, bh, Common.toneColor(acc.wpm, self.min_wpm, self.max_wpm))
+            Common.rect(bb, bx, base - bh, bw, Size.line.thick, Blitbuffer.COLOR_BLACK)
         end
         if h % 3 == 0 then
             local str = tostring(h)
@@ -913,7 +1020,7 @@ function Common.hoursPaint(self, bb, x, y)
                       base + Size.line.thick + Size.padding.small)
         end
     end
-    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+    Common.rect(bb, cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
     Common.paintNotes(bb, notes, cx0, base + Size.line.thick + Size.padding.small + th, cw)
 end
 
@@ -1034,16 +1141,20 @@ local LEVEL_FILL = { [0] = 0xEE, 0xC8, 0x9B, 0x64, 0x1E }
 local LEGEND_LABELS = { "< 15m", "< 30m", "< 1h", "1h +" }
 Common.LEVEL_FILL, Common.LEGEND_LABELS = LEVEL_FILL, LEGEND_LABELS
 
--- A rounded square (plain rectangle where the framebuffer has no rounded one)
-local function roundedRect(bb, x, y, w, h, color, radius)
-    if bb.paintRoundedRect and radius > 0 then
-        bb:paintRoundedRect(x, y, w, h, color, radius)
-    else
-        bb:paintRect(x, y, w, h, color)
+-- Fill of a day square: the gray ramp, or the green one on a color screen (an empty day stays gray)
+function Common.levelFill(level)
+    if level > 0 and colorOn() then
+        local ramp = DAY_LEVELS
+        return shownColor(hexRGB(ramp[level]))
     end
+    return Blitbuffer.Color8(LEVEL_FILL[level])
 end
 
-Common.roundedRect = roundedRect
+-- A rounded square (plain rectangle where the framebuffer has no rounded one)
+local function roundedRect(bb, x, y, w, h, color, radius)
+    return Common.roundedRect(bb, x, y, w, h, color, radius)
+end
+
 
 -- Text in a color, returns its width
 local function paintColored(bb, str, face, x, y, color, bold, max_width)
@@ -1166,8 +1277,8 @@ function HeatmapCard:paintTo(bb, x, y)
     local ix, W = x0 + self.pad, self.inner_w
     -- Window: white, thick black border, a light shadow on the right and bottom
     local shadow = Screen:scaleBySize(4)
-    bb:paintRect(x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
-    bb:paintRect(x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
+    Common.rect(bb, x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
+    Common.rect(bb, x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
     bb:paintBorder(x0, y0, d.w, d.h, Size.border.thick, Blitbuffer.COLOR_BLACK)
     paintColored(bb, "Reading heatmap  ·  " .. self.title, self.title_face, ix, y0 + self.pad, COLOR_MUTED, true, W)
     local size = self.cell - self.gap
@@ -1199,7 +1310,7 @@ function HeatmapCard:paintTo(bb, x, y)
             if c.future then
                 Common.paintFutureCell(bb, cx, cy, size, radius)
             else
-                roundedRect(bb, cx, cy, size, size, Blitbuffer.Color8(LEVEL_FILL[c.level]), radius)
+                roundedRect(bb, cx, cy, size, size, Common.levelFill(c.level), radius)
             end
         end
     end
@@ -1213,7 +1324,7 @@ function HeatmapCard:paintTo(bb, x, y)
     end
     local lx = ix + W - legend_w
     for level = 1, 4 do
-        roundedRect(bb, lx, ey + math.floor((self.small_h - sq) / 2), sq, sq, Blitbuffer.Color8(LEVEL_FILL[level]),
+        roundedRect(bb, lx, ey + math.floor((self.small_h - sq) / 2), sq, sq, Common.levelFill(level),
                     math.floor(sq / 4))
         lx = lx + sq + Size.padding.small
         lx = lx + paintColored(bb, LEGEND_LABELS[level], self.small_face, lx, ey, COLOR_MUTED) + item_gap

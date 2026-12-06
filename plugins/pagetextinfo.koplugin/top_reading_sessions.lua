@@ -296,7 +296,7 @@ end
 
 function PillBar:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
-    bb:paintRoundedRect(x, y, self.width, self.height, self.color, math.floor(self.height / 2))
+    Common.roundedRect(bb, x, y, self.width, self.height, self.color, math.floor(self.height / 2))
 end
 
 -- A rounded progress track: a light pill with a darker one filling `ratio` of it.
@@ -318,10 +318,10 @@ end
 function ProgressTrack:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     local radius = math.floor(self.height / 2)
-    bb:paintRoundedRect(x, y, self.width, self.height, COLOR_TRACK, radius)
+    Common.roundedRect(bb, x, y, self.width, self.height, COLOR_TRACK, radius)
     if self.ratio > 0 then
         local w = math.max(self.height, math.floor(self.width * math.min(self.ratio, 1)))
-        bb:paintRoundedRect(x, y, w, self.height, self.color, radius)
+        Common.roundedRect(bb, x, y, w, self.height, self.color, radius)
     end
 end
 
@@ -351,7 +351,7 @@ function PagerDots:paintTo(bb, x, y)
     for i = 1, self.count do
         local active = (i == self.current)
         local w = active and self.active_w or self.dot
-        bb:paintRoundedRect(cx, y, w, self.dot, active and COLOR_ACCENT or COLOR_TRACK, math.floor(self.dot / 2))
+        Common.roundedRect(bb, cx, y, w, self.dot, active and COLOR_ACCENT or COLOR_TRACK, math.floor(self.dot / 2))
         cx = cx + w + self.gap
     end
 end
@@ -423,7 +423,7 @@ function BarChart:paintTo(bb, x, y)
     -- Grid lines (0, 1/2 and full scale) with their labels
     for i = 0, 2 do
         local gy = plot_top + plot_h - math.floor(plot_h * i / 2)
-        bb:paintRect(plot_x, gy, plot_w, Size.line.thin, i == 0 and COLOR_BAR or COLOR_TRACK)
+        Common.rect(bb, plot_x, gy, plot_w, Size.line.thin, i == 0 and COLOR_BAR or COLOR_TRACK)
         local tw = self.tick_widgets[i + 1]
         local sz = tw:getSize()
         tw:paintTo(bb, plot_x - self.gap - sz.w + self.gap, gy - math.floor(sz.h / 2))
@@ -443,9 +443,9 @@ function BarChart:paintTo(bb, x, y)
             local color = (i == self.current) and COLOR_ACCENT or COLOR_BAR
             local radius = math.min(math.floor(bar_w / 3), math.floor(h / 2))
             if radius >= 1 then
-                bb:paintRoundedRect(bx, by, bar_w, h, color, radius)
+                Common.roundedRect(bb, bx, by, bar_w, h, color, radius)
             else
-                bb:paintRect(bx, by, bar_w, h, color)
+                Common.rect(bb, bx, by, bar_w, h, color)
             end
             local vw = self.value_widgets[i]
             local vs = vw:getSize()
@@ -787,7 +787,8 @@ local function buildDaysReadChartView(w_width, parent)
 end
 
 -- No reading, then 0-25%, 25-50%, 50-75% and 75-100% of the busiest day
-local HEAT_COLORS = { COLOR_SOFT, gray(200), gray(155), gray(100), COLOR_ACCENT }
+local HEAT_COLORS = { COLOR_SOFT, Common.levelFill(1), Common.levelFill(2), Common.levelFill(3), Common.levelFill(4) }
+if not Common.colorOn() then HEAT_COLORS = { COLOR_SOFT, gray(200), gray(155), gray(100), COLOR_ACCENT } end
 local DAY_LETTERS = { _("S"), _("M"), _("T"), _("W"), _("T"), _("F"), _("S") } -- Sunday first
 
 local function heatLevel(seconds, max_seconds)
@@ -805,7 +806,7 @@ local function paintHeatLegend(bb, right, y, less_widget, more_widget, text_h)
     less_widget:paintTo(bb, lx, y)
     lx = lx + less_widget:getSize().w + pad
     for i = 1, 5 do
-        bb:paintRoundedRect(lx, y + math.floor((text_h - sq) / 2), sq, sq, HEAT_COLORS[i], math.floor(sq / 4))
+        Common.roundedRect(bb, lx, y + math.floor((text_h - sq) / 2), sq, sq, HEAT_COLORS[i], math.floor(sq / 4))
         lx = lx + sq + pad
     end
     more_widget:paintTo(bb, lx, y)
@@ -919,7 +920,7 @@ function HeatmapGrid:paintTo(bb, x, y)
             -- a day still to come: only an outline
             Common.paintFutureCell(bb, cx, cy, size, radius)
         else
-            bb:paintRoundedRect(cx, cy, size, size, HEAT_COLORS[cell.level], radius)
+            Common.roundedRect(bb, cx, cy, size, size, HEAT_COLORS[cell.level], radius)
         end
     end
 
@@ -1187,7 +1188,7 @@ function MonthGrid:paintTo(bb, x, y)
             -- dark border around the color of the day
             Common.paintRingedCell(bb, cx, cy, size, radius, border, COLOR_ACCENT, monthCellColor(cell.level))
         else
-            bb:paintRoundedRect(cx, cy, size, size, monthCellColor(cell.level), radius)
+            Common.roundedRect(bb, cx, cy, size, size, monthCellColor(cell.level), radius)
         end
         local ws = cell.widget:getSize()
         -- centered by the digits themselves, not by the line box of the font
@@ -2476,7 +2477,7 @@ end
 function CoverBanner:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     -- white first, so a cover smaller than the area never leaves what was under the window showing through
-    bb:paintRect(x, y, self.width, self.height, Blitbuffer.COLOR_WHITE)
+    Common.rect(bb, x, y, self.width, self.height, Blitbuffer.COLOR_WHITE)
     local isz = self.image:getSize()
     self.image:paintTo(bb, x + math.floor((self.width - isz.w) / 2), y + math.floor((self.height - isz.h) / 2))
     local cs = self.content:getSize()
@@ -2488,7 +2489,7 @@ function CoverBanner:paintTo(bb, x, y)
     -- black box behind the text (just around it), so the white text reads on any cover
     local box_px = Screen:scaleBySize(6)
     local box_py = Screen:scaleBySize(2)
-    bb:paintRect(tx - box_px, ty - box_py, cs.w + 2 * box_px + math.max(1, Screen:scaleBySize(1)), cs.h + 2 * box_py,
+    Common.rect(bb, tx - box_px, ty - box_py, cs.w + 2 * box_px + math.max(1, Screen:scaleBySize(1)), cs.h + 2 * box_py,
         Blitbuffer.COLOR_BLACK)
     -- painted twice, the second one a pixel to the right: thicker strokes than plain bold
     local extra = math.max(1, Screen:scaleBySize(1))
@@ -3678,7 +3679,7 @@ local function paintThickLine(bb, x1, y1, x2, y2, thick, color)
     local steps = math.max(math.abs(dx), math.abs(dy), 1)
     local half = math.floor(thick / 2)
     for i = 0, steps do
-        bb:paintRect(math.floor(x1 + dx * i / steps) - half, math.floor(y1 + dy * i / steps) - half,
+        Common.rect(bb, math.floor(x1 + dx * i / steps) - half, math.floor(y1 + dy * i / steps) - half,
             thick, thick, color)
     end
 end
@@ -3743,7 +3744,7 @@ function BooksPagesChart:paintTo(bb, x, y)
     -- grid with the two axes
     for i = 0, 4 do
         local gy = base - math.floor(plot_h * i / 4)
-        bb:paintRect(plot_x, gy, plot_w, Size.line.thin, i == 0 and COLOR_BAR or COLOR_TRACK)
+        Common.rect(bb, plot_x, gy, plot_w, Size.line.thin, i == 0 and COLOR_BAR or COLOR_TRACK)
         local lw, rw = self.left_ticks[i + 1], self.right_ticks[i + 1]
         lw:paintTo(bb, plot_x - SPACE.l - lw:getSize().w, gy - math.floor(lw:getSize().h / 2))
         rw:paintTo(bb, plot_x + plot_w + SPACE.l, gy - math.floor(rw:getSize().h / 2))
@@ -3764,11 +3765,11 @@ function BooksPagesChart:paintTo(bb, x, y)
             local px_, py_ = pts[m][1], pts[m][2]
             if m == self.last then
                 -- the current month: a bigger ring
-                bb:paintRect(px_ - r - 1, py_ - r - 1, 2 * r + 2, 2 * r + 2, color)
-                bb:paintRect(px_ - r + 1, py_ - r + 1, 2 * r - 2, 2 * r - 2, Blitbuffer.COLOR_WHITE)
-                bb:paintRect(px_ - 1, py_ - 1, 3, 3, color)
+                Common.rect(bb, px_ - r - 1, py_ - r - 1, 2 * r + 2, 2 * r + 2, color)
+                Common.rect(bb, px_ - r + 1, py_ - r + 1, 2 * r - 2, 2 * r - 2, Blitbuffer.COLOR_WHITE)
+                Common.rect(bb, px_ - 1, py_ - 1, 3, 3, color)
             else
-                bb:paintRect(px_ - r + 1, py_ - r + 1, 2 * r - 1, 2 * r - 1, color)
+                Common.rect(bb, px_ - r + 1, py_ - r + 1, 2 * r - 1, 2 * r - 1, color)
             end
         end
     end

@@ -459,7 +459,7 @@ function SessionRow:init()
             idx = idx + 1
             local marker = self.pages_markers[idx]
             if marker then
-                marker.color = (info.idx % 2 == 1) and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY
+                marker.color = (info.idx % 2 == 1) and Common.ink("black") or Common.ink("dark")
                 -- A 1px gap at the first page of a session, so 2 sessions in a row can be told apart
                 if page == info.first_page and not self.with_page_sep and marker.w >= 3 then
                     marker.x = marker.x + 1
@@ -580,6 +580,13 @@ function SessionGrid:wpmValue(wpm)
 end
 
 function SessionGrid:wpmColor(wpm)
+    local p = self.parent
+    if Common.colorOn() then
+        -- green ramp of the color screens: same scale as the gray one (slowest light, fastest dark; reversed at night)
+        local t = 1
+        if p.max_wpm > p.min_wpm then t = (wpm - p.min_wpm) / (p.max_wpm - p.min_wpm) end
+        return Common.toneColor(math.max(0, math.min(1, t)), 0, 1)
+    end
     return Blitbuffer.Color8(self:wpmValue(wpm))
 end
 
@@ -615,7 +622,7 @@ function SessionGrid:paintTo(bb, x, y)
             cx, cy = x + cx, y + cy
             local info = p.session_by_page[page]
             if info then
-                bb:paintRect(cx, cy, s, s, self:wpmColor(info.wpm))
+                Common.rect(bb, cx, cy, s, s, self:wpmColor(info.wpm))
             else
                 bb:paintBorder(cx, cy, s, s, border, Blitbuffer.COLOR_GRAY)
             end
@@ -630,8 +637,8 @@ function SessionGrid:paintTo(bb, x, y)
                 local level = self.chapter_start[page]
                 local bw = math.max(2, math.floor(s / 6))
                 local bh = (level == 1) and s or math.ceil(s / 2)
-                bb:paintRect(cx, cy, bw, bh, Blitbuffer.COLOR_BLACK)
-                bb:paintRect(cx + bw, cy, math.max(1, math.floor(bw / 2)), bh, Blitbuffer.COLOR_WHITE)
+                Common.rect(bb, cx, cy, bw, bh, Blitbuffer.COLOR_BLACK)
+                Common.rect(bb, cx + bw, cy, math.max(1, math.floor(bw / 2)), bh, Blitbuffer.COLOR_WHITE)
             end
             if page == p.cur_ref_page then
                 -- Current position: a thick frame around the square
@@ -657,7 +664,7 @@ function SessionGrid:paintLegend(bb, x, y)
     -- Slow ... fast scale
     text(string.format("%d wpm", p.min_wpm))
     for i = 0, 5 do
-        bb:paintRect(lx, ly, sw, sw, self:wpmColor(p.min_wpm + (p.max_wpm - p.min_wpm) * i / 5))
+        Common.rect(bb, lx, ly, sw, sw, self:wpmColor(p.min_wpm + (p.max_wpm - p.min_wpm) * i / 5))
         lx = lx + sw + 1
     end
     lx = lx + Size.padding.default
@@ -790,7 +797,7 @@ function SessionList:paintTo(bb, x, y)
         if s.current then
             bb:hatchRect(sx, by, sw, bar_h, math.max(1, math.floor(bar_h / 4)), Blitbuffer.COLOR_BLACK)
         else
-            bb:paintRect(sx, by, sw, bar_h, Blitbuffer.COLOR_BLACK)
+            Common.rect(bb, sx, by, sw, bar_h, Blitbuffer.COLOR_BLACK)
         end
         cx = cx + self.pos_w + self.sp
         -- Pages
@@ -807,7 +814,7 @@ function SessionList:paintTo(bb, x, y)
             if s.current then
                 bb:hatchRect(cx, by, ww, bar_h, math.max(1, math.floor(bar_h / 4)), Blitbuffer.COLOR_BLACK)
             else
-                bb:paintRect(cx, by, ww, bar_h, Blitbuffer.COLOR_DARK_GRAY)
+                Common.rect(bb, cx, by, ww, bar_h, Common.ink("dark"))
             end
         end
         cx = cx + self.bar_w + self.sp
@@ -817,7 +824,7 @@ function SessionList:paintTo(bb, x, y)
         if nxt and i < last and not nxt.current then
             local d1 = s.current and os.date("%Y%m%d") or os.date("%Y%m%d", s.start_time)
             if d1 ~= os.date("%Y%m%d", nxt.start_time) then
-                bb:paintRect(x + self.pad, ry + self.row_h - 1, self.width - 2 * self.pad, 1, Blitbuffer.COLOR_GRAY)
+                Common.rect(bb, x + self.pad, ry + self.row_h - 1, self.width - 2 * self.pad, 1, Blitbuffer.COLOR_GRAY)
             end
         end
     end
@@ -938,7 +945,7 @@ function SessionSpeed:paintTo(bb, x, y)
         local ly = yOf(v)
         if v > 0 then
             for gx = cx0, cx0 + cw, Screen:scaleBySize(6) do
-                bb:paintRect(gx, ly, Screen:scaleBySize(2), 1, Blitbuffer.COLOR_GRAY)
+                Common.rect(bb, gx, ly, Screen:scaleBySize(2), 1, Blitbuffer.COLOR_GRAY)
             end
         end
         local str = tostring(v)
@@ -950,9 +957,9 @@ function SessionSpeed:paintTo(bb, x, y)
             local bx = xOf(s.first_page)
             local bw = math.max(1, xOf(s.last_page + 1) - bx - 1)
             local by = yOf(s.wpm)
-            bb:paintRect(bx, by, bw, base - by,
-                         (i % 2 == 1) and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_GRAY_5)
-            bb:paintRect(bx, by, bw, Size.line.thick, Blitbuffer.COLOR_BLACK) -- top edge
+            Common.rect(bb, bx, by, bw, base - by,
+                         (i % 2 == 1) and Common.ink("dark") or Common.ink("gray5"))
+            Common.rect(bb, bx, by, bw, Size.line.thick, Blitbuffer.COLOR_BLACK) -- top edge
         end
     end
     -- Session in progress: hatched
@@ -972,29 +979,29 @@ function SessionSpeed:paintTo(bb, x, y)
         local ay = yOf(p.avg_wpm)
         local dash, gapd = Screen:scaleBySize(10), Screen:scaleBySize(6)
         for gx = cx0, cx0 + cw, dash + gapd do
-            bb:paintRect(gx, ay, math.min(dash, cx0 + cw - gx), Size.line.thick, Blitbuffer.COLOR_BLACK)
+            Common.rect(bb, gx, ay, math.min(dash, cx0 + cw - gx), Size.line.thick, Blitbuffer.COLOR_BLACK)
         end
         local str = string.format("average %d", p.avg_wpm)
         local sw = textWidth(str, face)
-        bb:paintRect(cx0 + cw - sw - 2 * Size.padding.small, ay - th - Size.padding.small,
+        Common.rect(bb, cx0 + cw - sw - 2 * Size.padding.small, ay - th - Size.padding.small,
                      sw + 2 * Size.padding.small, th, Blitbuffer.COLOR_WHITE)
         paintText(bb, str, face, cx0 + cw - sw - Size.padding.small, ay - th - Size.padding.small)
     end
     -- X axis, parts of the book (first TOC level) as ticks, current position as a triangle
-    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+    Common.rect(bb, cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
     local top_depth
     for _, item in ipairs(p.toc) do
         if not top_depth or item.depth < top_depth then top_depth = item.depth end
     end
     for _, item in ipairs(p.toc) do
         if item.depth == top_depth then
-            bb:paintRect(xOf(item.page), base, Size.line.thick, math.floor(th / 2), Blitbuffer.COLOR_BLACK)
+            Common.rect(bb, xOf(item.page), base, Size.line.thick, math.floor(th / 2), Blitbuffer.COLOR_BLACK)
         end
     end
     local tri = math.floor(th * 0.6)
     local tx = xOf(p.cur_ref_page)
     for row = 0, tri - 1 do -- small upward triangle under the axis
-        bb:paintRect(tx - row, base + Size.line.thick + 1 + row, 2 * row + 1, 1, Blitbuffer.COLOR_BLACK)
+        Common.rect(bb, tx - row, base + Size.line.thick + 1 + row, 2 * row + 1, 1, Blitbuffer.COLOR_BLACK)
     end
     -- X labels: first page, quarters, last page
     local ly = base + Size.line.thick + tri + Size.padding.small
@@ -1247,7 +1254,7 @@ function SessionProgress:paintTo(bb, x, y)
         local ly = yOf(page)
         if page > 0 then
             for gx = cx0, cx0 + cw, Screen:scaleBySize(6) do
-                bb:paintRect(gx, ly, Screen:scaleBySize(2), 1, Blitbuffer.COLOR_GRAY)
+                Common.rect(bb, gx, ly, Screen:scaleBySize(2), 1, Blitbuffer.COLOR_GRAY)
             end
         end
         local str = tostring(page)
@@ -1259,8 +1266,8 @@ function SessionProgress:paintTo(bb, x, y)
         local bw = math.max(1, xOf(d + 1) - bx - (day_w >= 4 and 1 or 0))
         local by = yOf(self.progress[d])
         if self.progress[d] > 0 then
-            bb:paintRect(bx, by, bw, base - by,
-                         self.read_day[d] and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_LIGHT_GRAY)
+            Common.rect(bb, bx, by, bw, base - by,
+                         self.read_day[d] and Common.ink("dark") or Common.ink("light"))
         end
     end
     -- Where each part starts: a thin line across the chart, with its name at its right end, outside the chart.
@@ -1268,7 +1275,7 @@ function SessionProgress:paintTo(bb, x, y)
     local label_y
     for i, item in ipairs(self.parts) do
         local ly = yOf(item.page)
-        bb:paintRect(cx0, ly, cw, Size.line.thin, Blitbuffer.COLOR_DARK_GRAY)
+        Common.rect(bb, cx0, ly, cw, Size.line.thin, Blitbuffer.COLOR_DARK_GRAY)
         if part_names[i] ~= "" and (not label_y or label_y - ly >= self.small_h) then
             paintText(bb, part_names[i], self.small_face, cx0 + cw + Size.padding.small,
                       ly - math.floor(self.small_h / 2), part_w)
@@ -1280,7 +1287,7 @@ function SessionProgress:paintTo(bb, x, y)
         dashedLine(bb, xOf(self.today_idx + 1), yOf(self.progress[self.today_idx]),
                    xOf(self.finish_idx + 1) - 1, yOf(p.ref_total), Size.line.thick + 1, Blitbuffer.COLOR_BLACK)
     end
-    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+    Common.rect(bb, cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
     -- X labels: first day, today, finish day
     local ly = base + Size.line.thick + Size.padding.small
     local labels = {
@@ -1409,7 +1416,7 @@ function SessionFonts:paintTo(bb, x, y)
         local by = ry + math.floor((th - bar_h) / 2)
         bb:paintBorder(cx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
         if ww > 0 then
-            bb:paintRect(cx, by, ww, bar_h, i == 1 and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY)
+            Common.rect(bb, cx, by, ww, bar_h, i == 1 and Common.ink("black") or Common.ink("dark"))
         end
         cx = cx + bar_w + Size.padding.default
         paintText(bb, string.format("%d wpm", acc.wpm), face, cx, ry)
@@ -1421,7 +1428,7 @@ function SessionFonts:paintTo(bb, x, y)
         end
         paintText(bb, details, self.small_face, x + self.pad + name_w, ry + th + Size.padding.small, bar_w + num_w)
         if i < math.min(#self.rows, max_rows) then
-            bb:paintRect(x + self.pad, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+            Common.rect(bb, x + self.pad, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
     local shown = math.min(#self.rows, max_rows)
@@ -1785,7 +1792,7 @@ function SessionChapters:paintTo(bb, x, y)
                 local cy = sy + math.floor(k / self.cols) * self.cell
                 local info = p.session_by_page[page]
                 if info then
-                    bb:paintRect(cx, cy, s, s, self:wpmColor(info.wpm))
+                    Common.rect(bb, cx, cy, s, s, self:wpmColor(info.wpm))
                 else
                     bb:paintBorder(cx, cy, s, s, border, Blitbuffer.COLOR_GRAY)
                 end
@@ -1805,7 +1812,7 @@ function SessionChapters:paintTo(bb, x, y)
         end
         ry = ry + seg.h
         if i < last and not seg.header then
-            bb:paintRect(left, ry - half_pad - 1, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+            Common.rect(bb, left, ry - half_pad - 1, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
     self:paintLegend(bb, x, y)
@@ -2234,7 +2241,7 @@ function SessionTypo:paintTo(bb, x, y)
     local step = y_hi > 300 and 100 or 50
     for v = 0, y_hi, step do
         local gy = sy(v)
-        bb:paintRect(px, gy, pw, 1, v == 0 and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_LIGHT_GRAY)
+        Common.rect(bb, px, gy, pw, 1, v == 0 and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_LIGHT_GRAY)
         local label = tostring(v)
         paintText(bb, label, small, px - Size.padding.small - textWidth(label, small), gy - math.floor(sh / 2))
     end
@@ -2243,7 +2250,7 @@ function SessionTypo:paintTo(bb, x, y)
     local unit_w = var.unit ~= "" and textWidth(var.unit, small) + Size.padding.default or 0
     while t <= x_hi + 1e-9 do
         local gx = sx(t)
-        bb:paintRect(gx, py, 1, ph, Blitbuffer.COLOR_LIGHT_GRAY)
+        Common.rect(bb, gx, py, 1, ph, Blitbuffer.COLOR_LIGHT_GRAY)
         local label = tickLabel(t, xstep)
         local lw = textWidth(label, small)
         if gx + math.floor(lw / 2) < px + pw - unit_w then
@@ -2259,8 +2266,7 @@ function SessionTypo:paintTo(bb, x, y)
     local max_w = 1
     for _, pt in ipairs(self.pts) do max_w = math.max(max_w, pt.w) end
     local min_r, max_r = Screen:scaleBySize(2), Screen:scaleBySize(7)
-    local shades = { Blitbuffer.COLOR_LIGHT_GRAY, Blitbuffer.COLOR_GRAY, Blitbuffer.COLOR_DARK_GRAY,
-                     Blitbuffer.COLOR_BLACK }
+    local shades = { Common.ink("light"), Common.ink("gray"), Common.ink("dark"), Common.ink("black") }
     -- The short sessions on top, so a long one does not hide them
     local order = {}
     for i, pt in ipairs(self.pts) do order[i] = pt end
@@ -2269,14 +2275,14 @@ function SessionTypo:paintTo(bb, x, y)
         local r = math.floor(min_r + (max_r - min_r) * math.sqrt(pt.w / max_w))
         local shade = shades[math.min(#shades, math.floor(pt.pos / 100 * #shades) + 1)]
         local cx, cy = sx(pt.v), sy(math.min(pt.wpm, y_hi))
-        bb:paintRect(cx - r, cy - r, 2 * r + 1, 2 * r + 1, shade)
+        Common.rect(bb, cx - r, cy - r, 2 * r + 1, 2 * r + 1, shade)
         bb:paintBorder(cx - r, cy - r, 2 * r + 1, 2 * r + 1, 1, Blitbuffer.COLOR_BLACK)
     end
     -- The speed of each group: a short black line across its dots
     local tick = Screen:scaleBySize(10)
     for _, g in ipairs(self.groups) do
         if g.wpm > 0 then
-            bb:paintRect(sx(g.v) - tick, sy(math.min(g.wpm, y_hi)) - 1, 2 * tick + 1, 3, Blitbuffer.COLOR_BLACK)
+            Common.rect(bb, sx(g.v) - tick, sy(math.min(g.wpm, y_hi)) - 1, 2 * tick + 1, 3, Blitbuffer.COLOR_BLACK)
         end
     end
 
@@ -2317,7 +2323,7 @@ function SessionTypo:paintTo(bb, x, y)
             local by = ty + math.floor((th - bar_h) / 2)
             bb:paintBorder(cx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
             local ww = math.floor(g.wpm * bar_w / max_g)
-            if ww > 0 then bb:paintRect(cx, by, ww, bar_h, Blitbuffer.COLOR_DARK_GRAY) end
+            if ww > 0 then Common.rect(bb, cx, by, ww, bar_h, Common.ink("dark")) end
             cx = cx + bar_w + Size.padding.default
         end
         paintText(bb, string.format("%d wpm", g.wpm), face, cx, ty)
@@ -2359,13 +2365,13 @@ function SessionTypo:paintCategories(bb, x, y)
         bb:paintBorder(cx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
         local ww = math.floor(math.max(0, value) * bar_w / max_wpm)
         if ww > 0 then
-            bb:paintRect(cx, by, ww, bar_h, i == 1 and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY)
+            Common.rect(bb, cx, by, ww, bar_h, i == 1 and Common.ink("black") or Common.ink("dark"))
         end
         if g.adj_se then
             -- the ± as a thin line across the end of the bar
             local x1 = cx + math.floor(math.max(0, value - g.adj_se) * bar_w / max_wpm)
             local x2 = cx + math.min(bar_w, math.floor((value + g.adj_se) * bar_w / max_wpm))
-            bb:paintRect(x1, by + math.floor(bar_h / 2) - 1, math.max(1, x2 - x1), 3, Blitbuffer.COLOR_BLACK)
+            Common.rect(bb, x1, by + math.floor(bar_h / 2) - 1, math.max(1, x2 - x1), 3, Blitbuffer.COLOR_BLACK)
         end
         cx = cx + bar_w + Size.padding.default
         local num = g.adj_se and string.format("%d ± %d wpm", math.floor(value + 0.5), math.floor(g.adj_se + 0.5))
@@ -2376,7 +2382,7 @@ function SessionTypo:paintCategories(bb, x, y)
         paintText(bb, details, small, left + name_w, ty + th + Size.padding.small, bar_w + num_w)
         ty = ty + row_h
         if i < #self.groups then
-            bb:paintRect(left, ty - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+            Common.rect(bb, left, ty - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
     paintNotes(bb, notes, left, ty, W)
@@ -4698,15 +4704,15 @@ function PositionBar:paintTo(bb, x, y)
     local track_h = math.max(4, math.floor(self.height / 2))
     local ty = y + math.floor((self.height - track_h) / 2)
     local function xOf(p) return x + math.floor((p - 1) * self.width / self.total) end
-    bb:paintRoundedRect(x, ty, self.width, track_h, Blitbuffer.Color8(0xE6), math.floor(track_h / 2))
+    Common.roundedRect(bb, x, ty, self.width, track_h, Blitbuffer.Color8(0xE6), math.floor(track_h / 2))
     if self.span_first and self.span_last then
         local sx = xOf(self.span_first)
         local sw = math.max(2, xOf(self.span_last + 1) - sx)
-        bb:paintRect(sx, ty, sw, track_h, Blitbuffer.Color8(0x99))
+        Common.rect(bb, sx, ty, sw, track_h, Blitbuffer.Color8(0x99))
     end
     local mw = math.max(3, Screen:scaleBySize(3))
     local mx = math.max(x, math.min(x + self.width - mw, xOf(self.page) - math.floor(mw / 2)))
-    bb:paintRect(mx, y, mw, self.height, Blitbuffer.COLOR_BLACK)
+    Common.rect(bb, mx, y, mw, self.height, Blitbuffer.COLOR_BLACK)
 end
 
 -- wpm bar of a session: the fastest session of the book = the whole width
@@ -4728,14 +4734,14 @@ end
 function WpmBar:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     local r = math.floor(self.height / 2)
-    bb:paintRoundedRect(x, y, self.width, self.height, Blitbuffer.Color8(0xE6), r)
+    Common.roundedRect(bb, x, y, self.width, self.height, Blitbuffer.Color8(0xE6), r)
     local w = math.floor(self.width * math.max(0, math.min(1, self.ratio)))
     if w > 0 then
         w = math.max(w, self.height)
         if self.hatched then
             bb:hatchRect(x, y, w, self.height, math.max(1, math.floor(self.height / 3)), Blitbuffer.COLOR_BLACK)
         else
-            bb:paintRoundedRect(x, y, w, self.height, Blitbuffer.COLOR_DARK_GRAY, r)
+            Common.roundedRect(bb, x, y, w, self.height, Blitbuffer.COLOR_DARK_GRAY, r)
         end
     end
 end

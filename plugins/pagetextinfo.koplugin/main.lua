@@ -856,8 +856,85 @@ PageTextInfo.session_overlay_colors = {
     { _("Light grey"), 0xAA },
 }
 
+-- Colors in color (only offered when the screen is a color one, see the menu): palette + a free hue. They are saved in
+-- "overlay_color" as a "#rrggbb" string; the greys above stay numbers (0x00 ... 0xFF), so old settings keep working.
+-- On a screen that is not color a saved "#rrggbb" is shown as its grey (luminance).
+PageTextInfo.session_overlay_palette = {
+    { _("Red"), "#b3261e" },
+    { _("Orange"), "#c2570c" },
+    { _("Gold"), "#a67c00" },
+    { _("Green"), "#2e7d32" },
+    { _("Teal"), "#00796b" },
+    { _("Blue"), "#1565c0" },
+    { _("Indigo"), "#3949ab" },
+    { _("Purple"), "#7b1fa2" },
+    { _("Pink"), "#c2185b" },
+    { _("Brown"), "#6d4c41" },
+}
+
+-- True on a color screen with color rendering on (Kaleido, Gallery, the emulator with color rendering...)
+function PageTextInfo.screenHasColor()
+    local ok, is_color = pcall(function()
+        if Screen.isColorEnabled then return Screen:isColorEnabled() end
+        return Device:hasColorScreen()
+    end)
+    return ok and is_color and true or false
+end
+
+local function parseHexColor(s)
+    if type(s) ~= "string" then return nil end
+    local r, g, b = s:match("^#(%x%x)(%x%x)(%x%x)$")
+    if not r then return nil end
+    return tonumber(r, 16), tonumber(g, 16), tonumber(b, 16)
+end
+PageTextInfo.parseHexColor = parseHexColor
+
+-- Hue (0-359) to "#rrggbb" with a fixed saturation / value that reads well over a white page
+function PageTextInfo.hueToHex(hue, s, v)
+    s, v = s or 0.85, v or 0.62
+    local h = (hue % 360) / 60
+    local i = math.floor(h)
+    local f = h - i
+    local p, q, t = v * (1 - s), v * (1 - s * f), v * (1 - s * (1 - f))
+    local r, g, b
+    if i == 0 then r, g, b = v, t, p
+    elseif i == 1 then r, g, b = q, v, p
+    elseif i == 2 then r, g, b = p, v, t
+    elseif i == 3 then r, g, b = p, q, v
+    elseif i == 4 then r, g, b = t, p, v
+    else r, g, b = v, p, q end
+    return string.format("#%02x%02x%02x", math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5))
+end
+
+-- Approximate hue (0-359) of a "#rrggbb" (to start the hue spinner where the current color is)
+function PageTextInfo.hexToHue(hex)
+    local r, g, b = parseHexColor(hex)
+    if not r then return 0 end
+    r, g, b = r / 255, g / 255, b / 255
+    local mx, mn = math.max(r, g, b), math.min(r, g, b)
+    local d = mx - mn
+    if d == 0 then return 0 end
+    local h
+    if mx == r then h = ((g - b) / d) % 6
+    elseif mx == g then h = (b - r) / d + 2
+    else h = (r - g) / d + 4 end
+    return math.floor(h * 60 + 0.5) % 360
+end
+
+-- Value saved in "overlay_color" (a grey number or a "#rrggbb") to the Blitbuffer color for the text
+function PageTextInfo.overlayToColor(v)
+    local r, g, b = parseHexColor(v)
+    if r then
+        if PageTextInfo.screenHasColor() then return Blitbuffer.ColorRGB32(r, g, b, 0xFF) end
+        return Blitbuffer.Color8(math.floor(0.299 * r + 0.587 * g + 0.114 * b + 0.5))
+    end
+    return Blitbuffer.Color8(tonumber(v) or PageTextInfo.session_overlay_cfg.color)
+end
+
 function PageTextInfo:getOverlayColor()
-    local c = tonumber(self.settings and self.settings:readSetting("overlay_color"))
+    local raw = self.settings and self.settings:readSetting("overlay_color")
+    if parseHexColor(raw) then return raw:lower() end
+    local c = tonumber(raw)
     return c or PageTextInfo.session_overlay_cfg.color
 end
 
@@ -869,12 +946,100 @@ function PageTextInfo:getOverlayHold()
     return h or PageTextInfo.session_overlay_cfg.hold
 end
 
+-- Menu entry "Big texts color": the greys, and on a color screen also a palette and a free hue.
+-- (It is used in two menus, so it is made here once.)
+function PageTextInfo:overlayColorMenuItem()
+    local function save(value, label)
+        self.settings:saveSetting("overlay_color", value)
+        self.settings:flush()
+        self:showSessionOverlay({ label }) -- preview
+    end
+    local function nameOf(cur)
+        for _i, c in ipairs(PageTextInfo.session_overlay_colors) do
+            if c[2] == cur then return c[1] end
+        end
+        for _i, c in ipairs(PageTextInfo.session_overlay_palette) do
+            if c[2] == cur then return c[1] end
+        end
+        if parseHexColor(cur) then return _("Custom hue") end
+        return nil
+    end
+    return {
+        text_func = function()
+            local name = nameOf(self:getOverlayColor())
+            if name then return T(_("Big texts color: %1"), name) end
+            return _("Big texts color")
+        end,
+        help_text = _([[Color of the big texts over the page (frontlight "Off", margin preset, background of the bottom tap, clock / session time / wpm). The fade out goes from this color to a light grey. On a color screen there are also colors and a free hue.]]),
+        sub_item_table_func = function()
+            local items = {}
+            local function add(c)
+                items[#items + 1] = {
+                    text = c[1],
+                    radio = true,
+                    checked_func = function() return self:getOverlayColor() == c[2] end,
+                    callback = function() save(c[2], c[1]) end,
+                }
+            end
+            for _i, c in ipairs(PageTextInfo.session_overlay_colors) do add(c) end
+            if PageTextInfo.screenHasColor() then
+                items[#items].separator = true
+                for _i, c in ipairs(PageTextInfo.session_overlay_palette) do add(c) end
+                items[#items + 1] = {
+                    text_func = function()
+                        local cur = self:getOverlayColor()
+                        if parseHexColor(cur) and nameOf(cur) == _("Custom hue") then
+                            return T(_("Custom hue: %1"), PageTextInfo.hexToHue(cur))
+                        end
+                        return _("Custom hue...")
+                    end,
+                    radio = true,
+                    checked_func = function()
+                        local cur = self:getOverlayColor()
+                        return parseHexColor(cur) ~= nil and nameOf(cur) == _("Custom hue")
+                    end,
+                    keep_menu_open = true,
+                    callback = function(touchmenu_instance)
+                        local SpinWidget = require("ui/widget/spinwidget")
+                        local cur = self:getOverlayColor()
+                        UIManager:show(SpinWidget:new{
+                            title_text = _("Hue (0 red, 120 green, 240 blue)"),
+                            value = parseHexColor(cur) and PageTextInfo.hexToHue(cur) or 0,
+                            value_min = 0,
+                            value_max = 359,
+                            value_step = 5,
+                            value_hold_step = 30,
+                            wrap = true,
+                            callback = function(spin)
+                                save(PageTextInfo.hueToHex(spin.value), T(_("Hue %1"), spin.value))
+                                if touchmenu_instance then touchmenu_instance:updateItems() end
+                            end,
+                        })
+                    end,
+                }
+            end
+            return items
+        end,
+    }
+end
+
 -- Fade greys from the chosen color to cfg.fade_end (with the default color: cfg.fade_colors as before)
 function PageTextInfo:getOverlayFadeColors(color)
     local cfg = PageTextInfo.session_overlay_cfg
     if color == cfg.color then return cfg.fade_colors end
     local n = #cfg.fade_colors
     local steps = {}
+    local cr, cg, cb = parseHexColor(color)
+    if cr then
+        -- a color: each channel goes from the chosen color to the light grey of the end of the fade
+        local e = cfg.fade_end
+        for i = 1, n do
+            local t = i / n
+            steps[i] = string.format("#%02x%02x%02x",
+                math.floor(cr + (e - cr) * t + 0.5), math.floor(cg + (e - cg) * t + 0.5), math.floor(cb + (e - cb) * t + 0.5))
+        end
+        return steps
+    end
     for i = 1, n do
         steps[i] = math.floor(color + (cfg.fade_end - color) * i / n + 0.5)
     end
@@ -940,7 +1105,7 @@ end
 function SessionOverlay:init()
     local cfg = PageTextInfo.session_overlay_cfg
     -- self:buildTexts(Blitbuffer.Color8(cfg.color))
-    self:buildTexts(Blitbuffer.Color8(self.text_color or cfg.color))
+    self:buildTexts(PageTextInfo.overlayToColor(self.text_color or cfg.color))
     local sw, sh = Screen:getWidth(), Screen:getHeight()
     local n = #self.widgets
     self.positions, self.regions = {}, {}
@@ -964,8 +1129,8 @@ function SessionOverlay:init()
     self.dimen = Geom:new{ x = x1, y = y1, w = x2 - x1, h = y2 - y1 }
 end
 
-function SessionOverlay:setColor(grey)
-    self:buildTexts(Blitbuffer.Color8(grey))
+function SessionOverlay:setColor(grey)   -- a grey number or a "#rrggbb" (fade step)
+    self:buildTexts(PageTextInfo.overlayToColor(grey))
 end
 
 function SessionOverlay:paintTo(bb, x, y)
@@ -984,7 +1149,11 @@ function SessionOverlay:paintTo(bb, x, y)
         for s = 0, steps do
             local px = math.floor(x0 + (x1 - x0) * s / steps - thick / 2)
             local py = math.floor(y0 + (y1 - y0) * s / steps - thick / 2)
-            bb:paintRect(px, py, thick, thick, self.color)
+            if Blitbuffer.isColor8 and not Blitbuffer.isColor8(self.color) and bb.paintRectRGB32 then
+                bb:paintRectRGB32(px, py, thick, thick, self.color)   -- a color (not a grey)
+            else
+                bb:paintRect(px, py, thick, thick, self.color)
+            end
         end
     end
 end
@@ -3210,32 +3379,7 @@ function PageTextInfo:addToMainMenu(menu_items)
                         return true
                     end,
                 },
-                {
-                    text_func = function()
-                        local cur = self:getOverlayColor()
-                        for _i, c in ipairs(PageTextInfo.session_overlay_colors) do
-                            if c[2] == cur then return T(_("Big texts color: %1"), c[1]) end
-                        end
-                        return _("Big texts color")
-                    end,
-                    help_text = _([[Color of the big texts over the page (frontlight "Off", margin preset, background of the bottom tap, clock / session time / wpm). The fade out goes from this color to a light grey.]]),
-                    sub_item_table_func = function()
-                        local items = {}
-                        for _i, c in ipairs(PageTextInfo.session_overlay_colors) do
-                            items[#items + 1] = {
-                                text = c[1],
-                                radio = true,
-                                checked_func = function() return self:getOverlayColor() == c[2] end,
-                                callback = function()
-                                    self.settings:saveSetting("overlay_color", c[2])
-                                    self.settings:flush()
-                                    self:showSessionOverlay({ c[1] }) -- preview
-                                end,
-                            }
-                        end
-                        return items
-                    end,
-                },
+                self:overlayColorMenuItem(),
                 {
                     text_func = function()
                         return T(_("Big texts duration: %1 s"), self:getOverlayHold())
@@ -3717,32 +3861,7 @@ This is to be active only if the option flash buttons and menu items or the opti
                         return true
                     end,
                 },
-                {
-                    text_func = function()
-                        local cur = self:getOverlayColor()
-                        for _i, c in ipairs(PageTextInfo.session_overlay_colors) do
-                            if c[2] == cur then return T(_("Big texts color: %1"), c[1]) end
-                        end
-                        return _("Big texts color")
-                    end,
-                    help_text = _([[Color of the big texts over the page (frontlight "Off", margin preset, background of the bottom tap, clock / session time / wpm). The fade out goes from this color to a light grey.]]),
-                    sub_item_table_func = function()
-                        local items = {}
-                        for _i, c in ipairs(PageTextInfo.session_overlay_colors) do
-                            items[#items + 1] = {
-                                text = c[1],
-                                radio = true,
-                                checked_func = function() return self:getOverlayColor() == c[2] end,
-                                callback = function()
-                                    self.settings:saveSetting("overlay_color", c[2])
-                                    self.settings:flush()
-                                    self:showSessionOverlay({ c[1] }) -- preview
-                                end,
-                            }
-                        end
-                        return items
-                    end,
-                },
+                self:overlayColorMenuItem(),
                 {
                     text_func = function()
                         return T(_("Big texts duration: %1 s"), self:getOverlayHold())
@@ -3810,6 +3929,43 @@ This is to be active only if the option flash buttons and menu items or the opti
 
                         return true
                     end,
+                },
+                {
+                    text_func = function()
+                        local choice = self.settings:readSetting("bottom_color") or "auto"
+                        local names = { auto = _("auto"), always = _("always"), never = _("never") }
+                        return T(_("Bottom picture in color: %1"), names[choice] or names.auto)
+                    end,
+                    help_text = _([[Show the bottom picture (bookshelf hero / cover text of custombg) in color. Auto: only when the screen is a color one with color rendering on. Always / never: forced. Needs a custombg that supports it.]]),
+                    keep_menu_open = true,
+                    sub_item_table = (function()
+                        local items = {}
+                        local choices = {
+                            { "auto", _("Auto (color on a color screen)") },
+                            { "always", _("Always color") },
+                            { "never", _("Never (grays)") },
+                        }
+                        for _i, c in ipairs(choices) do
+                            table.insert(items, {
+                                text = c[2],
+                                radio = true,
+                                checked_func = function()
+                                    return (self.settings:readSetting("bottom_color") or "auto") == c[1]
+                                end,
+                                callback = function(touchmenu_instance)
+                                    self.settings:saveSetting("bottom_color", c[1])
+                                    self.settings:flush()
+                                    -- picture made again with the new choice (it also asks for the repaint)
+                                    local custombg = self.ui and self.ui.custombg
+                                    local mode = custombg and custombg.getBottomMode and custombg:getBottomMode()
+                                    if mode then pcall(self.buildBottomHero, self, mode) end
+                                    if touchmenu_instance then touchmenu_instance:updateItems() end
+                                    return true
+                                end,
+                            })
+                        end
+                        return items
+                    end)(),
                 },
                 {
                     text = _("Show page turn time"),
@@ -5522,14 +5678,15 @@ local function bottomHeroSignature(ui, mode, plain)
     if not (ui and ui.document) then return nil end
     local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
     local file = tostring(ui.document.file)
-    if plain then return table.concat({ mode, "plain", file, screen_w, screen_h }, "|") end
+    local color = tostring(PageTextInfo.screenHasColor())   -- color rendering switched: the picture is made again
+    if plain then return table.concat({ mode, "plain", file, screen_w, screen_h, color }, "|") end
     local width = math.floor(screen_w * HERO_SETT.width_pct / 100)
     local side_w = math.floor(width * 0.40)
     local ch_w = math.max(40, math.floor(side_w * (HERO_SETT.chapter_bar_scale or 0.8)))
     local pct = heroCurrentPct(ui) or 0
     local ch = heroChapterPct(ui)
     return table.concat({
-        mode, file, screen_w, screen_h,
+        mode, file, screen_w, screen_h, color,
         math.floor(pct * side_w),
         ch and math.floor(ch * ch_w) or -1,
     }, "|")
@@ -5594,10 +5751,39 @@ local function paintHeroCorners(bb, w, h)
     bb:paintRect(w - len, h - th, len, th, c)   bb:paintRect(w - th, h - len, th, len, c)
 end
 
+-- Color of the bottom picture (hero / cover text). Setting "bottom_color" of pagetextinfo.lua:
+--   "auto" (default): color when the screen is a color one with color rendering on (Kaleido, Gallery...)
+--   "always": color whatever the screen says (for a device that does not report its color screen well)
+--   "never": grays only, as before
+-- Needs a custombg that paints the colors: it must set custombg.supportsBottomColor = true and use the 4th argument
+-- of setBottomImage (the RGB32 copy). With an older custombg this is false and nothing changes.
+function PageTextInfo:wantBottomColor(custombg)
+    if not (custombg and custombg.supportsBottomColor) then return false end
+    local choice = self.settings and self.settings:readSetting("bottom_color") or "auto"
+    if choice == "never" then return false end
+    if choice == "always" then return true end
+    return PageTextInfo.screenHasColor()
+end
+
 -- Builds the hero picture with the current progress and hands it to the custombg plugin
 -- opts.page_turn (from onPageUpdate): nothing is made when the picture would look the same as the one on screen,
 -- the cached hero card is reused, and no repaint is asked for (the page turn already repaints the reader).
+-- On a color screen (see wantBottomColor) the same picture is also painted in an RGB32 buffer, opaque on white. The
+-- gray one stays the mask (shape / transparency, as always) and the RGB32 one gives the colors that fill it.
+-- The picture is always made as in day mode: the widgets that build it (the cover ImageWidget) pre-invert their image
+-- while Screen.night_mode is on, so that it looks normal once the screen is inverted. Here the picture is shown
+-- inverted on purpose (like the text of the page in night mode: cover and hero in negative), and custombg's painter
+-- already inverts it with the night mode, so it is built without that pre-inversion. Restored always.
 function PageTextInfo:buildBottomHero(mode, opts)
+    local was_night = Screen.night_mode
+    Screen.night_mode = false
+    local ok, res = pcall(self._buildBottomHero, self, mode, opts)
+    Screen.night_mode = was_night
+    if not ok then error(res, 0) end
+    return res
+end
+
+function PageTextInfo:_buildBottomHero(mode, opts)
     local custombg = self.ui and self.ui.custombg
     if not (custombg and custombg.setBottomImage) or not mode then return false end
     local page_turn = opts and opts.page_turn
@@ -5625,6 +5811,9 @@ function PageTextInfo:buildBottomHero(mode, opts)
                 { side = true, ui = self.ui, page_turn = page_turn }
             )
         end
+        -- DIAGNOSTIC (night mode): look for "pagetextinfo bottom" in crash.log. Remove when it is solved.
+        logger.warn("pagetextinfo bottom: mode=" .. tostring(mode) .. " hero_built=" .. tostring(hero ~= nil)
+            .. " night=" .. tostring(Screen.night_mode) .. " color=" .. tostring(self:wantBottomColor(custombg)))
         if not hero then return false end
         local style = plain and "plain" or (HERO_SETT.frame_style or "rule")
         -- square corners: the picture is a buffer, so rounded ones would show white wedges over the text
@@ -5646,6 +5835,16 @@ function PageTextInfo:buildBottomHero(mode, opts)
         local bb = Blitbuffer.new(size.w, size.h, Blitbuffer.TYPE_BB8)
         bb:fill(Blitbuffer.COLOR_WHITE)
         frame:paintTo(bb, 0, top)
+        -- color copy: same widget, painted again before it is freed
+        local bbc
+        if self:wantBottomColor(custombg) then
+            local ok_c, c = pcall(Blitbuffer.new, size.w, size.h, Blitbuffer.TYPE_BBRGB32)
+            if ok_c and c then
+                bbc = c
+                bbc:fill(Blitbuffer.COLOR_WHITE)
+                frame:paintTo(bbc, 0, top)
+            end
+        end
         if not plain then
             -- Bottom edge of the hero: the card paints things below its own size (the shadow of the cover, its
             -- soft lower edge), and they land in the bottom padding of the frame, where in the mask they show as a
@@ -5655,11 +5854,13 @@ function PageTextInfo:buildBottomHero(mode, opts)
             local pad = Screen:scaleBySize(HERO_SETT.bottom_padding)
             local clear_from = top + border + pad + hero_h
             local clear_h = size.h - border - clear_from
-            if clear_h > 0 then
-                bb:paintRect(border, clear_from, size.w - 2 * border, clear_h, Blitbuffer.COLOR_WHITE)
-            end
-            if border > 0 then
-                bb:paintRect(0, size.h - border, size.w, border, Blitbuffer.COLOR_BLACK)
+            for _b, buf in ipairs(bbc and { bb, bbc } or { bb }) do
+                if clear_h > 0 then
+                    buf:paintRect(border, clear_from, size.w - 2 * border, clear_h, Blitbuffer.COLOR_WHITE)
+                end
+                if border > 0 then
+                    buf:paintRect(0, size.h - border, size.w, border, Blitbuffer.COLOR_BLACK)
+                end
             end
         end
         if keep_card then
@@ -5668,17 +5869,30 @@ function PageTextInfo:buildBottomHero(mode, opts)
         else
             pcall(function() frame:free() end)
         end
-        if style == "rule" then
-            paintHeroRule(bb, size.w, top)
-        elseif style == "corners" then
-            paintHeroCorners(bb, size.w, size.h)
+        for _b, buf in ipairs(bbc and { bb, bbc } or { bb }) do
+            if style == "rule" then
+                paintHeroRule(buf, size.w, top)
+            elseif style == "corners" then
+                paintHeroCorners(buf, size.w, size.h)
+            end
         end
-        bb:invert()
+        -- Gray screen (or color rendering off): the RGB copy is the gray picture itself (r = g = b). custombg paints it with
+        -- the same direct painter as the colors, which works in night mode too (the mask does not show on the inverted
+        -- buffer of the night mode). Made before the mask is inverted.
+        if not bbc and custombg.supportsBottomColor then
+            local ok_g, g = pcall(Blitbuffer.new, size.w, size.h, Blitbuffer.TYPE_BBRGB32)
+            if ok_g and g then
+                g:fill(Blitbuffer.COLOR_WHITE)
+                g:blitFrom(bb, 0, 0, 0, 0, size.w, size.h)
+                bbc = g
+            end
+        end
+        bb:invert()   -- only the gray one: it is the mask. The RGB copy is left as painted
         -- the cover text banner sits flush with the bottom edge of the screen; the hero keeps a small gap
         local gap = plain and 0 or Screen:scaleBySize(HERO_SETT.outer_gap)
         -- height taken at the bottom of the screen (picture + gap), used for the bottom margin
         self.bottom_picture_px = size.h + gap
-        custombg:setBottomImage(bb, gap, true)
+        custombg:setBottomImage(bb, gap, true, bbc)   -- bbc: nil on a gray screen
         self._bottom_hero_plain = plain
         local ok_sig, sig = pcall(bottomHeroSignature, self.ui, mode, plain)
         self._bottom_hero_sig = ok_sig and sig or nil

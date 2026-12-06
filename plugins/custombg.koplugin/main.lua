@@ -103,6 +103,8 @@ local CustomBg = WidgetContainer:extend{
     _bg_reapply_timer = nil,
     _bg_last_sw = nil,
     _bg_last_sh = nil,
+    -- pagetextinfo looks at this: setBottomImage accepts a 4th argument, the same picture in colors (see below)
+    supportsBottomColor = true,
 }
 
 -- ==================== Background features ====================
@@ -204,13 +206,21 @@ end
 -- Speed: on a grayscale e-ink screen (Kindle Paperwhite etc.) the background is stored as an 8-bit grayscale PNG.
 -- crengine decodes/blits this image on every page paint; an RGB image is ~3x more data to decode and convert for nothing.
 -- Only done when the screen is positively known to be grayscale; colour screens keep the old behaviour.
-local function isGrayscaleScreen()
-    local ok, is_color = pcall(function()
+-- Color rendering ON in a color screen (the real setting "Color rendering"; a color screen with it off counts as gray).
+-- true / false, or nil when it cannot be known.
+local function colorRenderingOn()
+    local ok, v = pcall(function()
+        if type(Screen.isColorEnabled) == "function" then return Screen:isColorEnabled() end
         if type(Screen.isColorScreen) == "function" then return Screen:isColorScreen() end
         if type(Device.hasColorScreen) == "function" then return Device:hasColorScreen() end
         return nil
     end)
-    return ok and is_color == false
+    if not ok or v == nil then return nil end
+    return v and true or false
+end
+
+local function isGrayscaleScreen()
+    return colorRenderingOn() == false
 end
 
 -- Returns a new 8-bit grayscale copy of bb and frees bb. On any failure returns bb unchanged.
@@ -358,8 +368,7 @@ end
 -- Colour screens (emulator, Kaleido, ...) keep the colours of the picture: the pieces are RGB32 (r,g,b,alpha) instead of
 -- 8-bit gray + alpha. Grayscale e-ink screens are not affected (same cache files as before).
 local function overlayIsColor()
-    local ok, c = pcall(function() return Screen:isColorScreen() end)
-    return ok and c == true
+    return colorRenderingOn() == true
 end
 
 local function overlayCachePath(source_path)
@@ -703,6 +712,37 @@ function CustomBg:_multiplyColorPiece(bb, p, dx, dy)
     end
 end
 
+-- Gray pieces ("multiply" layer: gray 0, alpha = 255 - gray) on the INVERTED screen buffer of the night mode (the blit
+-- functions do not show them there): direct memory access, the stored values are the inverted ones, so
+-- stored = 255 - (255 - stored) * gray / 255. Unrotated RGB32 or 8 bit screen buffers only.
+function CustomBg:_multiplyGrayPieceInverse(bb, p, dx, dy)
+    local t = bb:getType()
+    local bpp = (t == Blitbuffer.TYPE_BBRGB32 and 4) or (t == Blitbuffer.TYPE_BB8 and 1) or nil
+    if not bpp or bb:getRotation() ~= 0 then error("unsupported screen buffer") end
+    local dst = ffi.cast("uint8_t*", bb.data)
+    local dstride = tonumber(bb.stride)
+    local src = ffi.cast("uint8_t*", p.bb.data)
+    local sstride = tonumber(p.bb.stride)
+    local bw, bh = bb:getWidth(), bb:getHeight()
+    local nch = (bpp == 4) and 3 or 1
+    for y = 0, p.h - 1 do
+        local py = dy + y
+        if py >= 0 and py < bh then
+            for xx = 0, p.w - 1 do
+                local a = src[y * sstride + 2 * xx + 1]
+                local px = dx + xx
+                if a ~= 0 and px >= 0 and px < bw then
+                    local g = 255 - a
+                    local o = py * dstride + px * bpp
+                    for c = 0, nch - 1 do
+                        dst[o + c] = 255 - math.floor((255 - dst[o + c]) * g / 255)
+                    end
+                end
+            end
+        end
+    end
+end
+
 function CustomBg:_paintOverlay(bb, x, y)
     local ov = self._overlay
     if not ov then return end
@@ -710,6 +750,9 @@ function CustomBg:_paintOverlay(bb, x, y)
         if self._overlay_color and self._overlay_multiply then
             local ok, err = pcall(self._multiplyColorPiece, self, bb, p, (x or 0) + p.x, (y or 0) + p.y)
             if not ok then logger.warn("CustomBg: colour piece failed: " .. tostring(err)) end
+        elseif self._overlay_multiply and bb:getInverse() == 1 then
+            local ok, err = pcall(self._multiplyGrayPieceInverse, self, bb, p, (x or 0) + p.x, (y or 0) + p.y)
+            if not ok then logger.warn("CustomBg: gray piece failed in night mode: " .. tostring(err)) end
         else
             pcall(self._overlay_multiply and (bb.pmulalphablitFrom or bb.alphablitFrom) or bb.alphablitFrom, bb, p.bb, (x or 0) + p.x, (y or 0) + p.y, 0, 0, p.w, p.h)
         end
@@ -2398,9 +2441,14 @@ function CustomBg:onRedrawCurrentView() self:invalidateLineCache() end
 -- makes it: the bookshelf hero or the cover text, see getBottomMode). The plugin owns the buffer: it is freed when the picture is
 -- replaced or removed, and when the book is closed.
 -- as_mask: bb is an 8 bit buffer used as the opacity of black (255 = black, 0 = nothing), so the page shows through
-function CustomBg:setBottomImage(bb, margin, as_mask)
+-- color_bb (optional): the same picture in colors, RGB32, same size as bb, opaque on white. It is painted instead of the
+-- mask when the screen buffer is RGB32 (color screen with color rendering on): "multiplied" with the page, so white
+-- lets the page show through (same transparency as the mask), black stays black and the colors tint the page.
+-- It is freed together with bb. Without it (or on a gray screen) the mask is used as always.
+function CustomBg:setBottomImage(bb, margin, as_mask, color_bb)
     self:clearBottomImage()
     self._bottom_image = bb
+    self._bottom_color_image = color_bb
     self._bottom_margin = margin or 0
     self._bottom_is_mask = as_mask and true or false
 end
@@ -2409,7 +2457,11 @@ function CustomBg:clearBottomImage()
     if self._bottom_image then
         pcall(function() self._bottom_image:free() end)
     end
+    if self._bottom_color_image then
+        pcall(function() self._bottom_color_image:free() end)
+    end
     self._bottom_image = nil
+    self._bottom_color_image = nil
 end
 
 function CustomBg:hasBottomImage()
@@ -2502,16 +2554,110 @@ function CustomBg:setPictureEnabled(on)
     end
 end
 
+-- Paints the color picture over the page: page * picture / 255 per channel (white = the page stays, black = black,
+-- colors tint it). The area is copied to a plain RGB32 buffer, multiplied there with direct memory access, and copied back,
+-- so it also works when the screen buffer is rotated (landscape). Only the visible part is handled.
+function CustomBg:_paintBottomColor(bb, img, dx, dy)
+    local w, h = img:getWidth(), img:getHeight()
+    local bw, bh = bb:getWidth(), bb:getHeight()
+    local x0, y0 = math.max(0, dx), math.max(0, dy)
+    local x1, y1 = math.min(bw, dx + w), math.min(bh, dy + h)
+    if x1 <= x0 or y1 <= y0 then return end
+    local rw, rh = x1 - x0, y1 - y0
+    local sx, sy = x0 - dx, y0 - dy
+    if bb:getInverse() == 1 then
+        -- Night mode without hardware inversion (emulator, ...): the screen buffer stores the INVERTED values (what is
+        -- shown = what is stored). The page is logically "page * picture / 255", so what is stored must be
+        -- 255 - (255 - stored) * picture / 255: the same picture as in day mode, inverted, like the text of the page.
+        -- Direct memory access, so only for an unrotated buffer.
+        if bb:getRotation() ~= 0 then error("inverted and rotated screen buffer") end
+        local dst = ffi.cast("uint8_t*", bb.data)
+        local dstride = tonumber(bb.stride)
+        local src = ffi.cast("uint8_t*", img.data)
+        local sstride = tonumber(img.stride)
+        for y = 0, rh - 1 do
+            local so = (sy + y) * sstride + sx * 4
+            local d = (y0 + y) * dstride + x0 * 4
+            for _ = 0, rw - 1 do
+                local r, g, b = src[so], src[so + 1], src[so + 2]
+                if r ~= 255 or g ~= 255 or b ~= 255 then
+                    dst[d] = 255 - math.floor((255 - dst[d]) * r / 255)
+                    dst[d + 1] = 255 - math.floor((255 - dst[d + 1]) * g / 255)
+                    dst[d + 2] = 255 - math.floor((255 - dst[d + 2]) * b / 255)
+                end
+                so = so + 4
+                d = d + 4
+            end
+        end
+        return
+    end
+    local region = Blitbuffer.new(rw, rh, Blitbuffer.TYPE_BBRGB32)
+    local ok, err = pcall(function()
+        region:blitFrom(bb, 0, 0, x0, y0, rw, rh)
+        local dst = ffi.cast("uint8_t*", region.data)
+        local dstride = tonumber(region.stride)
+        local src = ffi.cast("uint8_t*", img.data)
+        local sstride = tonumber(img.stride)
+        for y = 0, rh - 1 do
+            local so = (sy + y) * sstride + sx * 4
+            local d = y * dstride
+            for _ = 0, rw - 1 do
+                local r, g, b = src[so], src[so + 1], src[so + 2]
+                if r ~= 255 or g ~= 255 or b ~= 255 then   -- white: the page is left as it is
+                    dst[d] = math.floor(dst[d] * r / 255)
+                    dst[d + 1] = math.floor(dst[d + 1] * g / 255)
+                    dst[d + 2] = math.floor(dst[d + 2] * b / 255)
+                end
+                so = so + 4
+                d = d + 4
+            end
+        end
+        bb:blitFrom(region, x0, y0, 0, 0, rw, rh)
+    end)
+    region:free()
+    if not ok then error(err, 0) end
+end
+
 function CustomBg:_paintBottomImage(bb, x, y)
     local img = self._bottom_image
+    -- DIAGNOSTIC (night mode): one log line each time the state changes, to see why the picture may not show.
+    -- Look for "CustomBg bottom" in crash.log. Remove when it is solved.
+    do
+        local w0, h0 = img and img:getWidth() or 0, img and img:getHeight() or 0
+        local key = table.concat({
+            "image=" .. tostring(img ~= nil), "mode=" .. tostring(self:getBottomMode()),
+            "bbtype=" .. tostring(bb:getType()), "inverse=" .. tostring(bb:getInverse()),
+            "night=" .. tostring(Screen.night_mode), "color_img=" .. tostring(self._bottom_color_image ~= nil),
+            "mask=" .. tostring(self._bottom_is_mask), "size=" .. w0 .. "x" .. h0,
+            "bb=" .. bb:getWidth() .. "x" .. bb:getHeight(), "margin=" .. tostring(self._bottom_margin),
+        }, " ")
+        if key ~= self._bottom_diag_key then
+            self._bottom_diag_key = key
+            logger.warn("CustomBg bottom: " .. key)
+        end
+    end
     if not img then return end
     local w, h = img:getWidth(), img:getHeight()
     local dx = (x or 0) + math.floor((bb:getWidth() - w) / 2)
     local dy = (y or 0) + bb:getHeight() - h - (self._bottom_margin or 0)
+    -- Colors: only with a color picture and an RGB32 screen buffer (day mode, hardware night mode, or the inverted
+    -- buffer of the software night mode, see _paintBottomColor). Anything else (or an error) falls back to the mask below.
+    local cimg = self._bottom_color_image
+    if cimg and bb:getType() == Blitbuffer.TYPE_BBRGB32
+       and cimg:getWidth() == w and cimg:getHeight() == h then
+        local ok, err = pcall(self._paintBottomColor, self, bb, cimg, dx, dy)
+        if ok then return end
+        logger.warn("CustomBg: color bottom picture failed, using the mask: " .. tostring(err))
+    end
+    local ok_m, err_m
     if self._bottom_is_mask then
-        pcall(bb.colorblitFrom, bb, img, dx, dy, 0, 0, w, h, Blitbuffer.COLOR_BLACK)
+        ok_m, err_m = pcall(bb.colorblitFrom, bb, img, dx, dy, 0, 0, w, h, Blitbuffer.COLOR_BLACK)
     else
-        pcall(bb.blitFrom, bb, img, dx, dy, 0, 0, w, h)
+        ok_m, err_m = pcall(bb.blitFrom, bb, img, dx, dy, 0, 0, w, h)
+    end
+    if not ok_m and self._bottom_mask_err ~= tostring(err_m) then
+        self._bottom_mask_err = tostring(err_m)   -- the error used to be swallowed silently
+        logger.warn("CustomBg: bottom picture mask failed: " .. tostring(err_m))
     end
 end
 
@@ -3441,7 +3587,19 @@ end
 
 function CustomBg:startNightModeChecker()
     self._last_night_mode = Screen.night_mode
+    self._last_color_rendering = colorRenderingOn()
     self:_scheduleNightCheck()
+end
+
+-- "Color rendering" was switched on / off: the background (pieces in color or gray, classic image in color or gray) and the
+-- bottom picture (hero / cover text, made in color or gray) are made again, so the change shows without a page turn.
+function CustomBg:_onColorRenderingChanged()
+    if not self.ui or not self.ui.document then return end
+    self:_invalidateBgDedup()
+    pcall(self.loadBackgroundByName, self, nil, true)
+    if self:getBottomMode() then
+        pcall(self.refreshBottomImage, self)
+    end
 end
 
 function CustomBg:_scheduleNightCheck()
@@ -3469,6 +3627,11 @@ function CustomBg:_checkNightMode()
             end)
             logger.dbg("CustomBg: Polling detected a night-mode change, switching to " .. new_scene)
         end
+    end
+    local color_now = colorRenderingOn()
+    if self._last_color_rendering ~= color_now then
+        self._last_color_rendering = color_now
+        UIManager:nextTick(function() self:_onColorRenderingChanged() end)
     end
     self:_scheduleNightCheck()
 end

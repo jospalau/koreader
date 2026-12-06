@@ -472,7 +472,7 @@ function LibraryBooks:paintTo(bb, x, y)
         bb:paintBorder(bx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
         if b.progress then
             local pw = math.floor(b.progress * bar_w)
-            if pw > 0 then bb:paintRect(bx, by, pw, bar_h, Blitbuffer.COLOR_BLACK) end
+            if pw > 0 then Common.rect(bb, bx, by, pw, bar_h, Blitbuffer.COLOR_BLACK) end
             paintText(bb, string.format("%d%%", math.floor(b.progress * 100 + 0.5)), self.face,
                       bx + bar_w + Size.padding.default, ry)
         end
@@ -490,7 +490,7 @@ function LibraryBooks:paintTo(bb, x, y)
         paintText(bb, table.concat(parts, " · "), self.small_face, cx,
                   ry + self.text_h + Size.padding.default, W)
         if i < last then
-            bb:paintRect(cx, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+            Common.rect(bb, cx, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
     local nb_screens = math.ceil(#self.items / self.rows_per_screen)
@@ -541,7 +541,7 @@ local function paintTiles(bb, x, y, w, tiles, value_face, label_face, value_h)
         paintColored(bb, t[2], label_face, tx + math.floor((cw - lw) / 2), y + value_h + Size.padding.small,
                      COLOR_MUTED, false, cw)
         if i > 1 then
-            bb:paintRect(tx, y + Size.padding.small, Size.line.thin, value_h, COLOR_TRACK)
+            Common.rect(bb, tx, y + Size.padding.small, Size.line.thin, value_h, COLOR_TRACK)
         end
     end
 end
@@ -690,7 +690,7 @@ function LibraryCalendar:paintMonth(bb, mx, my, key, today)
         else
             local secs = data.day_secs[day]
             local level = dayLevel(secs)
-            local fill = Blitbuffer.Color8(LEVEL_FILL[level])
+            local fill = Common.levelFill(level)
             if level > 0 then
                 days_read = days_read + 1
                 secs_read = secs_read + secs
@@ -730,7 +730,7 @@ function LibraryCalendar:paintMonth(bb, mx, my, key, today)
         paintColored(bb, letters[c + 1], self.letter_face, mx + c * step + math.floor((size - lw) / 2), hy, COLOR_MUTED)
     end
     -- A thin line under the title
-    bb:paintRect(mx, hy - math.floor(Size.padding.default / 2), grid_w, Size.line.thin, COLOR_TRACK)
+    Common.rect(bb, mx, hy - math.floor(Size.padding.default / 2), grid_w, Size.line.thin, COLOR_TRACK)
     return days_read, secs_read
 end
 
@@ -765,14 +765,14 @@ function LibraryCalendar:paintTo(bb, x, y)
     end
     local lx = x + math.floor((self.width - legend_w) / 2)
     for level = 1, 4 do
-        roundedRect(bb, lx, ly + math.floor((self.small_h - sq) / 2), sq, sq, Blitbuffer.Color8(LEVEL_FILL[level]), sq_r)
+        roundedRect(bb, lx, ly + math.floor((self.small_h - sq) / 2), sq, sq, Common.levelFill(level), sq_r)
         lx = lx + sq + Size.padding.small
         lx = lx + paintColored(bb, LEGEND_LABELS[level], self.small_face, lx, ly, COLOR_MUTED) + item_gap
     end
 
     -- Tiles: the six months shown, then the streaks and the best day
     local ty = ly + self.legend_h + Size.padding.large
-    bb:paintRect(x + self.pad, ty, self.width - 2 * self.pad, Size.line.thin, COLOR_TRACK)
+    Common.rect(bb, x + self.pad, ty, self.width - 2 * self.pad, Size.line.thin, COLOR_TRACK)
     ty = ty + Size.padding.large
     local tiles = {
         { tostring(days_read), days_read == 1 and "day read" or "days read" },
@@ -858,14 +858,14 @@ function LibrarySessions:paintTo(bb, x, y)
         cx = cx + self.dur_w + self.sp
         local ww = math.floor((s.wpm or 0) * self.bar_w / max_wpm)
         if ww > 0 then
-            bb:paintRect(cx, by, ww, bar_h, Blitbuffer.COLOR_DARK_GRAY)
+            Common.rect(bb, cx, by, ww, bar_h, Common.ink("dark"))
         end
         cx = cx + self.bar_w + self.sp
         paintText(bb, tostring(s.wpm or 0), self.face, cx, ty)
         -- Thin line between days
         local nxt = self.items[i + 1]
         if nxt and i < last and os.date("%Y%m%d", s.start_time) ~= os.date("%Y%m%d", nxt.start_time) then
-            bb:paintRect(x + self.pad, ry + self.row_h - 1, self.width - 2 * self.pad, 1, Blitbuffer.COLOR_GRAY)
+            Common.rect(bb, x + self.pad, ry + self.row_h - 1, self.width - 2 * self.pad, 1, Blitbuffer.COLOR_GRAY)
         end
     end
     local nb_screens = math.ceil(#self.items / self.rows_per_screen)
@@ -896,8 +896,8 @@ local function paintBars(self, bb, x, y, buckets, value_of, max_value, tone_of, 
         local v = value_of(bk)
         if v and v > 0 and max_value > 0 then
             local bh = math.max(2, math.floor(v * ch / max_value))
-            bb:paintRect(bx, base - bh, bw, bh, tone_of(bk))
-            bb:paintRect(bx, base - bh, bw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+            Common.rect(bb, bx, base - bh, bw, bh, tone_of(bk))
+            Common.rect(bb, bx, base - bh, bw, Size.line.thick, Blitbuffer.COLOR_BLACK)
             if under_label and slot >= textWidth("00h", face) + 2 then
                 local str = under_label(bk)
                 paintText(bb, str, face, bx + math.floor((bw - textWidth(str, face)) / 2), base - bh - th - 2)
@@ -909,7 +909,7 @@ local function paintBars(self, bb, x, y, buckets, value_of, max_value, tone_of, 
                       base + Size.line.thick + Size.padding.small)
         end
     end
-    bb:paintRect(cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
+    Common.rect(bb, cx0, base, cw, Size.line.thick, Blitbuffer.COLOR_BLACK)
     if avg_value and max_value > 0 then
         local ay = base - math.floor(avg_value * ch / max_value)
         dashedLine(bb, cx0, ay, cx0 + cw, ay, Size.line.medium, Blitbuffer.COLOR_BLACK)
@@ -1171,7 +1171,7 @@ function LibraryFonts:paintTo(bb, x, y)
         local by = ry + math.floor((th - bar_h) / 2)
         bb:paintBorder(cx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
         if ww > 0 then
-            bb:paintRect(cx, by, ww, bar_h, i == 1 and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY)
+            Common.rect(bb, cx, by, ww, bar_h, i == 1 and Common.ink("black") or Common.ink("dark"))
         end
         cx = cx + bar_w + Size.padding.default
         paintText(bb, string.format("%d wpm", acc.wpm), face, cx, ry)
@@ -1183,7 +1183,7 @@ function LibraryFonts:paintTo(bb, x, y)
         end
         paintText(bb, details, self.small_face, x + self.pad + name_w, ry + th + Size.padding.small, bar_w + num_w)
         if i < last then
-            bb:paintRect(x + self.pad, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
+            Common.rect(bb, x + self.pad, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
     -- The notes, under the rows (always at the same height, whatever the screen of rows shown). With several
@@ -1545,8 +1545,8 @@ function BookCard:paintTo(bb, x, y)
     local W = self.inner_w
     -- Window: white, thick black border, a light shadow on the right and bottom
     local shadow = Screen:scaleBySize(4)
-    bb:paintRect(x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
-    bb:paintRect(x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
+    Common.rect(bb, x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
+    Common.rect(bb, x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
     bb:paintBorder(x0, y0, d.w, d.h, Size.border.thick, Blitbuffer.COLOR_BLACK)
     -- Title and author
     self.title_box:paintTo(bb, ix, y0 + self.y_title)
@@ -1556,10 +1556,10 @@ function BookCard:paintTo(bb, x, y)
     -- Progress: bar over the whole width, with the percentage under its end
     local py = y0 + self.y_progress
     local ph = self.progress_h
-    bb:paintRect(ix, py, W, ph, Blitbuffer.COLOR_LIGHT_GRAY)
+    Common.rect(bb, ix, py, W, ph, Blitbuffer.COLOR_LIGHT_GRAY)
     local pct = b.progress or 0
     if pct > 0 then
-        bb:paintRect(ix, py, math.max(2, math.floor(W * pct)), ph, Blitbuffer.COLOR_BLACK)
+        Common.rect(bb, ix, py, math.max(2, math.floor(W * pct)), ph, Blitbuffer.COLOR_BLACK)
     end
     local ptext = b.progress and string.format("%d%% of the book", math.floor(pct * 100 + 0.5)) or "progress unknown"
     local ptw = textWidth(ptext, self.label_face)
@@ -1578,11 +1578,11 @@ function BookCard:paintTo(bb, x, y)
         local tx = ix + (i - 1) * tw
         paintTile(self, bb, tx, ty, tw, t[1], t[2])
         if i > 1 then
-            bb:paintRect(tx, ty + Size.padding.small, Size.line.thin, self.tiles_h - Size.padding.small,
+            Common.rect(bb, tx, ty + Size.padding.small, Size.line.thin, self.tiles_h - Size.padding.small,
                          Blitbuffer.COLOR_LIGHT_GRAY)
         end
     end
-    bb:paintRect(ix, ty + self.tiles_h + math.floor(self.gap / 2), W, Size.line.thin, Blitbuffer.COLOR_LIGHT_GRAY)
+    Common.rect(bb, ix, ty + self.tiles_h + math.floor(self.gap / 2), W, Size.line.thin, Blitbuffer.COLOR_LIGHT_GRAY)
     -- Speed of each session: one bar per session, oldest on the left, dashed line at the average
     local sy = y0 + self.y_spark
     paintMuted(bb, #self.bars < #(b.session_list or {}) and
@@ -1600,10 +1600,10 @@ function BookCard:paintTo(bb, x, y)
             local bx = ix + math.floor((i - 1) * slot)
             local bw = math.max(1, math.floor(i * slot) - math.floor((i - 1) * slot) - bgap)
             local bh = math.max(2, math.floor(s.wpm * self.spark_h / max_wpm))
-            bb:paintRect(bx, base - bh, bw, bh, i == #self.bars and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY)
+            Common.rect(bb, bx, base - bh, bw, bh, i == #self.bars and Common.ink("black") or Common.ink("dark"))
         end
     end
-    bb:paintRect(ix, base, W, Size.line.medium, Blitbuffer.COLOR_BLACK)
+    Common.rect(bb, ix, base, W, Size.line.medium, Blitbuffer.COLOR_BLACK)
     if b.wpm > 0 then
         local ay = base - math.floor(math.min(b.wpm, max_wpm) * self.spark_h / max_wpm)
         dashedLine(bb, ix, ay, ix + W, ay, Size.line.medium, Blitbuffer.COLOR_BLACK)
@@ -1761,8 +1761,8 @@ function DayCard:paintTo(bb, x, y)
     local ix, W = x0 + self.pad, self.inner_w
     -- Window: white, thick black border, a light shadow on the right and bottom
     local shadow = Screen:scaleBySize(4)
-    bb:paintRect(x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
-    bb:paintRect(x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
+    Common.rect(bb, x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
+    Common.rect(bb, x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
     bb:paintBorder(x0, y0, d.w, d.h, Size.border.thick, Blitbuffer.COLOR_BLACK)
     local cy = y0 + self.pad
     paintColored(bb, self.title, self.title_face, ix, cy, COLOR_MUTED, true, W)
@@ -1993,8 +1993,8 @@ function MonthCard:paintTo(bb, x, y)
     self.day_hits = {}
     -- Window: white, thick black border, a light shadow on the right and bottom
     local shadow = Screen:scaleBySize(4)
-    bb:paintRect(x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
-    bb:paintRect(x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
+    Common.rect(bb, x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
+    Common.rect(bb, x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
     bb:paintBorder(x0, y0, d.w, d.h, Size.border.thick, Blitbuffer.COLOR_BLACK)
     local ix = x0 + self.pad
     local W = self.inner_w
@@ -2030,7 +2030,7 @@ function MonthCard:paintTo(bb, x, y)
             paintColored(bb, str, self.num_face, nx, ny, Blitbuffer.Color8(0x96))
         else
             local level = dayLevel(data.day_secs[day])
-            local fill = Blitbuffer.Color8(LEVEL_FILL[level])
+            local fill = Common.levelFill(level)
             if level > 0 then
                 table.insert(self.day_hits, { x = cx, y = cy, w = step, h = step, day = day })
             end
@@ -2053,7 +2053,7 @@ function MonthCard:paintTo(bb, x, y)
     end
     local lx = x0 + math.floor((self.width - legend_w) / 2)
     for level = 1, 4 do
-        roundedRect(bb, lx, ey + math.floor((self.small_h - sq) / 2), sq, sq, Blitbuffer.Color8(LEVEL_FILL[level]),
+        roundedRect(bb, lx, ey + math.floor((self.small_h - sq) / 2), sq, sq, Common.levelFill(level),
                     math.floor(sq / 4))
         lx = lx + sq + Size.padding.small
         lx = lx + paintColored(bb, LEGEND_LABELS[level], self.small_face, lx, ey, COLOR_MUTED) + item_gap
