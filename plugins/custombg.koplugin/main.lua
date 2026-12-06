@@ -962,16 +962,18 @@ function CustomBg:getCurrentDocBg()
     end
 end
 
--- Height in pixels (screen scale) of the picture a strip background paints at the bottom of the screen, or nil when the
--- background is not a bottom strip (frame, texture, full page picture, nothing at the bottom).
--- It counts the rows with real ink from the bottom edge upwards (up to the first nearly empty row): the height of a strip, or
--- the thickness of the bottom border of a frame. A fade to white at the top of the strip counts only while it is visible. Used by pagetextinfo for the bottom margin.
--- The result is remembered per image (and screen size): the scan is done once.
+-- What the current background paints around the page, in pixels (screen scale), or nil when it is none of these:
+--   { kind = "strip", bottom = h }                              a picture along the bottom edge
+--   { kind = "frame", left = l, right = r, top = t, bottom = b } a frame: ink on the four edges and an empty centre
+-- Each side is the number of rows (columns) with real ink counted from the edge inwards, up to the first nearly empty one. Only
+-- the central 40% of the edge is looked at (30% - 70%), so the ornaments of the corners and the thick side borders of a frame do
+-- not hide where the other borders end. A fade to white counts only while it is visible.
+-- The result is remembered per image (and screen size): the scan is done once. Used by pagetextinfo for the margins.
 local BG_STRIP_INK = 245        -- gray below this is ink (the white paper and the faintest fade are not)
-local BG_STRIP_MIN_FRAC = 0.02  -- a row is ink when at least this fraction of its width is ink
-local BG_STRIP_MAX_FRAC = 0.40  -- taller than this fraction of the screen: not a strip
+local BG_STRIP_MIN_FRAC = 0.02  -- a row (column) is ink when at least this fraction of the looked part is ink
+local BG_STRIP_MAX_FRAC = 0.40  -- a side thicker than this fraction of the screen is not a strip / border
 
-function CustomBg:getBackgroundBottomPx()
+function CustomBg:getBackgroundInsets()
     if self:getBottomMode() then return nil end
     local name = self:getCurrentDocBg()
     if not name then return nil end
@@ -982,7 +984,7 @@ function CustomBg:getBackgroundBottomPx()
     local key = path .. "|" .. srcStamp(path) .. "|" .. W .. "x" .. H
     local cached = self._strip_px[key]
     if cached ~= nil then return cached or nil end
-    local px = false
+    local result = false
     local ok, err = pcall(function()
         local scaled = getScaledPath(path)
         if not scaled then return end
@@ -1001,28 +1003,48 @@ function CustomBg:getBackgroundBottomPx()
         src:free()
         local gp = ffi.cast("uint8_t*", gray.data)
         local stride = tonumber(gray.stride)
-        -- only the central part of each row is looked at: the side borders of a frame must not hide where its bottom border ends
         local cx0, cx1 = math.floor(W * 0.3), math.floor(W * 0.7)
-        local need = math.max(1, math.floor(((cx1 - cx0) / 3) * BG_STRIP_MIN_FRAC))
-        -- from the bottom edge upwards while the rows have ink: the height of the strip, or the thickness of the bottom
-        -- border of a frame (the first nearly empty row ends it)
-        local h = 0
-        for y = H - 1, 0, -1 do
-            local row = y * stride
-            local n = 0
+        local cy0, cy1 = math.floor(H * 0.3), math.floor(H * 0.7)
+        local need_row = math.max(1, math.floor(((cx1 - cx0) / 3) * BG_STRIP_MIN_FRAC))
+        local need_col = math.max(1, math.floor(((cy1 - cy0) / 3) * BG_STRIP_MIN_FRAC))
+        local function rowInk(y)
+            local row, n = y * stride, 0
             for x = cx0, cx1, 3 do
                 if gp[row + x] < BG_STRIP_INK then n = n + 1 end
             end
-            if n < need then break end
-            h = h + 1
+            return n >= need_row
         end
+        local function colInk(x)
+            local n = 0
+            for y = cy0, cy1, 3 do
+                if gp[y * stride + x] < BG_STRIP_INK then n = n + 1 end
+            end
+            return n >= need_col
+        end
+        local bottom, top, left, right = 0, 0, 0, 0
+        for y = H - 1, 0, -1 do if not rowInk(y) then break end; bottom = bottom + 1 end
+        for y = 0, H - 1 do if not rowInk(y) then break end; top = top + 1 end
+        for x = 0, W - 1 do if not colInk(x) then break end; left = left + 1 end
+        for x = W - 1, 0, -1 do if not colInk(x) then break end; right = right + 1 end
         gray:free()
-        if h == 0 then return end
-        if h <= H * BG_STRIP_MAX_FRAC then px = h end
+        local maxh, maxw = H * BG_STRIP_MAX_FRAC, W * BG_STRIP_MAX_FRAC
+        if bottom > 0 and bottom <= maxh then
+            if top > 0 and top <= maxh and left > 0 and left <= maxw and right > 0 and right <= maxw then
+                result = { kind = "frame", left = left, right = right, top = top, bottom = bottom }
+            else
+                result = { kind = "strip", bottom = bottom }
+            end
+        end
     end)
-    if not ok then logger.warn("CustomBg: strip height not measured:", err) end
-    self._strip_px[key] = px
-    return px or nil
+    if not ok then logger.warn("CustomBg: background insets not measured:", err) end
+    self._strip_px[key] = result
+    return result or nil
+end
+
+-- Height of the picture at the bottom edge (a strip, or the bottom border of a frame), or nil
+function CustomBg:getBackgroundBottomPx()
+    local ins = self:getBackgroundInsets()
+    return ins and ins.bottom or nil
 end
 
 -- Random background (used when the book follows the global background but no global image is selected).

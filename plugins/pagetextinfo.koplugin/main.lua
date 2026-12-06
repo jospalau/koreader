@@ -2930,6 +2930,35 @@ function PageTextInfo:onAdjustBottomMargin()
     local ui = self.ui
     if not ui.rolling then return true end
     local cfg = ui.document.configurable
+    -- A frame background: the four margins follow the frame (measured by custombg). A strip, or no picture: as below.
+    local custombg = self.ui and self.ui.custombg
+    if custombg and custombg.getBackgroundInsets and not self:isCustomBgPictureOff(custombg) then
+        local ok_f, ins = pcall(custombg.getBackgroundInsets, custombg)
+        if ok_f and ins and ins.kind == "frame" then
+            local air = PageTextInfo.picture_bottom_air
+            local left = self:pxToBottomMargin(ins.left) + air
+            local right = self:pxToBottomMargin(ins.right) + air
+            local top = self:pxToBottomMargin(ins.top) + air
+            local bottom = self:pxToBottomMargin(ins.bottom) + air
+            local h = cfg.h_page_margins
+            if cfg.t_page_margin == top and cfg.b_page_margin == bottom and h and h[1] == left and h[2] == right then
+                return true
+            end
+            local side_margins = { left, right }
+            cfg.t_page_margin = top
+            cfg.b_page_margin = bottom
+            cfg.h_page_margins = side_margins
+            UIManager:sendEvent(Event:new("SetPageHorizMargins", side_margins))
+            local typeset = ui.typeset
+            if typeset and typeset.onSetPageTopAndBottomMargin then
+                UIManager:sendEvent(Event:new("SetPageTopAndBottomMargin", { top, bottom }))
+            else
+                UIManager:sendEvent(Event:new("SetPageTopMargin", top))
+                UIManager:sendEvent(Event:new("SetPageBottomMargin", bottom))
+            end
+            return true
+        end
+    end
     -- the preset is recognized by its left and right margins
     local p = PageTextInfo.margin_presets[self:getCurrentPresetIndex() or 1]
     local hidden = p.hidden_top_bottom and self.view and self.view.topbar and self:getTopBarMode() == "hidden"
