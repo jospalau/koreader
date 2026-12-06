@@ -536,15 +536,7 @@ function CalendarDayView:init()
         w = Screen:getWidth(),
         h = Screen:getHeight(),
     }
-    if Device:hasKeys() then
-        self.key_events.Close = { { Device.input.group.Back } }
-        self.key_events.NextPage = { { Device.input.group.PgFwd } }
-        self.key_events.PrevPage = { { Device.input.group.PgBack } }
-        if Device:hasScreenKB() or Device:hasKeyboard() then
-            local modifier = Device:hasScreenKB() and "ScreenKB" or "Shift"
-            self.key_events.Hold = { { modifier, "Press" }, event="HoldNonTouch" }
-        end
-    end
+    self:registerKeyEvents()
     if Device:isTouchDevice() then
         self.ges_events.Swipe = {
             GestureRange:new{
@@ -700,21 +692,22 @@ function CalendarDayView:init()
     }
 end
 
-
-
-function dump(o)
-    if type(o) == 'table' then
-       local s = '{ '
-       for k,v in pairs(o) do
-          if type(k) ~= 'number' then k = '"'..k..'"' end
-          s = s .. '['..k..'] = ' .. dump(v) .. ','
-       end
-       return s .. '} '
-    else
-       return tostring(o)
+function CalendarDayView:registerKeyEvents()
+    if Device:hasKeys() then
+        self.key_events.Close = { { Device.input.group.Back } }
+        self.key_events.NextPage = { { Device.input.group.PgFwd } }
+        self.key_events.PrevPage = { { Device.input.group.PgBack } }
+        if Device:hasScreenKB() or Device:hasKeyboard() then
+            local modifier = Device:hasScreenKB() and "ScreenKB" or "Shift"
+            self.key_events.Hold = { { modifier, "Press" }, event="HoldNonTouch" }
+            -- FocusManager binds the same combo to a generic "Hold" event, which gets
+            -- propagated to the first child item instead of the focused one.
+            -- With both bound, pairs() order decides which one wins.
+            self:releaseFocusKeys("HoldShift", "HoldScreenKB")
+        end
     end
- end
-
+end
+-- CalendarDayView.onPhysicalKeyboardConnected handled by FocusManager
 
 function CalendarDayView:setupView()
     local now = os.time()
@@ -771,10 +764,6 @@ function CalendarDayView:setupView()
         kv.checked = true
     end
 
-    -- local InfoMessage = require("ui/widget/infomessage")
-    -- UIManager:show(InfoMessage:new{
-    --   text = _(dump(self.kv_pairs))
-    -- })
     table.sort(self.kv_pairs, function(a,b) return a.duration > b.duration end) --sort by value
     local total_day = 0
     for _, pair in ipairs(self.kv_pairs) do total_day = total_day + pair.duration end
@@ -1175,11 +1164,7 @@ function CalendarView:init()
         self.covers_fullscreen = true -- hint for UIManager:_repaint()
     end
 
-    if Device:hasKeys() then
-        self.key_events.Close = { { Input.group.Back } }
-        self.key_events.NextMonth = { { Input.group.PgFwd } }
-        self.key_events.PrevMonth = { { Input.group.PgBack } }
-    end
+    self:registerKeyEvents()
     if Device:isTouchDevice() then
         self.ges_events.Swipe = {
             GestureRange:new{
@@ -1397,6 +1382,15 @@ function CalendarView:init()
         content
     }
 end
+
+function CalendarView:registerKeyEvents()
+    if Device:hasKeys() then
+        self.key_events.Close = { { Input.group.Back } }
+        self.key_events.NextMonth = { { Input.group.PgFwd } }
+        self.key_events.PrevMonth = { { Input.group.PgBack } }
+    end
+end
+-- CalendarView.onPhysicalKeyboardConnected handled by FocusManager
 
 function CalendarView:_populateItems()
     self.layout = {}
