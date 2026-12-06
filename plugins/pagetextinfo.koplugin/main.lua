@@ -2396,6 +2396,36 @@ function PageTextInfo:toggleDotsAndBackground()
     return true
 end
 
+-- Paper dots on / off, nothing else (the plugin's own "PaperDotsToggle" event, as toggleDotsAndBackground does it).
+-- The event asks for a flashing full refresh, so setDirty is muted while it runs and the reader is repainted once at the end.
+-- The new state is shown big over the page, same style and fade as the other overlays (showSessionOverlay).
+function PageTextInfo:togglePaperDots()
+    local dots = self.ui and self.ui.paperdots
+    if not dots then return false end
+    local function dotsOn()
+        if dots.isEnabled then return dots:isEnabled() end
+        local DataStorage = require("datastorage")
+        local LuaSettings = require("luasettings")
+        local v = LuaSettings:open(DataStorage:getSettingsDir() .. "/paperdots.lua"):readSetting("enabled")
+        return v ~= false
+    end
+    local want = not dotsOn()
+    if dots.setEnabled then
+        dots:setEnabled(want)
+    else
+        local Event = require("ui/event")
+        local real_setDirty = UIManager.setDirty
+        UIManager.setDirty = function() end
+        local ok, err = pcall(self.ui.handleEvent, self.ui, Event:new("PaperDotsToggle"))
+        UIManager.setDirty = real_setDirty
+        if not ok then error(err, 0) end
+    end
+    local view = self.ui and self.ui.view
+    if view then UIManager:setDirty(view.dialog, "ui") end
+    self:showSessionOverlay({ want and _("Dots on") or _("Dots off") })
+    return true
+end
+
 -- Gesture action: "Toggle dots / background" (Gestures -> General)
 function PageTextInfo:onToggleDotsAndBackground()
     self:toggleDotsAndBackground()
@@ -2455,10 +2485,11 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         return true
     end
     if ges and ges.multiswipe_directions == "north south north" then
-        -- Session map view (the "grid" view of session_book_map.lua, titled "Session map")
-        -- toggleShowPageTurnTime() is kept, but this gesture no longer calls it
-        self:onShowSessionBookMap("grid")
-        return true
+        -- Paper dots (the paperdots plugin) on / off. Before, this gesture opened the "grid" view of the session map
+        -- (session_book_map.lua, titled "Session map"): self:onShowSessionBookMap("grid")
+        -- toggleShowPageTurnTime() is kept, but this gesture does not call it
+        if self:togglePaperDots() then return true end
+        return false
     end
     if ges and ges.multiswipe_directions == "south north south" then
         -- Session map, opened directly on its progress view
@@ -2468,7 +2499,13 @@ function PageTextInfo:onMultiSwipe(arg, ges)
     if ges and ges.multiswipe_directions == "north south" then
         -- Ruled lines of custombg on / off, the same as the double tap bottom left, but it does not need the
         -- double tap detection to be on
-        self:onBottomDoubleTap("left", ges)
+        -- The new state is shown big over the page (showSessionOverlay), as the other toggles do
+        if self:onBottomDoubleTap("left", ges) then
+            local custombg = self.ui and self.ui.custombg
+            if custombg then
+                self:showSessionOverlay({ custombg.fs_enabled and _("Lines on") or _("Lines off") })
+            end
+        end
         return true
     end
     if ges and ges.multiswipe_directions == "east west" then
