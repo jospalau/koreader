@@ -359,6 +359,8 @@ local ffi = require("ffi")
 local OVERLAY_BLEND_KEY = "custombg_overlay_blend"   -- "multiply" (default: the text stays visible over the pieces) or "cover" (as before: the pieces cover the text)
 local OVERLAY_KEY = "custombg_overlay"       -- true = pieces mode, default OFF (classic full-page background)
 local OVERLAY_MAX_AREA = 0.45                -- more than this fraction of the screen covered by pieces -> classic background
+local OVERLAY_MAX_AREA_FRAME = 0.65          -- same limit when the image is a frame (empty centre found): a frame covers a lot of the screen but the page stays free inside
+local OVERLAY_FRAME_CHUNKS = 8               -- parts each strip of a frame is cut in (tighter boxes, less empty paper in the pieces)
 local OVERLAY_TOL = 12                       -- gray difference from the image background that still counts as "background"
 
 local function isOverlayMode()
@@ -373,7 +375,7 @@ end
 
 local function overlayCachePath(source_path)
     -- "ovl3": new background detection. The tolerance and the area limit are part of the name, so changing them rebuilds the pieces.
-    return getCacheDir() .. string.format("ovl3_%d_%d%s_%dx%d_%s.bin", OVERLAY_TOL, math.floor(OVERLAY_MAX_AREA * 100),
+    return getCacheDir() .. string.format("ovl5_%d_%d_%d%s_%dx%d_%s.bin", OVERLAY_TOL, math.floor(OVERLAY_MAX_AREA * 100), math.floor(OVERLAY_MAX_AREA_FRAME * 100),
         overlayIsColor() and "c" or "", Screen:getWidth(), Screen:getHeight(), hashString(source_path .. srcStamp(source_path)))
 end
 
@@ -452,6 +454,7 @@ local function buildOverlayPieces(source_path)
     end
 
     local pieces_rects = {}
+    local frame_mode = false
     local bx0, by0, bx1, by1 = contentBBox(0, 0, W, H)
     if not bx0 then
         gray:free(); if rgb then rgb:free() end
@@ -462,6 +465,7 @@ local function buildOverlayPieces(source_path)
         pieces_rects[1] = { bx0, by0, bx1, by1 }
     else
         -- spread over the page (frame / border): grow an empty rectangle from the centre, keep what is outside of it
+        frame_mode = true
         local function isContent(x, y)
             local d = gp[y * stride + x] - bg
             if d < 0 then d = -d end
@@ -504,17 +508,32 @@ local function buildOverlayPieces(source_path)
             { 0, hy0, hx0, hy1 },    -- left
             { hx1, hy0, W, hy1 },    -- right
         }
+        -- Each strip is cut in OVERLAY_FRAME_CHUNKS parts along its long side and every part gets its own tight box: one box per
+        -- strip also holds a lot of empty paper where the border is irregular (60% of the screen instead of 49% for a real frame)
+        local NCH = OVERLAY_FRAME_CHUNKS
         for _, s in ipairs(strips) do
-            local a, b, c, d = contentBBox(s[1], s[2], s[3], s[4])
-            if a then pieces_rects[#pieces_rects + 1] = { a, b, c, d } end
+            local horizontal = (s[3] - s[1]) >= (s[4] - s[2])
+            for i = 0, NCH - 1 do
+                local sx0, sy0, sx1, sy1 = s[1], s[2], s[3], s[4]
+                if horizontal then
+                    sx0 = s[1] + math.floor((s[3] - s[1]) * i / NCH)
+                    sx1 = s[1] + math.floor((s[3] - s[1]) * (i + 1) / NCH)
+                else
+                    sy0 = s[2] + math.floor((s[4] - s[2]) * i / NCH)
+                    sy1 = s[2] + math.floor((s[4] - s[2]) * (i + 1) / NCH)
+                end
+                local a, b, c, d = contentBBox(sx0, sy0, sx1, sy1)
+                if a then pieces_rects[#pieces_rects + 1] = { a, b, c, d } end
+            end
         end
     end
 
     local area = 0
     for _, r in ipairs(pieces_rects) do area = area + (r[3] - r[1]) * (r[4] - r[2]) end
-    if area > OVERLAY_MAX_AREA * W * H then
+    local max_area = frame_mode and OVERLAY_MAX_AREA_FRAME or OVERLAY_MAX_AREA
+    if area > max_area * W * H then
         gray:free(); if rgb then rgb:free() end
-        return false, string.format("pieces cover %d%% of the screen (limit %d%%)", math.floor(area * 100 / (W * H)), math.floor(OVERLAY_MAX_AREA * 100))
+        return false, string.format("pieces cover %d%% of the screen (limit %d%%)", math.floor(area * 100 / (W * H)), math.floor(max_area * 100))
     end
 
     local pieces = {}
@@ -982,14 +1001,16 @@ function CustomBg:getBackgroundBottomPx()
         src:free()
         local gp = ffi.cast("uint8_t*", gray.data)
         local stride = tonumber(gray.stride)
-        local need = math.max(1, math.floor((W / 3) * BG_STRIP_MIN_FRAC))
+        -- only the central part of each row is looked at: the side borders of a frame must not hide where its bottom border ends
+        local cx0, cx1 = math.floor(W * 0.3), math.floor(W * 0.7)
+        local need = math.max(1, math.floor(((cx1 - cx0) / 3) * BG_STRIP_MIN_FRAC))
         -- from the bottom edge upwards while the rows have ink: the height of the strip, or the thickness of the bottom
         -- border of a frame (the first nearly empty row ends it)
         local h = 0
         for y = H - 1, 0, -1 do
             local row = y * stride
             local n = 0
-            for x = 0, W - 1, 3 do
+            for x = cx0, cx1, 3 do
                 if gp[row + x] < BG_STRIP_INK then n = n + 1 end
             end
             if n < need then break end
