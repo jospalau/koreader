@@ -1199,6 +1199,47 @@ local function newChoiceBox(args)
     return dialog
 end
 
+-- Removes every trace of a book from the statistics plugin DB
+-- (tables: page_stat_data, wpm_stat_data and book).
+-- A book row matches by partial md5 OR by exact title + authors (the DB may
+-- have been copied from another device, where the file's md5 can differ).
+-- Must run AFTER the reader is closed: closing flushes the current session
+-- into the DB, so deleting earlier would let it be written back.
+local function purgeBookStatistics(md5, title, authors)
+    local NONE = "\1__none__\1" -- never matches a real value
+    md5 = (md5 and md5 ~= "") and md5 or NONE
+    title = (title and title ~= "") and title or NONE
+    authors = (authors and authors ~= "") and authors or "N/A"
+
+    local db_location = require("datastorage"):getSettingsDir() .. "/statistics.sqlite3"
+    if lfs.attributes(db_location, "mode") ~= "file" then return end
+
+    local SQ3 = require("lua-ljsqlite3/init")
+    local conn = SQ3.open(db_location)
+    local WHERE = "md5 = ? OR (title = ? AND authors = ?)"
+
+    local function run(sql)
+        return (pcall(function()
+            local stmt = conn:prepare(sql)
+            stmt:reset():bind(md5, title, authors):step()
+            stmt:close()
+        end))
+    end
+
+    conn:exec("BEGIN;")
+    -- Child tables first (they need the book ids), then the book itself.
+    run("DELETE FROM page_stat_data WHERE id_book IN (SELECT id FROM book WHERE " .. WHERE .. ");")
+    run("DELETE FROM wpm_stat_data WHERE id_book IN (SELECT id FROM book WHERE " .. WHERE .. ");")
+    local ok_book = run("DELETE FROM book WHERE " .. WHERE .. ";")
+    -- Leftovers of books that no longer exist in `book`
+    pcall(function()
+        conn:exec("DELETE FROM page_stat_data WHERE id_book NOT IN (SELECT id FROM book);")
+        conn:exec("DELETE FROM wpm_stat_data WHERE id_book NOT IN (SELECT id FROM book);")
+    end)
+    conn:exec(ok_book and "COMMIT;" or "ROLLBACK;")
+    conn:close()
+end
+
 function ReaderUI:onHome()
     UIManager:setSuspendRepaints(false)
     local file = self.document.file
@@ -1222,6 +1263,12 @@ function ReaderUI:onHome()
             -- end
         end
     else
+        -- Read before onClose()/purge(): purge wipes partial_md5_checksum
+        local book_md5 = self.doc_settings
+            and self.doc_settings:readSetting("partial_md5_checksum")
+        local book_title = self.doc_props and self.doc_props.title
+        local book_authors = self.doc_props and self.doc_props.authors
+
         -- Stock widget, replaced by newChoiceBox (same arguments, modern look)
         -- local MultiConfirmBox = require("ui/widget/multiconfirmbox")
 
@@ -1236,6 +1283,7 @@ function ReaderUI:onHome()
                 UIManager:close(multi_box)
 
                 self:onClose()
+                purgeBookStatistics(book_md5, book_title, book_authors)
 
                 local in_history =  require("readhistory"):getIndexByFile(file)
 
@@ -1251,7 +1299,7 @@ function ReaderUI:onHome()
 
                 if G_reader_settings:isTrue("top_manager_infmandhistory")
                     and util.getFileNameSuffix(file) == "epub"
-                    and _G.all_files[file] then
+                    and _G.all_files and _G.all_files[file] then
                         _G.all_files[file].status = "mbr"
                         _G.all_files[file].last_modified_year = 0
                         _G.all_files[file].last_modified_month = 0
@@ -1296,6 +1344,7 @@ function ReaderUI:onHome()
             choice2_callback = function()
                 UIManager:close(multi_box)
                 self:onClose()
+                purgeBookStatistics(book_md5, book_title, book_authors)
                 local lfs = require("libs/libkoreader-lfs")
                 local sidecar_dir = self.doc_settings.doc_sidecar_dir
                 self.doc_settings:purge()
@@ -1320,7 +1369,7 @@ function ReaderUI:onHome()
                 require("ui/widget/booklist").resetBookInfoCache(file)
                 if G_reader_settings:isTrue("top_manager_infmandhistory")
                     and util.getFileNameSuffix(file) == "epub"
-                    and _G.all_files[file] then
+                    and _G.all_files and _G.all_files[file] then
                         _G.all_files[file].last_modified_year = ryear
                         _G.all_files[file].last_modified_month = rmonth
                         _G.all_files[file].last_modified_day = rday
