@@ -693,6 +693,20 @@ function PageTextInfo:initGesListener()
             },
             handler = function(ges) return self:onBottomCenterTap(ges) end,
         },
+        {
+            -- Hold in the bottom center: settings of the background when one is showing (see onBottomCenterHold)
+            id = "pagetextinfo_hold_bottom_center",
+            ges = "hold",
+            screen_zone = (function()
+                local z = G_defaults:readSetting("DTAP_ZONE_MINIBAR")
+                return { ratio_x = z.x, ratio_y = z.y, ratio_w = z.w, ratio_h = z.h }
+            end)(),
+            overrides = {
+                "readerfooter_hold",
+                "readerhighlight_hold",
+            },
+            handler = function(ges) return self:onBottomCenterHold(ges) end,
+        },
     })
 end
 
@@ -1491,9 +1505,9 @@ function PageTextInfo:isCustomBgPictureOff(custombg)
 end
 
 -- Cycles the custombg picture on each tap in the bottom center:
---   off -> image (background) -> book title (cover text) -> bookshelf hero -> background settings -> off ...
+--   off -> image (background) -> book title (cover text) -> bookshelf hero -> off ...
 -- A type that cannot be made for this book (no cover, no hero, no images) is skipped.
--- self._bg_cycle_stage = "settings" remembers that the settings were just shown (next tap: off).
+-- The settings of the background are not a step of the cycle: hold in the bottom center opens them (onBottomCenterHold).
 -- If the picture is changed in another way (menu, double tap), the cycle goes on from what is showing.
 function PageTextInfo:cycleCustomBgPicture()
     local custombg = self.ui and self.ui.custombg
@@ -1502,7 +1516,6 @@ function PageTextInfo:cycleCustomBgPicture()
     local current = mode or (custombg:getCurrentDocBg() and "image") or nil
     local picture_off = self:isCustomBgPictureOff(custombg)
     if picture_off then current = nil end
-    local stage = current and self._bg_cycle_stage or nil
 
     -- applyBackground / setBottomMode repaint by themselves; mute it so there is one repaint at the end
     local own_repaint = rawget(custombg, "toggleRepaint")
@@ -1526,69 +1539,42 @@ function PageTextInfo:cycleCustomBgPicture()
         if picture_off and custombg.setPictureEnabled then custombg:setPictureEnabled(true) end
         if not showImage() and not showBottom("cover") then showBottom("hero") end
     end
+    local function turnOff()
+        -- older custombg without setPictureEnabled: back to the image
+        if custombg.setPictureEnabled then
+            custombg:setPictureEnabled(false)
+        else
+            turnOn()
+        end
+    end
 
-    local open_settings = false
-    local new_stage = nil
     local ok, err = pcall(function()
         if not current then
             turnOn()                                          -- off -> image
-        elseif stage == "settings" then
-            -- after the settings: off (older custombg without setPictureEnabled: back to the image)
-            if custombg.setPictureEnabled then
-                custombg:setPictureEnabled(false)
-            else
-                turnOn()
-            end
         elseif current == "image" then
-            if not showBottom("cover") and not showBottom("hero") then open_settings = true end
+            if not showBottom("cover") and not showBottom("hero") then turnOff() end
         elseif current == "cover" then
-            if not showBottom("hero") then open_settings = true end
+            if not showBottom("hero") then turnOff() end
         else -- "hero"
-            open_settings = true
+            turnOff()
         end
-        if open_settings then new_stage = "settings" end
     end)
     custombg.toggleRepaint = own_repaint
-    if not ok then
-        self._bg_cycle_stage = nil
-        error(err, 0)
-    end
-    self._bg_cycle_stage = new_stage
+    self._bg_cycle_stage = nil
+    if not ok then error(err, 0) end
 
-    if open_settings then
-        self:showCustomBgSubMenu("background")
-        return true
-    end
     if custombg.toggleRepaint then
         custombg:toggleRepaint(self.view.dialog)
     else
         UIManager:setDirty(self.view.dialog, "ui")
     end
-    -- -- the new state big over the page, same style and fade as the frontlight "Off" (showSessionOverlay);
-    -- -- on the next tick, so it is painted over the repaint of the background
-    -- local label
-    -- if self:isCustomBgPictureOff(custombg) then
-    --     label = _("Off")
-    -- else
-    --     local new_mode = custombg:getBottomMode()
-    --     if new_mode == "cover" then
-    --         label = _("Cover")
-    --     elseif new_mode == "hero" then
-    --         label = _("Hero")
-    --     elseif custombg:getCurrentDocBg() then
-    --         label = _("Image")
-    --     end
-    -- end
-    -- if label then
-    --     UIManager:nextTick(function() self:showSessionOverlay({ label }) end)
-    -- end
     return true
 end
 
 -- Tap in the bottom center (the zone bookends uses for its "tap on the bottom bar" action):
 --   bookends on                 -> next bookends preset
 --   top bar "hidden" (or none)  -> custombg picture:
---                                  off -> image -> book title (cover text) -> hero -> settings -> off ...
+--                                  off -> image -> book title (cover text) -> hero -> off ...
 --   top bar "on" or "minimal"   -> nothing
 -- The tap is always consumed, so bookends does not act on its own.
 function PageTextInfo:onBottomCenterTap(ges)
@@ -1603,6 +1589,23 @@ function PageTextInfo:onBottomCenterTap(ges)
     if self.ui and self.ui.custombg then
         self:cycleCustomBgPicture()
     end
+    return true
+end
+
+-- Hold in the bottom center: while a background image is showing (not the hero nor the cover text), it opens the
+-- settings of that background (Custom reading background). In any other case it does nothing (returns false), so the
+-- holds of KOReader work as always. Same conditions as the tap: no bookends, top bar "hidden".
+function PageTextInfo:onBottomCenterHold(ges)
+    if not self.initialized then return false end
+    local custombg = self.ui and self.ui.custombg
+    if not (custombg and custombg.getBottomMode and custombg.getCurrentDocBg) then return false end
+    local bookends = self.ui and self.ui.bookends
+    if bookends and bookends.enabled then return false end
+    local topbar = self.view and self.view.topbar
+    if topbar and self:getTopBarMode() ~= "hidden" then return false end
+    if custombg:getBottomMode() ~= nil or custombg:getCurrentDocBg() == nil then return false end
+    if self:isCustomBgPictureOff(custombg) then return false end
+    self:showCustomBgSubMenu("background")
     return true
 end
 
