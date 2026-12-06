@@ -15,10 +15,12 @@ if Screen.isColorScreen then HAS_COLOR = Screen:isColorScreen() and true or fals
 local MAX_DRAW_COMMANDS = 12000
 
 local DEFAULTS = {
-    enabled = true,
+    enabled = false,
     style = "greek",
     thickness = 2,
     inset = 28,
+    top_inset = 28,
+    bottom_inset = 28,
     color = "#000000",
 }
 
@@ -36,6 +38,23 @@ local STYLES = {
     { value = "chevron", label = _("Chevron") },
     { value = "ogham", label = _("Ogham") },
     { value = "plus", label = _("Plus") },
+    { value = "invaders", label = _("Space invaders") },
+    { value = "ruler", label = _("Ruler") },
+    { value = "piano", label = _("Piano keys") },
+    { value = "scallops", label = _("Scallops") },
+    { value = "stitch", label = _("Stitching") },
+    { value = "braid", label = _("Braid") },
+    { value = "bunting", label = _("Bunting") },
+    { value = "dominoes", label = _("Dominoes") },
+    { value = "garden", label = _("Garden") },
+    { value = "butterflies", label = _("Butterflies") },
+    { value = "vine", label = _("Vine") },
+    { value = "moons", label = _("Moon phases") },
+    { value = "pines", label = _("Pines") },
+    { value = "gears", label = _("Gears") },
+    { value = "suits", label = _("Card suits") },
+    { value = "laurel", label = _("Laurel") },
+    { value = "snowflakes", label = _("Snowflakes") },
 }
 
 local VALID_STYLES = {}
@@ -54,6 +73,7 @@ local THICKNESS_OPTIONS = {
 }
 
 local INSET_OPTIONS = {
+    { value = 0, label = _("At screen edge (0 px)") },
     { value = 14, label = _("Very close (14 px)") },
     { value = 20, label = _("Close (20 px)") },
     { value = 28, label = _("Normal (28 px)") },
@@ -456,21 +476,34 @@ local function draw_film(bb, left, top, right, bottom, thickness)
     end)
 
     each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
-        band_rect(bb, ox, oy, ax, ay, bx, by, 0, 0, length, r)
-        band_rect(bb, ox, oy, ax, ay, bx, by, 0, 3 * r, length, r)
+        local function br(u, v, du, dv)
+            band_rect(bb, ox, oy, ax, ay, bx, by, u, v, du, dv)
+        end
+        -- rounds an edge so the right half is the exact reflection of the left half
+        local function edge(x)
+            if x <= length / 2 then return math.floor(x + 0.5 + 1e-7) end
+            return length - math.floor(length - x + 0.5 + 1e-7)
+        end
 
-        local holes = math.floor((length - r) / (3 * r))
-        if holes < 1 then
-            band_rect(bb, ox, oy, ax, ay, bx, by, 0, r, length, 2 * r)
+        br(0, 0, length, r)
+        br(0, 3 * r, length, r)
+
+        -- n holes (2r wide) with the same solid post before, between and after them
+        local hole = 2 * r
+        local n = math.floor((length - r) / (hole + r))
+        if n < 1 then
+            br(0, r, length, hole)
             return
         end
-        local used = holes * 3 * r + r
-        local start = math.floor((length - used) / 2)
-        band_rect(bb, ox, oy, ax, ay, bx, by, 0, r, start, 2 * r)
-        band_rect(bb, ox, oy, ax, ay, bx, by, start + used, r, length - start - used, 2 * r)
-        for k = 0, holes do
-            band_rect(bb, ox, oy, ax, ay, bx, by, start + k * 3 * r, r, r, 2 * r)
+        local post = (length - n * hole) / (n + 1)
+        local from = 0
+        for k = 0, n - 1 do
+            local c = post * (k + 1) + hole * (k + 0.5)
+            local e1, e2 = edge(c - r), edge(c + r)
+            br(from, r, e1 - from, hole)
+            from = e2
         end
+        br(from, r, length - from, hole)
     end)
 
     inner_outline(bb, left, top, w, h, band + 3)
@@ -676,6 +709,801 @@ local function draw_plus(bb, left, top, right, bottom, thickness)
     end)
 end
 
+---------------------------------------------------------------------------
+-- New styles (they only use the drawing primitives above)
+---------------------------------------------------------------------------
+
+local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+
+-- Rounds an edge position along a side so that mirrored edges stay mirrored
+-- to the pixel (the right half is the exact reflection of the left half).
+local function msym(x, length)
+    if x <= length / 2 then return math.floor(x + 0.5 + 1e-7) end
+    return length - math.floor(length - x + 0.5 + 1e-7)
+end
+
+-- Left edge of a fixed-size item centered at c, with the same mirror guarantee.
+local function place(c, size, length)
+    if c <= length / 2 then return math.floor(c - size / 2 + 0.5 + 1e-7) end
+    return length - size - math.floor(length - c - size / 2 + 0.5 + 1e-7)
+end
+
+-- Round ring of thickness t filling the d x d corner square at (x, y).
+local function corner_ring(bb, x, y, d, t)
+    local r = d / 2
+    local r_in = r - t
+    for row = 0, d - 1 do
+        local dy = row + 0.5 - r
+        local outer = math.sqrt(math.max(0, r * r - dy * dy))
+        local inner = math.abs(dy) < r_in and math.sqrt(r_in * r_in - dy * dy) or 0
+        local a, b = msym(r - outer, d), msym(r - inner, d)
+        local c, e = msym(r + inner, d), msym(r + outer, d)
+        if b > a then rect(bb, x + a, y + row, b - a, 1) end
+        if e > c then rect(bb, x + c, y + row, e - c, 1) end
+    end
+end
+
+-- Spreads equal items along a side with the SAME gap before the first one,
+-- between all of them and after the last one. With `odd` the count is odd, so
+-- an A-B-A-B pattern starts and ends with the same figure.
+-- callback(u, k, n, center)
+local function spread(length, item, min_gap, odd, callback)
+    local n = math.floor((length - min_gap) / (item + min_gap))
+    if odd and n % 2 == 0 then n = n - 1 end
+    if n < 1 then return end
+    local gap = (length - n * item) / (n + 1)
+    for k = 0, n - 1 do
+        local c = gap * (k + 1) + item * (k + 0.5)
+        callback(place(c, item, length), k, n, c)
+    end
+end
+
+-- Draws a bitmap ('#' = filled) in band coordinates. Horizontal runs are
+-- merged into a single rectangle, so a sprite costs a handful of commands.
+local function sprite(bb, ox, oy, ax, ay, bx, by, u0, v0, rows, p)
+    for r, line in ipairs(rows) do
+        local c = 1
+        while c <= #line do
+            if line:sub(c, c) == "#" then
+                local e = c
+                while e < #line and line:sub(e + 1, e + 1) == "#" do e = e + 1 end
+                band_rect(bb, ox, oy, ax, ay, bx, by,
+                    u0 + (c - 1) * p, v0 + (r - 1) * p, (e - c + 1) * p, p)
+                c = e + 1
+            else
+                c = c + 1
+            end
+        end
+    end
+end
+
+local function flipped(rows)
+    local out = {}
+    for i = #rows, 1, -1 do out[#out + 1] = rows[i] end
+    return out
+end
+
+-- Centers a smaller bitmap inside an n x n empty one.
+local function padded(rows, n)
+    local out = {}
+    local dy = math.floor((n - #rows) / 2)
+    local dx = math.floor((n - #rows[1]) / 2)
+    for y = 1, n do
+        local src = rows[y - dy]
+        if src then
+            out[y] = string.rep(".", dx) .. src .. string.rep(".", n - dx - #src)
+        else
+            out[y] = string.rep(".", n)
+        end
+    end
+    return out
+end
+
+-- Bitmap with the same 4-fold symmetry as a flower, a sun or a bubble:
+-- `petals` lobes, an empty center of radius `hole`, optional thin `ring`.
+local function emblem(n, petals, hole, ring, base)
+    base = base or 0.55
+    local rows, c = {}, (n - 1) / 2
+    for y = 0, n - 1 do
+        local line = {}
+        for x = 0, n - 1 do
+            local dx, dy = x - c, y - c
+            local d = math.sqrt(dx * dx + dy * dy)
+            local reach = c * (base + (1 - base) * math.cos(petals * atan2(dy, dx))) + 0.4
+            local on = d <= reach and d >= hole
+            if ring and d < reach - ring then on = false end
+            line[#line + 1] = on and "#" or "."
+        end
+        rows[#rows + 1] = table.concat(line)
+    end
+    return rows
+end
+
+local function rnd(x) return math.floor(x + 0.5 + 1e-7) end
+
+-- Column offset and width (in cells) of the part of a bitmap that is not empty.
+local function visible(rows)
+    local first, last = math.huge, 0
+    for _idx, line in ipairs(rows) do
+        local a = line:find("#", 1, true)
+        if a then
+            first = math.min(first, a)
+            last = math.max(last, #line - line:reverse():find("#", 1, true) + 1)
+        end
+    end
+    return first - 1, last - first + 1
+end
+
+-- A row of figures (cycled in order) around the page. The gap is measured
+-- between the VISIBLE edges: the same before the first figure (next to the
+-- corner), between all of them and after the last one, even when big and
+-- small figures alternate. `height` is in cells of `p` pixels.
+-- With `mirror` the figure depends on the distance to the middle, so the
+-- second half of every side is the exact reflection of the first one.
+local function draw_figures(bb, left, top, right, bottom, p, height, figures, corner, mirror)
+    local band = height * p
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    local info = {}
+    for i, rows in ipairs(figures) do
+        local off, width = visible(rows)
+        info[i] = { rows = rows, off = off * p, w = width * p }
+    end
+
+    each_corner(left, top, right, bottom, band, function(x, y)
+        sprite(bb, x, y, 1, 0, 0, 1, 0, 0, corner, p)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local function figure(k, n)
+            local idx = mirror and math.abs(k - (n - 1) / 2) or k
+            return info[(idx % #info) + 1]
+        end
+
+        -- the largest odd count that fits with at least 3 cells of gap
+        local min_gap = 3 * p
+        local count, total = 0, 0
+        for n = 1, 999, 2 do
+            local sum = 0
+            for k = 0, n - 1 do sum = sum + figure(k, n).w end
+            if sum + (n + 1) * min_gap > length then break end
+            count, total = n, sum
+        end
+        if count < 1 then return end
+
+        local gap = (length - total) / (count + 1)
+        local from = gap
+        for k = 0, count - 1 do
+            local f = figure(k, count)
+            local u = place(from + f.w / 2, f.w, length)
+            sprite(bb, ox, oy, ax, ay, bx, by, u - f.off, 0, f.rows, p)
+            from = from + f.w + gap
+        end
+    end)
+end
+
+local INVADER = {
+    "..#.....#..", "...#...#...", "..#######..", ".##.###.##.",
+    "###########", "#.#######.#", "#.#.....#.#", "...##.##...",
+}
+local SQUID = {
+    "...##...", "..####..", ".######.", "##.##.##",
+    "########", "..#..#..", ".#.##.#.", "#.#..#.#",
+}
+
+local function draw_invaders(bb, left, top, right, bottom, thickness)
+    local p = math.max(2, thickness)
+    local band = p * 8
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    -- heads always point away from the page, so the bottom corners are flipped
+    each_corner(left, top, right, bottom, band, function(x, y)
+        if y > top then
+            sprite(bb, x, y + band, 1, 0, 0, -1, 0, 0, SQUID, p)
+        else
+            sprite(bb, x, y, 1, 0, 0, 1, 0, 0, SQUID, p)
+        end
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        spread(length, p * 11, p * 3, false, function(u)
+            sprite(bb, ox, oy, ax, ay, bx, by, u, 0, INVADER, p)
+        end)
+    end)
+end
+
+local function draw_ruler(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local band = s * 6
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+    local tw = math.max(1, round(s / 2))
+
+    each_corner(left, top, right, bottom, band, function(x, y)
+        corner_dot(bb, x, y, band, s)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local function br(u, v, du, dv)
+            band_rect(bb, ox, oy, ax, ay, bx, by, u, v, du, dv)
+        end
+        br(0, 0, length, s)
+
+        -- a multiple of 10 ticks, so both ends of every side carry a long tick
+        local n = 10 * math.max(1, round(length / (20 * s)))
+        for k = 0, n do
+            local len = 2 * s
+            if k % 10 == 0 then
+                len = 5 * s
+            elseif k % 5 == 0 then
+                len = round(3.5 * s)
+            end
+            br(place(tw / 2 + k * (length - tw) / n, tw, length), s, tw, len)
+        end
+    end)
+end
+
+local function draw_piano(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local band = s * 7
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    each_corner(left, top, right, bottom, band, function(x, y)
+        corner_dot(bb, x, y, band, s)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local function br(u, v, du, dv)
+            band_rect(bb, ox, oy, ax, ay, bx, by, u, v, du, dv)
+        end
+        br(0, 0, length, s)
+        br(0, 6 * s, length, s)
+
+        local keys = 7 * math.max(1, round(length / (21 * s)))
+        local sep = math.max(1, round(s / 2))
+        local bw = math.max(2, round(length / keys * 0.55))
+        local black = { [1] = true, [2] = true, [4] = true, [5] = true, [6] = true }
+
+        for j = 0, keys do
+            local c = sep / 2 + j * (length - sep) / keys
+            br(place(c, sep, length), 0, sep, 7 * s)
+            -- the key pattern is mirrored around the center of the side
+            if j >= 1 and j <= keys - 1 and black[math.min(j, keys - j) % 7] then
+                br(place(c, bw, length), s, bw, 4 * s)
+            end
+        end
+    end)
+end
+
+local function draw_scallops(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local t = math.max(1, s - 1)
+    local band = s * 4
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    each_corner(left, top, right, bottom, band, function(x, y)
+        corner_dot(bb, x, y, band, s)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local function br(u, v, du, dv)
+            band_rect(bb, ox, oy, ax, ay, bx, by, u, v, du, dv)
+        end
+        br(0, 0, length, s)
+
+        -- half circles hanging from the rail, edge to edge
+        local n = math.max(1, round(length / (6 * s)))
+        local r = length / n / 2
+        local pip = math.max(1, s - 1)
+        for k = 0, n - 1 do
+            local cx = (k + 0.5) * length / n
+            for row = 0, math.ceil(r) - 1 do
+                local x1 = math.sqrt(math.max(0, r * r - row * row))
+                local x2 = math.sqrt(math.max(0, r * r - (row + 1) * (row + 1)))
+                local inner = math.min(x1 - t, x2)
+                local a, b = msym(cx - x1, length), msym(cx - inner, length)
+                local c, d = msym(cx + inner, length), msym(cx + x1, length)
+                if b > a then br(a, s + row, b - a, 1) end
+                if d > c then br(c, s + row, d - c, 1) end
+            end
+            br(place(cx, pip, length), s + round(r * 0.45), pip, pip)
+        end
+    end)
+end
+
+local function draw_stitch(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local band = s * 5
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    -- a boxed cross stitch in every corner
+    each_corner(left, top, right, bottom, band, function(x, y)
+        outline(bb, x, y, band, band, s)
+        for i = 0, 2 do
+            rect(bb, x + s + i * s, y + s + i * s, s, s)
+            rect(bb, x + s + (2 - i) * s, y + s + i * s, s, s)
+        end
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local function br(u, v, du, dv)
+            band_rect(bb, ox, oy, ax, ay, bx, by, u, v, du, dv)
+        end
+        br(0, 0, length, s)
+        br(0, 4 * s, length, s)
+
+        spread(length, 4 * s, 2 * s, false, function(u)
+            br(u, 2 * s, 4 * s, s)
+        end)
+    end)
+end
+
+local function draw_braid(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local band = s * 8
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    each_corner(left, top, right, bottom, band, function(x, y)
+        corner_ring(bb, x, y, band, s)
+        bulb(bb, x + math.floor(band / 2), y + math.floor(band / 2), 2 * s)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local amp, center = 2.5 * s, band / 2
+        local cols = 24 * math.max(1, round(length / (24 * s)))
+        local cw = length / cols
+
+        local function strand_top(phase, sign)
+            return center + sign * amp * math.sin(2 * math.pi * phase / 24) - s / 2
+        end
+
+        for k = 0, cols - 1 do
+            local u1 = msym(k * cw, length)
+            local u2 = msym((k + 1) * cw, length)
+            local ph = k % 24
+            for _idx, sign in ipairs({ 1, -1 }) do
+                local a, b = strand_top(ph, sign), strand_top(ph + 1, sign)
+                local v1 = rnd(math.min(a, b))
+                local v2 = rnd(math.max(a, b)) + s
+                band_rect(bb, ox, oy, ax, ay, bx, by, u1, v1, u2 - u1, v2 - v1)
+            end
+        end
+    end)
+end
+
+local function draw_bunting(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local t = math.max(1, s - 1)
+    local band = s * 5
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    each_corner(left, top, right, bottom, band, function(x, y)
+        corner_dot(bb, x, y, band, s)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local function br(u, v, du, dv)
+            band_rect(bb, ox, oy, ax, ay, bx, by, u, v, du, dv)
+        end
+        br(0, 0, length, s)
+
+        -- an odd number of pennants with identical gaps, solid at both ends
+        local n = 2 * math.max(1, round(length / (10 * s))) + 1
+        local pw = (length - (n + 1) * s) / n
+        if pw < 2 then return end
+        local rows = 4 * s
+        for k = 0, n - 1 do
+            local cx = s * (k + 1) + pw * (k + 0.5)
+            for row = 0, rows - 1 do
+                local hw = pw / 2 * (1 - row / rows)
+                local hw2 = pw / 2 * (1 - (row + 1) / rows)
+                if k % 2 == 0 then
+                    local a, b = msym(cx - hw, length), msym(cx + hw, length)
+                    if b > a then br(a, s + row, b - a, 1) end
+                else
+                    local inner = math.min(hw - t, hw2)
+                    local a, b = msym(cx - hw, length), msym(cx - inner, length)
+                    local c, d = msym(cx + inner, length), msym(cx + hw, length)
+                    if b > a then br(a, s + row, b - a, 1) end
+                    if d > c then br(c, s + row, d - c, 1) end
+                end
+            end
+        end
+    end)
+end
+
+-- Every value is symmetric on both axes, so mirrored tiles are exact mirrors.
+local PIPS = {
+    [0] = {},
+    [1] = { { 2, 2 } },
+    [2] = { { 2, 1 }, { 2, 3 } },
+    [3] = { { 2, 1 }, { 2, 2 }, { 2, 3 } },
+    [4] = { { 1, 1 }, { 3, 1 }, { 1, 3 }, { 3, 3 } },
+    [5] = { { 1, 1 }, { 3, 1 }, { 2, 2 }, { 1, 3 }, { 3, 3 } },
+    [6] = { { 1, 1 }, { 3, 1 }, { 1, 2 }, { 3, 2 }, { 1, 3 }, { 3, 3 } },
+}
+local DOMINOES = {
+    { 1, 4 }, { 3, 5 }, { 0, 2 }, { 5, 5 }, { 2, 6 }, { 4, 1 }, { 0, 3 },
+}
+
+local function draw_dominoes(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local t = math.max(1, s - 1)
+    local p = t
+    -- cell size chosen so pips and divider are centered to the pixel
+    local cell = 3 * s + 2
+    cell = cell + (cell - p) % 2
+    local band = cell + 2 * t
+    local tile = 3 * t + 2 * cell
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    -- value pips in a cell whose top-left corner is (cu, cv); emit(u, v, size)
+    local function pips(emit, cu, cv, value)
+        local d = math.max(p + 1, math.floor((cell - p) / 2) - 1)
+        local o = (cell - p) / 2
+        for _idx, c in ipairs(PIPS[value]) do
+            emit(cu + o + (c[1] - 2) * d, cv + o + (c[2] - 2) * d, p)
+        end
+    end
+
+    each_corner(left, top, right, bottom, band, function(x, y)
+        outline(bb, x, y, band, band, t)
+        pips(function(u, v, size) rect(bb, x + u, y + v, size, size) end, t, t, 5)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local function br(u, v, du, dv)
+            band_rect(bb, ox, oy, ax, ay, bx, by, u, v, du, dv)
+        end
+        spread(length, tile, 2 * s, true, function(u0, k, n)
+            -- a double in the middle; the second half mirrors the first one
+            local mid = (n - 1) / 2
+            local d = math.abs(k - mid)
+            local pair = { 6, 6 }
+            if d > 0 then
+                pair = DOMINOES[(d - 1) % #DOMINOES + 1]
+                if k > mid then pair = { pair[2], pair[1] } end
+            end
+            br(u0, 0, tile, t)
+            br(u0, band - t, tile, t)
+            br(u0, 0, t, band)
+            br(u0 + tile - t, 0, t, band)
+            br(u0 + t + cell, 0, t, band)
+            pips(function(u, v, size) br(u0 + u, v, size, size) end, t, t, pair[1])
+            pips(function(u, v, size) br(u0 + u, v, size, size) end, 2 * t + cell, t, pair[2])
+        end)
+    end)
+end
+
+-- Plants stand on the outer edge and grow towards the page (rows are listed
+-- from the top of the plant, `flipped` puts the ground row at the edge).
+local TULIP = flipped({
+    "..#.#.#..", "..#####..", "..#####..", "..#####..", "...###...", "....#....",
+    "....#....", "#...#...#", "##..#..##", ".##.#.##.", "....#....",
+})
+local SUNFLOWER = flipped({
+    "..#.#.#..", ".#######.", "###...###", ".#######.", "..#.#.#..", "....#....",
+    "....#....", "##..#..##", ".##.#.##.", "....#....", "....#....",
+})
+local FLOWER_CORNER = emblem(11, 4, 1.4)
+local SUN_CORNER = emblem(11, 8, 1.4)
+
+local function draw_garden(bb, left, top, right, bottom, thickness)
+    draw_figures(bb, left, top, right, bottom, math.max(2, thickness), 11,
+        { TULIP, SUNFLOWER }, FLOWER_CORNER)
+end
+
+-- Butterflies look right in any orientation, so they can fly around the page.
+local BUTTERFLY = {
+    "..#.....#..", "...#.#.#...", ".#########.", "###########", "##.#####.##",
+    "###########", ".#########.", "..#######..", "..##.#.##..",
+}
+local BUTTERFLY_CORNER = emblem(9, 4, 1.2, nil, 0.7)
+
+local function draw_butterflies(bb, left, top, right, bottom, thickness)
+    draw_figures(bb, left, top, right, bottom, math.max(2, thickness), 9,
+        { BUTTERFLY }, BUTTERFLY_CORNER)
+end
+
+local LEAF = { ".#.", "###", ".#." }
+local LEAF_UP_R = { "..##", ".###", "##.." }
+local LEAF_UP_L = { "##..", "###.", "..##" }
+local LEAF_DN_R = { "##..", ".###", "..##" }
+local LEAF_DN_L = { "..##", "###.", "##.." }
+
+local function draw_vine(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local t = math.max(1, s - 1)
+    local band = s * 11
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    -- a round ring in every corner (same stroke as the vine), with a leaf in the middle
+    each_corner(left, top, right, bottom, band, function(x, y)
+        local r = band / 2
+        local r_in = r - t
+        for row = 0, band - 1 do
+            local dy = row + 0.5 - r
+            local outer = math.sqrt(math.max(0, r * r - dy * dy))
+            local inner = math.abs(dy) < r_in and math.sqrt(r_in * r_in - dy * dy) or 0
+            local a, b = msym(r - outer, band), msym(r - inner, band)
+            local c, d = msym(r + inner, band), msym(r + outer, band)
+            if b > a then rect(bb, x + a, y + row, b - a, 1) end
+            if d > c then rect(bb, x + c, y + row, d - c, 1) end
+        end
+        local o = math.floor(band / 2) - math.floor(3 * s / 2)
+        sprite(bb, x + o, y + o, 1, 0, 0, 1, 0, 0, LEAF, s)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local amp, center = 1.5 * s, band / 2
+        local per = 16
+        local cols = per * math.max(1, round(length / (per * s * 1.5)))
+        local cw = length / cols
+
+        -- the wave starts and ends on a crest, so it is symmetric around the middle
+        local function line_top(phase)
+            return center - amp * math.cos(2 * math.pi * phase / per) - t / 2
+        end
+
+        for k = 0, cols - 1 do
+            local u1 = msym(k * cw, length)
+            local u2 = msym((k + 1) * cw, length)
+            local a, b = line_top(k % per), line_top(k % per + 1)
+            local v1 = rnd(math.min(a, b))
+            local v2 = rnd(math.max(a, b)) + t
+            band_rect(bb, ox, oy, ax, ay, bx, by, u1, v1, u2 - u1, v2 - v1)
+        end
+
+        -- a leaf on every crest (outward) and trough (inward), none on the ends;
+        -- leaves lean towards the middle of the side so both halves mirror
+        for k = 1, cols - 1 do
+            local c = k * cw
+            local crest = k % per == 0
+            if crest or k % per == per / 2 then
+                local rows, size, cc
+                local middle = math.abs(c - length / 2) < 0.01
+                if middle then
+                    rows, size, cc = LEAF, 3 * s, c
+                elseif c < length / 2 then
+                    rows = crest and LEAF_UP_R or LEAF_DN_R
+                    size, cc = 4 * s, c + 1.5 * s
+                else
+                    rows = crest and LEAF_UP_L or LEAF_DN_L
+                    size, cc = 4 * s, c - 1.5 * s
+                end
+                local v0 = crest and (rnd(line_top(0)) - 3 * s) or (rnd(line_top(per / 2)) + t)
+                sprite(bb, ox, oy, ax, ay, bx, by, place(cc, size, length), v0, rows, s)
+            end
+        end
+    end)
+end
+
+-- Merges the horizontal runs of every row and stacks identical consecutive
+-- rows into one rectangle, which keeps big moons cheap to draw.
+local function emit_rows(br, v0, rows)
+    local function key(runs)
+        local parts = {}
+        for _idx, run in ipairs(runs) do parts[#parts + 1] = run[1] .. "-" .. run[2] end
+        return table.concat(parts, ",")
+    end
+    local j = 1
+    while j <= #rows do
+        local k = key(rows[j])
+        local last = j
+        while last < #rows and key(rows[last + 1]) == k do last = last + 1 end
+        for _idx, run in ipairs(rows[j]) do
+            br(run[1], v0 + j - 1, run[2] - run[1], last - j + 1)
+        end
+        j = last + 1
+    end
+end
+
+local function merge_runs(runs)
+    table.sort(runs, function(x, y) return x[1] < y[1] end)
+    local out = {}
+    for _idx, run in ipairs(runs) do
+        if run[2] > run[1] then
+            local prev = out[#out]
+            if prev and run[1] <= prev[2] then
+                if run[2] > prev[2] then prev[2] = run[2] end
+            else
+                out[#out + 1] = { run[1], run[2] }
+            end
+        end
+    end
+    return out
+end
+
+local function draw_moons(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local t = math.max(1, s - 1)
+    local r = 3 * s
+    local band = 7 * s
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    local sun = emblem(7, 8, 0)
+    each_corner(left, top, right, bottom, band, function(x, y)
+        sprite(bb, x, y, 1, 0, 0, 1, 0, 0, sun, s)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local function br(u, v, du, dv)
+            band_rect(bb, ox, oy, ax, ay, bx, by, u, v, du, dv)
+        end
+        local function half_width(j)
+            local y = j + 0.5 - r
+            return math.sqrt(math.max(0, r * r - y * y))
+        end
+
+        -- an odd count: new moon, waxing, full moon in the middle, waning, new moon
+        spread(length, 2 * r, 3 * s, true, function(_u, k, n, c)
+            local mid = (n - 1) / 2
+            local beta = n > 1 and math.pi * (1 - math.abs(k - mid) / mid) or math.pi
+            local cb = math.cos(beta)
+            local rows = {}
+            for j = 0, 2 * r - 1 do
+                local hw = half_width(j)
+                local away = half_width(j < r and j - 1 or j + 1)
+                local inner = math.min(hw - t, away)
+                local runs = {
+                    { msym(c - hw, length), msym(c - inner, length) },
+                    { msym(c + inner, length), msym(c + hw, length) },
+                }
+                -- lit part: right side while waxing, left side while waning
+                if k <= mid then
+                    runs[3] = { msym(c + hw * cb, length), msym(c + hw, length) }
+                else
+                    runs[3] = { msym(c - hw, length), msym(c - hw * cb, length) }
+                end
+                rows[#rows + 1] = merge_runs(runs)
+            end
+            emit_rows(br, round((band - 2 * r) / 2), rows)
+        end)
+    end)
+end
+
+local PINE = flipped({
+    "....#....", "...###...", "..#####..", "...###...", "..#####..", ".#######.",
+    "..#####..", ".#######.", "#########", "....#....", "....#....",
+})
+local PINE_SMALL = flipped({
+    ".........", ".........", ".........", ".........", "....#....", "...###...",
+    "..#####..", "...###...", "..#####..", ".#######.", "....#....",
+})
+
+local function draw_pines(bb, left, top, right, bottom, thickness)
+    draw_figures(bb, left, top, right, bottom, math.max(2, thickness), 11,
+        { PINE, PINE_SMALL }, SUN_CORNER)
+end
+
+-- Cog with `teeth` teeth and a round hole; it looks right in any orientation.
+local function cog(n, teeth, hole, valley)
+    local c = (n - 1) / 2
+    local rows = {}
+    for y = 0, n - 1 do
+        local line = {}
+        for x = 0, n - 1 do
+            local dx, dy = x - c, y - c
+            local d = math.sqrt(dx * dx + dy * dy)
+            local tooth = math.cos(teeth * atan2(dy, dx)) > -0.2
+            local reach = tooth and (c + 0.4) or (c - valley)
+            line[#line + 1] = (d <= reach and d >= hole) and "#" or "."
+        end
+        rows[#rows + 1] = table.concat(line)
+    end
+    return rows
+end
+
+local COG_BIG = cog(11, 8, 1.6, 1.7)
+local COG_SMALL = padded(cog(9, 8, 1.4, 1.5), 11)
+
+local function draw_gears(bb, left, top, right, bottom, thickness)
+    draw_figures(bb, left, top, right, bottom, math.max(2, thickness), 11,
+        { COG_BIG, COG_SMALL }, COG_BIG)
+end
+
+local SPADE = {
+    "...#...", "..###..", ".#####.", "#######", "#######", "...#...", "..###..",
+}
+local HEART = {
+    ".##.##.", "#######", "#######", "#######", ".#####.", "..###..", "...#...",
+}
+local CLUB = {
+    "..###..", "..###..", "#######", "#######", "..###..", "...#...", "..###..",
+}
+local DIAMOND = {
+    "...#...", "..###..", ".#####.", "#######", ".#####.", "..###..", "...#...",
+}
+local SUIT_CORNER = emblem(7, 8, 0)
+
+-- Every suit is symmetric, and `mirror` indexes by the distance to the middle.
+local function draw_suits(bb, left, top, right, bottom, thickness)
+    draw_figures(bb, left, top, right, bottom, math.max(2, thickness), 7,
+        { SPADE, HEART, CLUB, DIAMOND }, SUIT_CORNER, true)
+end
+
+local function draw_laurel(bb, left, top, right, bottom, thickness)
+    local s = math.max(2, thickness + 1)
+    local t = math.max(1, s - 1)
+    local band = s * 7
+    local w = right - left
+    local h = bottom - top
+    if w < band * 4 or h < band * 4 then return end
+
+    each_corner(left, top, right, bottom, band, function(x, y)
+        corner_ring(bb, x, y, band, t)
+        local o = math.floor(band / 2) - math.floor(3 * s / 2)
+        sprite(bb, x + o, y + o, 1, 0, 0, 1, 0, 0, LEAF, s)
+    end)
+
+    each_side(left, top, right, bottom, band, function(ox, oy, ax, ay, bx, by, length)
+        local stem = math.floor((band - t) / 2)
+        band_rect(bb, ox, oy, ax, ay, bx, by, 0, stem, length, t)
+
+        -- pairs of leaves whose tips point to the middle, like a laurel wreath
+        spread(length, 4 * s, s, true, function(u, k, n, c)
+            if k == (n - 1) / 2 then
+                local lu = place(c, 3 * s, length)
+                sprite(bb, ox, oy, ax, ay, bx, by, lu, stem - 3 * s, LEAF, s)
+                sprite(bb, ox, oy, ax, ay, bx, by, lu, stem + t, LEAF, s)
+            else
+                local second_half = c > length / 2
+                sprite(bb, ox, oy, ax, ay, bx, by, u, stem - 3 * s,
+                    second_half and LEAF_UP_L or LEAF_UP_R, s)
+                sprite(bb, ox, oy, ax, ay, bx, by, u, stem + t,
+                    second_half and LEAF_DN_L or LEAF_DN_R, s)
+            end
+        end)
+    end)
+end
+
+-- 8-armed crystal: axes, diagonals and (optionally) a tick on every arm.
+local function crystal(n, ticks)
+    local c = (n - 1) / 2
+    local rows = {}
+    for y = 0, n - 1 do
+        local line = {}
+        for x = 0, n - 1 do
+            local dx, dy = math.abs(x - c), math.abs(y - c)
+            local hi, lo = math.max(dx, dy), math.min(dx, dy)
+            local on = lo == 0 or (lo == hi and hi <= c - (ticks and 1 or 0))
+            if ticks and lo == 1 and hi == c - 1 then on = true end
+            line[#line + 1] = on and "#" or "."
+        end
+        rows[#rows + 1] = table.concat(line)
+    end
+    return rows
+end
+
+local SNOW_BIG = crystal(9, true)
+local SNOW_SMALL = padded(crystal(7, false), 9)
+
+local function draw_snowflakes(bb, left, top, right, bottom, thickness)
+    draw_figures(bb, left, top, right, bottom, math.max(2, thickness), 9,
+        { SNOW_BIG, SNOW_SMALL }, SNOW_BIG, true)
+end
+
 local DRAW_STYLE = {
     greek = draw_greek,
     aztec = draw_aztec,
@@ -690,6 +1518,23 @@ local DRAW_STYLE = {
     chevron = draw_chevron,
     ogham = draw_ogham,
     plus = draw_plus,
+    invaders = draw_invaders,
+    ruler = draw_ruler,
+    piano = draw_piano,
+    scallops = draw_scallops,
+    stitch = draw_stitch,
+    braid = draw_braid,
+    bunting = draw_bunting,
+    dominoes = draw_dominoes,
+    garden = draw_garden,
+    butterflies = draw_butterflies,
+    vine = draw_vine,
+    moons = draw_moons,
+    pines = draw_pines,
+    gears = draw_gears,
+    suits = draw_suits,
+    laurel = draw_laurel,
+    snowflakes = draw_snowflakes,
 }
 
 ---------------------------------------------------------------------------
@@ -744,26 +1589,43 @@ local function compress_rows(rows)
     return commands
 end
 
-local function build_geometry(sw, sh, style, thickness, inset)
+local function build_geometry(sw, sh, style, thickness, inset_x, inset_top, inset_bottom)
     local rows = {}
     local count = 0
     local canvas = {}
 
     function canvas:paintRect(x, y, w, h)
         if count >= MAX_DRAW_COMMANDS then return end
+
+        -- Edge-aligned styles can extend a few pixels beyond the canvas (for
+        -- example, centered dots or thick outlines). Clip once while building
+        -- the cached geometry so paintTo never sends out-of-bounds rectangles
+        -- to the screen buffer. This work is not repeated on page refreshes.
+        x = math.floor(x)
+        y = math.floor(y)
+        w = math.floor(w)
+        h = math.floor(h)
+        if w <= 0 or h <= 0 then return end
+
+        local right = math.min(sw, x + w)
+        local bottom = math.min(sh, y + h)
+        x = math.max(0, x)
+        y = math.max(0, y)
+        if right <= x or bottom <= y then return end
+
         count = count + 1
-        for row_y = y, y + h - 1 do
+        for row_y = y, bottom - 1 do
             local row = rows[row_y]
             if not row then
                 row = {}
                 rows[row_y] = row
             end
-            row[#row + 1] = { x, x + w - 1 }
+            row[#row + 1] = { x, right - 1 }
         end
     end
 
     local draw = DRAW_STYLE[style] or draw_greek
-    draw(canvas, inset, inset, sw - inset, sh - inset, thickness)
+    draw(canvas, inset_x, inset_top, sw - inset_x, sh - inset_bottom, thickness)
     return compress_rows(rows)
 end
 
@@ -772,15 +1634,23 @@ local MAX_CACHED_SIZES = 3
 
 local geometry_by_size = {}
 local geometry_count = 0
-local cached_style, cached_thickness, cached_inset = nil, nil, nil
+local cached_style, cached_thickness = nil, nil
+local cached_inset_x, cached_inset_top, cached_inset_bottom = nil, nil, nil
 
 -- Returns the merged rectangles for this screen size, or false when the screen
 -- is too small for a frame. Geometry is kept per size, so rotating back to a
 -- size used before costs nothing.
 local function get_geometry(sw, sh)
-    local style, thickness, requested = cfg.style, cfg.thickness, cfg.inset
-    if style ~= cached_style or thickness ~= cached_thickness or requested ~= cached_inset then
-        cached_style, cached_thickness, cached_inset = style, thickness, requested
+    local style, thickness = cfg.style, cfg.thickness
+    local requested_x = cfg.inset
+    local requested_top, requested_bottom = cfg.top_inset, cfg.bottom_inset
+    if style ~= cached_style or thickness ~= cached_thickness
+        or requested_x ~= cached_inset_x
+        or requested_top ~= cached_inset_top
+        or requested_bottom ~= cached_inset_bottom then
+        cached_style, cached_thickness = style, thickness
+        cached_inset_x = requested_x
+        cached_inset_top, cached_inset_bottom = requested_top, requested_bottom
         geometry_by_size, geometry_count = {}, 0
     end
 
@@ -790,9 +1660,12 @@ local function get_geometry(sw, sh)
         if geometry_count >= MAX_CACHED_SIZES then
             geometry_by_size, geometry_count = {}, 0
         end
-        local inset = math.max(6, math.min(requested, math.floor(math.min(sw, sh) * 0.20)))
-        if sw - inset * 2 >= 60 and sh - inset * 2 >= 60 then
-            rects = build_geometry(sw, sh, style, thickness, inset)
+        local max_inset = math.floor(math.min(sw, sh) * 0.20)
+        local inset_x = math.min(requested_x, max_inset)
+        local inset_top = math.min(requested_top, max_inset)
+        local inset_bottom = math.min(requested_bottom, max_inset)
+        if sw - inset_x * 2 >= 60 and sh - inset_top - inset_bottom >= 60 then
+            rects = build_geometry(sw, sh, style, thickness, inset_x, inset_top, inset_bottom)
         else
             rects = false
         end
@@ -825,7 +1698,30 @@ do
     cfg.style = VALID_STYLES[style] and style or DEFAULTS.style
 
     cfg.thickness = clamp(settings:readSetting("thickness"), DEFAULTS.thickness, 1, 8)
-    cfg.inset = clamp(settings:readSetting("inset"), DEFAULTS.inset, 14, 50)
+    cfg.inset = clamp(settings:readSetting("inset"), DEFAULTS.inset, 0, 50)
+
+    -- Migrate the previous shared top/bottom value once. Older installations
+    -- stored a single `top_bottom_inset`; use it for both new settings so the
+    -- frame keeps its current appearance until the user changes either edge.
+    local legacy_top_bottom = settings:readSetting("top_bottom_inset")
+    local saved_top = settings:readSetting("top_inset")
+    local saved_bottom = settings:readSetting("bottom_inset")
+    local migrated_spacing = false
+    if saved_top == nil then
+        saved_top = legacy_top_bottom
+        if saved_top == nil then saved_top = cfg.inset end
+        settings:saveSetting("top_inset", saved_top)
+        migrated_spacing = true
+    end
+    if saved_bottom == nil then
+        saved_bottom = legacy_top_bottom
+        if saved_bottom == nil then saved_bottom = cfg.inset end
+        settings:saveSetting("bottom_inset", saved_bottom)
+        migrated_spacing = true
+    end
+    cfg.top_inset = clamp(saved_top, DEFAULTS.top_inset, 0, 50)
+    cfg.bottom_inset = clamp(saved_bottom, DEFAULTS.bottom_inset, 0, 50)
+    if migrated_spacing then settings:flush() end
 
     local color = settings:readSetting("color")
     cfg.color = parse_hex(color) and color or DEFAULTS.color
@@ -873,11 +1769,19 @@ local function reset_defaults()
     refresh()
 end
 
+-- Set when the ink module already painted the frame into its page copy:
+-- the next regular paint is skipped.
+local painted_externally = false
+
 -- Registered as a ReaderView module: it is painted with the page, before
 -- menus and dialogs, so it can never cover them.
 local layer = {}
 
 function layer:paintTo(bb, x, y)
+    if painted_externally then
+        painted_externally = false
+        return
+    end
     if not cfg.enabled then return end
 
     local sw = Screen:getWidth()
@@ -1022,11 +1926,37 @@ function Margins.menuItem()
         },
         { text = _("Style"), sub_item_table = choice_items("style", STYLES) },
         { text = _("Line thickness"), sub_item_table = choice_items("thickness", THICKNESS_OPTIONS) },
-        { text = _("Distance from edge"), sub_item_table = choice_items("inset", INSET_OPTIONS) },
+        {
+            text = _("Left/right spacing"),
+            help_text = _("Distance from the left and right screen edges."),
+            sub_item_table = choice_items("inset", INSET_OPTIONS),
+        },
+        {
+            text = _("Top spacing"),
+            help_text = _("Distance from the top screen edge. Leave room for status information, such as battery or time."),
+            sub_item_table = choice_items("top_inset", INSET_OPTIONS),
+        },
+        {
+            text = _("Bottom spacing"),
+            help_text = _("Distance from the bottom screen edge. Leave room for status information, such as battery or time."),
+            sub_item_table = choice_items("bottom_inset", INSET_OPTIONS),
+        },
     }
     if HAS_COLOR then items[#items + 1] = color_item() end
     items[#items + 1] = { text = _("Reset defaults"), callback = reset_defaults }
     return { text = _("Margin styles"), sub_item_table = items }
 end
+
+-- Used by paperdots_ink: paints the frame into `bb`, an off-screen copy of the
+-- page that starts at the screen origin. Returns true if the frame is enabled.
+function Margins.paintInto(bb)
+    if not cfg.enabled or attached_view == nil then return false end
+    painted_externally = false
+    layer:paintTo(bb, 0, 0)
+    return true
+end
+
+function Margins.markPainted() painted_externally = true end
+function Margins.clearPainted() painted_externally = false end
 
 return Margins

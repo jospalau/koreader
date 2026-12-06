@@ -11,8 +11,15 @@ local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local T = require("ffi/util").template
 local ffi = require("ffi")
 local logger = require("logger")
+
 local _ = require("gettext")
 local ok_margins, Margins = pcall(require, "paperdots_margins")
+local ok_ink, Ink = pcall(require, "paperdots_ink")
+local PaperBG = nil -- loaded only in the reader, not in the file browser
+if not ok_ink then
+    logger.warn("paperdots: ink module unavailable:", Ink)
+    Ink = nil
+end
 if not ok_margins then
     logger.warn("paperdots: margins module unavailable:", Margins)
     Margins = nil
@@ -20,9 +27,17 @@ end
 
 local Screen = Device.screen
 
--- The tint only makes sense on color screens; grayscale e-readers never use it.
-local HAS_COLOR = true
-if Screen.isColorScreen then HAS_COLOR = Screen:isColorScreen() and true or false end
+-- Match PaperBG's conservative hardware detection without loading its heavier
+-- image/document helpers while PaperDots is open in the file browser.
+local HAS_COLOR = false
+if type(Screen.isColorScreen) == "function" then
+    local ok, result = pcall(Screen.isColorScreen, Screen)
+    HAS_COLOR = ok and result == true
+end
+if not HAS_COLOR and type(Device.hasColorScreen) == "function" then
+    local ok, result = pcall(Device.hasColorScreen, Device)
+    HAS_COLOR = ok and result == true
+end
 
 local TILE = 256
 local SEED = 12345
@@ -37,7 +52,7 @@ local LAID_PRESENCE = 80
 local HB_LEN = 8
 
 local GLOBAL_DEFAULTS = {
-    enabled = true,
+    enabled = false,
     book_only = false,
     hide_on_menus = false,
     hide_on_night = false,
@@ -338,6 +353,8 @@ local function buildHerringbone()
     herringbone = { cell = cell, size = size, palette = makePalette() }
 end
 
+local pattern_ready = false
+
 local function rebuild()
     if cfg.style == "newsprint" then
         buildOrdered()
@@ -358,6 +375,7 @@ local function rebuild()
     else
         buildTile()
     end
+    pattern_ready = true
 end
 
 -- Fast path, gray_direct, paintAt
@@ -586,8 +604,8 @@ local function rebuildTint()
     tint_r, tint_g, tint_b, tint_colors = nil, nil, nil, nil
     local found, rgb = false, nil
 
-    if not HAS_COLOR then return end -- grayscale screen: always the plain gray path
-
+    if not HAS_COLOR then return end -- grayscale screen: always the plain gray path    
+    
     if cfg.tint == "custom" then
         rgb = parseHexColor(cfg.custom_tint)
         found = rgb ~= nil
@@ -646,6 +664,11 @@ local function rebuildTint()
 end
 rebuildTint()
 
+-- Ink variation (paperdots_ink): each dot is lightened with the same noise field
+-- as the page text. Filled by applyDots on every call, nil when the effect is off.
+local band, rshift, arshift = require("bit").band, require("bit").rshift, require("bit").arshift
+local ink_blot, ink_blot_w, ink_Sk, ink_Gk, ink_grain, ink_pr, ink_pg, ink_pb
+
 local function paintAt(bb, px, py, color)
         local d = fast_data
     if d then
@@ -673,12 +696,21 @@ local function paintAt(bb, px, py, color)
             end
             return
         end
-        if 4897 * d[o] + 9617 * d[o + 1] + 1868 * d[o + 2] < WHITE_SCALED then return end
-        if tint_r then
-            d[o], d[o + 1], d[o + 2] = tint_r[v], tint_g[v], tint_b[v]
-        else
-            d[o], d[o + 1], d[o + 2] = v, v, v
+                if 4897 * d[o] + 9617 * d[o + 1] + 1868 * d[o + 2] < WHITE_SCALED then return end
+        local cr, cg, cb = v, v, v
+        if tint_r then cr, cg, cb = tint_r[v], tint_g[v], tint_b[v] end
+        if ink_blot then
+            -- must match Ink.field(): shifts 2 (blotches) and 1 (grain)
+            local a = arshift(ink_Sk * ink_blot[rshift(py, 2) * ink_blot_w + rshift(px, 2)]
+                + ink_Gk * (ink_grain[band(rshift(py, 1), 255) * 256 + band(rshift(px, 1), 255)] - 128), 8)
+            if a > 0 then
+                if a > 230 then a = 230 end
+                cr = cr + arshift((ink_pr - cr) * a, 8)
+                cg = cg + arshift((ink_pg - cg) * a, 8)
+                cb = cb + arshift((ink_pb - cb) * a, 8)
+            end
         end
+        d[o], d[o + 1], d[o + 2] = cr, cg, cb
         return
     end
 
@@ -703,7 +735,15 @@ local function paintAt(bb, px, py, color)
         local raw = g.data[offset]
         local current = g.inverse == 1 and (255 - raw) or raw
         if current < WHITE_THRESHOLD then return end
-        local value = color.a
+                local value = color.a
+        if ink_blot and g.inverse ~= 1 then
+            local a = arshift(ink_Sk * ink_blot[rshift(py, 2) * ink_blot_w + rshift(px, 2)]
+                + ink_Gk * (ink_grain[band(rshift(py, 1), 255) * 256 + band(rshift(px, 1), 255)] - 128), 8)
+            if a > 0 then
+                if a > 230 then a = 230 end
+                value = value + arshift((ink_pg - value) * a, 8)
+            end
+        end
         g.data[offset] = g.inverse == 1 and (255 - value) or value
         return
     end
@@ -1439,7 +1479,15 @@ local function applyDots(x, y, w, h)
     local x2, y2 = math.min(x + w, bw), math.min(y + h, bh)
     if x2 <= x1 or y2 <= y1 then return end
 
+    -- Build the current style only when dots are actually painted.
+    if not pattern_ready then rebuild() end
     prepareFastPath(bb, bw, bh)
+    -- Ink variation: same noise field as the page text (all nil when it is off)
+    if Ink then
+        ink_blot, ink_blot_w, ink_Sk, ink_Gk, ink_grain, ink_pr, ink_pg, ink_pb = Ink.field()
+    else
+        ink_blot = nil
+    end    
 
     -- Reuse the BB8 context and preserve any outer context in case this hook is
     -- reached through a nested KOReader paint/refresh call.
@@ -1456,7 +1504,7 @@ local function applyDots(x, y, w, h)
     if not ok then error(err, 0) end
 end
 
-rebuild()
+if cfg.enabled then rebuild() end
 
 -- On Android KOReader's C blitter ignores the invert flag, so in night mode the
 -- screen buffer still holds the normal (day) picture and the display inverts it
@@ -1510,22 +1558,13 @@ local in_refresh = false
 -- other way around for right-to-left books). Frames are plain C blits; the
 -- paper dots travel with the page, and the last frame is the normal refresh.
 local usleep = require("ffi/util").usleep
-local ui_time = require("ui/time")
-local PAGE_ANIM_DEBUG = false
-local PAGE_ANIM_WAIT_PANEL = false -- true: wait for the panel after every step (exact but slow)
-local PAGE_ANIM_STRIP_PAUSE_US = 40000 -- extra pause after each strip (e-ink) -- writes every step of a page change to the log (set false when done)
 local PAGE_ANIM_STYLES = {
     { id = "wipe", label = _("Wipe") },
     { id = "blinds", label = _("Blinds") },
+    { id = "noflash", label = _("No animation (avoid flash)") },
 }
 
 local page_anim_pending = false
-local page_anim_pending_at = nil -- when the page change was seen
-local PAGE_ANIM_PENDING_MS = 1500 -- how long a pending animation waits for the whole-page refresh
-local function pageAnimPendingExpired()
-    return not page_anim_pending_at
-        or ui_time.to_ms(ui_time.since(page_anim_pending_at)) > PAGE_ANIM_PENDING_MS
-end
 local page_anim_dir = 1
 local page_anim_last_page, page_anim_last_doc = nil, nil
 local page_anim_old, page_anim_new -- helper buffers, same layout as the screen
@@ -1582,6 +1621,31 @@ end
 
 local PAGE_ANIM_BLINDS = 5 -- slats of the Blinds style
 
+-- "No animation (avoid flash)": no frames, no copies of the screen. The finished
+-- page is sent once (or in a few vertical strips) with the same call the
+-- animations use, instead of KOReader's regular page-turn refresh.
+-- If one refresh still flashes on your device, raise the number of strips.
+local PAGE_NOFLASH_STRIPS = 1
+
+local function pageNoFlashRefresh(bb, x, y, w, h)
+    if not Device:hasEinkScreen() then return false end
+    local bw, bh = bb:getWidth(), bb:getHeight()
+    local rx = math.max(0, math.floor(x or 0))
+    local ry = math.max(0, math.floor(y or 0))
+    local rw = math.min(bw - rx, math.floor(w or bw))
+    local rh = math.min(bh - ry, math.floor(h or bh))
+    if rx ~= 0 or rw < bw or rh < 0.6 * bh then return false end -- whole-page refreshes only
+
+    if refreshHookActive() then applyDots(rx, ry, rw, rh) end
+    local n = math.max(1, math.floor(PAGE_NOFLASH_STRIPS))
+    for k = 0, n - 1 do
+        local x0 = math.floor(bw * k / n)
+        local x1 = math.floor(bw * (k + 1) / n)
+        if x1 > x0 then Screen:refreshUI(x0, ry, x1 - x0, rh) end
+    end
+    return "done"
+end
+
 -- Returns true when the transition was shown (the finished page, dots included,
 -- is then left in the screen buffer for the normal refresh), "done" when it is already
 -- completely on screen (e-ink: the animations only touch thin strips, and a whole-page
@@ -1589,20 +1653,13 @@ local PAGE_ANIM_BLINDS = 5 -- slats of the Blinds style
 -- nothing was animated.
 local function pageAnimFrames(x, y, w, h)
     local bb = Screen.bb
+    if cfg.page_anim_style == "noflash" then return pageNoFlashRefresh(bb, x, y, w, h) end 
     local old = page_anim_old
     -- C blits only (they work in software night mode too while both buffers share
     -- the same inversion; otherwise KOReader would fall back to a very slow path)
-    if not old then
-        logger.info("paperdots: page animation skipped: no previous screen")
-        return false
-    end
-    if not (bb.canUseCbbTogether and bb:canUseCbbTogether(old)) then
-        logger.info("paperdots: page animation skipped: buffers cannot be blitted together (type/inversion)")
-        return false
-    end
+    if not old or not (bb.canUseCbbTogether and bb:canUseCbbTogether(old)) then return false end
     if old.w ~= bb.w or old.h ~= bb.h or tonumber(old.stride) ~= tonumber(bb.stride)
         or old:getRotation() ~= bb:getRotation() then
-        logger.info("paperdots: page animation skipped: screen buffer changed (size, stride or rotation)")
         return false
     end
     local bw, bh = bb:getWidth(), bb:getHeight()
@@ -1610,12 +1667,7 @@ local function pageAnimFrames(x, y, w, h)
     local ry = math.max(0, math.floor(y or 0))
     local rw = math.min(bw - rx, math.floor(w or bw))
     local rh = math.min(bh - ry, math.floor(h or bh))
-    if rx ~= 0 or rw < bw or rh < 0.6 * bh then
-        -- a small refresh (clock, footer, another plugin) came first: nil tells the caller to keep the
-        -- animation pending for the real page refresh instead of losing it
-        logger.info("paperdots: page animation waits: small refresh", rx, ry, rw, rh)
-        return nil
-    end
+    if rx ~= 0 or rw < bw or rh < 0.6 * bh then return false end -- whole-page refreshes only
 
     -- the new page, with its dots, is the picture we end on
     if refreshHookActive() then applyDots(rx, ry, rw, rh) end
@@ -1645,14 +1697,10 @@ local function pageAnimFrames(x, y, w, h)
     local function refreshStrips(strips)
         if eink then
             for _i, st in ipairs(strips) do
-                if PAGE_ANIM_DEBUG then logger.info("paperdots: ANIM strip x", st[1], "w", st[2]) end
-                if st[2] > 0 then Screen:refreshUI(st[1], ry, st[2], rh) end
+                if st[2] > 0 then
+                    Screen:refreshUI(st[1], ry, st[2], rh)
+                end
             end
-            -- Let the panel finish this step before the framebuffer changes again;
-            -- otherwise the controller reads the final page and the sweep is never
-            -- seen (a few big updates, as in wipe, never fill the driver queue).
-            if PAGE_ANIM_WAIT_PANEL and Screen.refreshWaitForLast then pcall(Screen.refreshWaitForLast, Screen) end
-            usleep(PAGE_ANIM_STRIP_PAUSE_US)
         else
             local x0, x1 = bw, 0
             for _i, st in ipairs(strips) do
@@ -1663,10 +1711,6 @@ local function pageAnimFrames(x, y, w, h)
     end
 
     local prev_s, prev_p, p = 0, 0, 0
-    local dbg_t0 = ui_time.now()
-    if PAGE_ANIM_DEBUG then
-        logger.info("paperdots: ANIM start style", style, "dir", dir, "steps", steps, "eink", eink, "rot", rot)
-    end
     local ok, err = pcall(function()
         -- Start from the previous page once. Each subsequent frame only copies
         -- the newly revealed strips; already revealed/hidden areas do not need
@@ -1731,9 +1775,6 @@ local function pageAnimFrames(x, y, w, h)
     end)
     setRot(rot) -- never leave the screen buffer unrotated, even after an error
     ffi.copy(bb.data, new.data, size) -- always leave the finished page behind
-    if PAGE_ANIM_DEBUG then
-        logger.info("paperdots: ANIM end ok", ok, "ms", ui_time.to_ms(ui_time.since(dbg_t0)))
-    end
     if not ok then
         logger.warn("paperdots: page animation error", err)
         return false
@@ -1775,23 +1816,28 @@ if not Screen._paper_dots_hooked then
         for _idx2, name in ipairs({ base, base .. "Imp" }) do
             local orig = Screen[name]
             if type(orig) == "function" then
-                Screen[name] = function(self, x, y, w, h, ...)
-                    if PAGE_ANIM_DEBUG and cfg.page_anim and not in_refresh then
-                        logger.info("paperdots: refresh", name, x, y, w, h, "pending", page_anim_pending)
-                    end
-                    if in_refresh then return orig(self, x, y, w, h, ...) end
+                -- Capture each method name and original function explicitly.
+                -- This keeps the refresh type correct inside the closure on LuaJIT.
+                local refresh_name = name
+                local original_refresh = orig
+                Screen[refresh_name] = function(self, x, y, w, h, ...)
+                    if in_refresh then return original_refresh(self, x, y, w, h, ...) end
                     in_refresh = true
                     local animated = false
                     if page_anim_pending then
-                        local ok_a, res_a = pcall(pageAnimFrames, x, y, w, h)
-                        if ok_a and res_a == nil then
-                            -- not a whole-page refresh: keep waiting, unless it has been too long
-                            if pageAnimPendingExpired() then
-                                logger.info("paperdots: page animation dropped: no whole-page refresh in time")
-                                page_anim_pending = false
-                            end
-                        else
-                            page_anim_pending = false
+                        page_anim_pending = false
+                        -- A full or flashing waveform already performs the screen
+                        -- refresh. Do not layer a page-turn animation over it.
+                        -- Partial/UI refreshes keep the existing animation path.
+                        -- On e-ink, Full/Flash are physical refresh waveforms:
+                        -- let those clear the screen without an animation.
+                        -- On LCD/Android they are ordinary framebuffer presents,
+                        -- so they must not suppress the software page animation.
+                        local full_refresh = Device:hasEinkScreen()
+                            and (refresh_name:find("Full", 1, true)
+                                or refresh_name:find("Flash", 1, true))
+                        if not full_refresh then
+                            local ok_a, res_a = pcall(pageAnimFrames, x, y, w, h)
                             if ok_a then
                                 animated = res_a
                             else
@@ -1799,24 +1845,36 @@ if not Screen._paper_dots_hooked then
                             end
                         end
                     end
+
+                    -- Whole-page partial refresh with the margin frame or the ink effect on:
+                    -- use the same no-flash refresh as the animations, even with them off.
+                    if not animated and refresh_name == "refreshPartialImp"
+                        and ((Margins and Margins.isActive()) or (Ink and Ink.isActive()))
+                        and Device:hasEinkScreen() and not isNightMode()
+                        and x == 0 and y == 0 and w == Screen:getWidth() and h == Screen:getHeight() then
+                        local ok_n, res_n = pcall(pageNoFlashRefresh, Screen.bb, x, y, w, h)
+                        if ok_n and res_n then animated = res_n end
+                    end
+
                     if refreshHookActive() and not animated then
                         local ok, err = pcall(applyDots, x, y, w, h)
                         if not ok then logger.warn("paperdots: error", err) end
                     end
-                    if animated == "done" and not (name:find("Full") or name:find("Flash")) then
+                    if animated == "done" and not (refresh_name:find("Full") or refresh_name:find("Flash")) then
                         in_refresh = false
                         return -- the animation already drew the finished page
                     end
-                    local target = orig
-if not animated
-    and name == "refreshPartialImp"
-    and Margins and Margins.isActive()
-    and Device:hasEinkScreen() and not isNightMode()
-    and x == 0 and y == 0 and w == Screen:getWidth() and h == Screen:getHeight()
-    and Screen.refreshUIImp then
-    target = Screen.refreshUIImp -- same waveform the page animation uses
-end
-local ok2, a, b = pcall(target, self, x, y, w, h, ...)
+
+                    local target = original_refresh
+                    if not animated
+                        and refresh_name == "refreshPartialImp"
+                        and Margins and Margins.isActive()
+                        and Device:hasEinkScreen() and not isNightMode()
+                        and x == 0 and y == 0 and w == Screen:getWidth() and h == Screen:getHeight()
+                        and Screen.refreshUIImp then
+                        target = Screen.refreshUIImp -- same waveform the page animation uses
+                    end
+                    local ok2, a, b = pcall(target, self, x, y, w, h, ...)
                     in_refresh = false
                     if not ok2 then error(a, 0) end
                     return a, b
@@ -1833,12 +1891,9 @@ local ok_rv, ReaderView = pcall(require, "apps/reader/modules/readerview")
 if ok_rv and type(ReaderView) == "table" and not ReaderView._paper_dots_hooked then
     ReaderView._paper_dots_hooked = true
     local orig_paintTo = ReaderView.paintTo
-    ReaderView.paintTo = function(self, bb, x, y)
+        ReaderView.paintTo = function(self, bb, x, y)
         if cfg.page_anim and bb == Screen.bb then
             local ok_p, page = pcall(function() return self.ui:getCurrentPage() end)
-            if PAGE_ANIM_DEBUG then
-                logger.info("paperdots: paintTo page", page, "last", page_anim_last_page, "ok", ok_p)
-            end
             if self.ui and self.ui.document ~= page_anim_last_doc then
                 page_anim_last_doc = self.ui.document -- another book: no animation on its first page
                 page_anim_last_page = nil
@@ -1852,8 +1907,9 @@ if ok_rv and type(ReaderView) == "table" and not ReaderView._paper_dots_hooked t
                     if self.inverse_reading_order then forward = not forward end
                     page_anim_dir = forward and 1 or -1
                     page_anim_pending = true
-                    page_anim_pending_at = ui_time.now()
-                    pageAnimSnapshot(bb) -- the screen still shows the old page
+                    if cfg.page_anim_style ~= "noflash" then
+                        pageAnimSnapshot(bb) -- the screen still shows the old page
+                    end
                 end
                 page_anim_last_page = page
             else
@@ -1875,7 +1931,9 @@ end
 -- visibility, fast-paint) or color-only changes.
 local function onChanged(rebuild_pattern, rebuild_tint)
     if rebuild_tint then rebuildTint() end
-    if rebuild_pattern then rebuild() end
+    if rebuild_pattern then
+        if cfg.enabled then rebuild() else pattern_ready = false end
+    end
     saveSettings()
     UIManager:setDirty("all", "full")
 end
@@ -1885,6 +1943,28 @@ local PaperDots = WidgetContainer:extend{
     name = "paperdots",
     is_doc_only = false, -- also available from the file browser
 }
+
+-- PaperBG is an internal feature of this plugin. Load it only for reader UIs
+-- and reuse its methods on the PaperDots instance so lifecycle/UI hooks remain
+-- shared without adding image-processing modules to the file-browser startup.
+local function loadPaperBG()
+    if PaperBG then return true end
+    local ok, background = pcall(require, "paperdots_bg")
+    if not ok then
+        logger.warn("paperdots: background module unavailable:", background)
+        return false
+    end
+    PaperBG = background
+    for name, method in pairs(PaperBG) do
+        if type(method) == "function"
+            and name ~= "addToMainMenu"
+            and name ~= "onReaderReady"
+            and name ~= "onCloseDocument" then
+            PaperDots[name] = method
+        end
+    end
+    return true
+end
 
 function PaperDots:onDispatcherRegisterActions()
     Dispatcher:registerAction("paperdots", {
@@ -1898,18 +1978,19 @@ function PaperDots:onDispatcherRegisterActions()
         event = "PaperDotsTogglePageAnim",
         title = _("Toggle paper dots page animation"),
         general = true,
-    })
+    })   
     Dispatcher:registerAction("paperdots_margins", {
         category = "none",
         event = "PaperDotsToggleMargins",
         title = _("Toggle paper dots margins"),
         general = true,
-    })
+    }) 
 end
 
 function PaperDots:init()
     if self.ui and self.ui.document then
         active_reader = self
+        if loadPaperBG() then PaperBG.install(self) end
     end
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
@@ -1936,11 +2017,18 @@ end
 
 function PaperDots:onReaderReady()
     if Margins then Margins.attach(self.ui and self.ui.view) end
+    if Ink then Ink.attach(self.ui and self.ui.document, Margins) end
+    if loadPaperBG() then
+        PaperBG.install(self)
+        PaperBG.onReaderReady(self)
+    end
 end
 
 function PaperDots:onCloseDocument()
     if active_reader == self then active_reader = nil end
     if Margins then Margins.release() end
+    if Ink then Ink.release() end
+    if PaperBG then PaperBG.onCloseDocument(self) end
 end
 
 function PaperDots:onCloseWidget()
@@ -2197,6 +2285,7 @@ local function advancedItems()
 end
 
 function PaperDots:addToMainMenu(menu_items)
+    if self.ui and self.ui.document then loadPaperBG() end
     -- reader menu tabs: navi, typeset, setting, tools, search, filemanager, main
     -- file browser menu tabs: filemanager_settings, setting, tools, search, plus_menu, main
     local hint = (self.ui and self.ui.document) and "typeset" or "filemanager_settings"
@@ -2206,82 +2295,91 @@ function PaperDots:addToMainMenu(menu_items)
         sorting_hint = hint,
         sub_item_table = {
             {
-                text = _("Enable"),
-                checked_func = function() return cfg.enabled end,
-                callback = function()
-                    cfg.enabled = not cfg.enabled
-                    onChanged(false, false)
-                end,
-                separator = true,
-            },
-
-            -- current style and its settings
-            {
-                text_func = function() return T(_("Style: %1"), styleName()) end,
-                help_text = _("Density, size, and shades are saved separately for each style."),
-                sub_item_table = styleItems(),
-            },
-            {
-                text_func = function() return T(_("%1 settings"), styleName()) end,
+                text = _("Dot settings"),
+                is_dot_settings_menu = true,
                 sub_item_table = {
                     {
-                        text_func = function() return T(_("Density: %1%"), S().density) end,
-                        keep_menu_open = true,
-                        callback = function(inst)
-                            showSpin(inst, _("Density (% of pixels)"), "density", 1, 30, 1, 5)
-                        end,
-                    },
-                    {
-                        text_func = function() return T(_("Dot size: %1 px"), S().dot_size) end,
-                        keep_menu_open = true,
-                        callback = function(inst)
-                            showSpin(inst, _("Dot size / line thickness (px)"), "dot_size", 1, 4, 1, 1)
-                        end,
-                    },
-                    {
-                        text_func = function() return T(_("Fiber length: %1 px"), S().fiber_length or 0) end,
-                        enabled_func = function() return cfg.style == "fibers" end,
-                        keep_menu_open = true,
-                        callback = function(inst)
-                            showSpin(inst, _("Longest fiber (px)"), "fiber_length", 3, 20, 1, 5)
-                        end,
-                    },
-                    {
-                        text_func = function() return T(_("Direction: %1"), directionName()) end,
-                        enabled_func = function() return cfg.style == "diagonal" end,
-                        sub_item_table = directionItems(),
-                    },
-                    {
-                        text_func = function() return T(_("Darkest dot: %1"), S().dot_min) end,
-                        keep_menu_open = true,
-                        callback = function(inst)
-                            showSpin(inst, _("Darkest shade (0 = black)"), "dot_min", 0, 239, 8, 32)
-                        end,
-                    },
-                    {
-                        text_func = function() return T(_("Lightest dot: %1"), S().dot_max) end,
-                        keep_menu_open = true,
-                        callback = function(inst)
-                            showSpin(inst, _("Lightest shade"), "dot_max", 0, 239, 8, 32)
-                        end,
-                    },
-                    {
-                        text = _("Reset this style to defaults"),
-                        keep_menu_open = true,
-                        callback = function(inst)
-                            cfg.styles[cfg.style] = copy(STYLE_DEFAULTS[cfg.style])
-                            onChanged(true, false)
-                            if inst then inst:updateItems() end
+                        text = _("Enable"),
+                        checked_func = function() return cfg.enabled end,
+                        callback = function()
+                            cfg.enabled = not cfg.enabled
+                            onChanged(false, false)
                         end,
                         separator = true,
                     },
+                    -- Style and all code-generated dot appearance/placement options.
+                    {
+                        text_func = function() return T(_("Style: %1"), styleName()) end,
+                        help_text = _("Density, size, and shades are saved separately for each style."),
+                        sub_item_table = styleItems(),
+                    },
+                    {
+                        text_func = function() return T(_("%1 settings"), styleName()) end,
+                        sub_item_table = {
+                            {
+                                text_func = function() return T(_("Density: %1%"), S().density) end,
+                                keep_menu_open = true,
+                                callback = function(inst)
+                                    showSpin(inst, _("Density (% of pixels)"), "density", 1, 30, 1, 5)
+                                end,
+                            },
+                            {
+                                text_func = function() return T(_("Dot size: %1 px"), S().dot_size) end,
+                                keep_menu_open = true,
+                                callback = function(inst)
+                                    showSpin(inst, _("Dot size / line thickness (px)"), "dot_size", 1, 4, 1, 1)
+                                end,
+                            },
+                            {
+                                text_func = function() return T(_("Fiber length: %1 px"), S().fiber_length or 0) end,
+                                enabled_func = function() return cfg.style == "fibers" end,
+                                keep_menu_open = true,
+                                callback = function(inst)
+                                    showSpin(inst, _("Longest fiber (px)"), "fiber_length", 3, 20, 1, 5)
+                                end,
+                            },
+                            {
+                                text_func = function() return T(_("Direction: %1"), directionName()) end,
+                                enabled_func = function() return cfg.style == "diagonal" end,
+                                sub_item_table = directionItems(),
+                            },
+                            {
+                                text_func = function() return T(_("Darkest dot: %1"), S().dot_min) end,
+                                keep_menu_open = true,
+                                callback = function(inst)
+                                    showSpin(inst, _("Darkest shade (0 = black)"), "dot_min", 0, 239, 8, 32)
+                                end,
+                            },
+                            {
+                                text_func = function() return T(_("Lightest dot: %1"), S().dot_max) end,
+                                keep_menu_open = true,
+                                callback = function(inst)
+                                    showSpin(inst, _("Lightest shade"), "dot_max", 0, 239, 8, 32)
+                                end,
+                            },
+                            {
+                                text = _("Reset this style to defaults"),
+                                keep_menu_open = true,
+                                callback = function(inst)
+                                    cfg.styles[cfg.style] = copy(STYLE_DEFAULTS[cfg.style])
+                                    onChanged(true, false)
+                                    if inst then inst:updateItems() end
+                                end,
+                                separator = true,
+                            },
+                        },
+                    },
+                    {
+                        is_tint_menu = true, -- removed below on grayscale screens
+                        text_func = function() return T(_("Tint: %1"), tintName()) end,
+                        help_text = _("Choose Neutral grey or a color from the visual palette. Dot luminance is preserved."),
+                        sub_item_table = tintItems(),
+                    },
+                    {
+                        text = _("Where to show dots"),
+                        sub_item_table = visibilityItems(),
+                    },
                 },
-            },
-            {
-                is_tint_menu = true, -- removed below on grayscale screens
-                text_func = function() return T(_("Tint: %1"), tintName()) end,
-                help_text = _("Choose Neutral grey or a color from the visual palette. Dot luminance is preserved."),
-                sub_item_table = tintItems(),
             },
             {
                 text = _("Page turn animation"),
@@ -2331,11 +2429,6 @@ function PaperDots:addToMainMenu(menu_items)
                 },
             },
 
-            -- set-and-forget options
-            {
-                text = _("Where to show dots"),
-                sub_item_table = visibilityItems(),
-            },
             {
                 text = _("Advanced"),
                 sub_item_table = advancedItems(),
@@ -2343,15 +2436,38 @@ function PaperDots:addToMainMenu(menu_items)
         },
     }
 
+    if PaperBG and self.ui and self.ui.document then
+        local background_menu_items = {}
+        PaperBG.addToMainMenu(self, background_menu_items)
+        if background_menu_items.paperbg then
+            background_menu_items.paperbg.sorting_hint = nil
+            local items = menu_items.paper_dots.sub_item_table
+            table.insert(items, #items, background_menu_items.paperbg)
+        end
+    end
+
     if Margins and self.ui and self.ui.document then
         local items = menu_items.paper_dots.sub_item_table
         table.insert(items, #items - 1, Margins.menuItem())
     end
 
+    if Ink and self.ui and self.ui.document then
+        local items = menu_items.paper_dots.sub_item_table
+        table.insert(items, #items - 1, Ink.menuItem())
+    end
+    
     if not HAS_COLOR then
         local items = menu_items.paper_dots.sub_item_table
-        for i = #items, 1, -1 do
-            if items[i].is_tint_menu then table.remove(items, i) end
+        for i = 1, #items do
+            if items[i].is_dot_settings_menu then
+                local dot_items = items[i].sub_item_table or {}
+                for j = #dot_items, 1, -1 do
+                    if dot_items[j].is_tint_menu then
+                        table.remove(dot_items, j)
+                    end
+                end
+                break
+            end
         end
     end
 end
