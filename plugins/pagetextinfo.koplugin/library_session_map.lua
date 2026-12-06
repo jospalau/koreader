@@ -162,103 +162,10 @@ local function monthKey(t) return t.year * 12 + (t.month - 1) end
 local MONTH_NAMES = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
 
 -- ===== Finished books =====
--- The statistics database does not know which books are finished: that is in each book's sidecar file
--- ("summary" status, and "modified" for the day it was marked). The finished files come from _G.all_files when
--- it exists, else from the reading history and the sidecar folders under the home folder, and are matched to
--- the statistics by partial MD5 or, failing that, by title.
-
-local function findBooksWithSidecar(root, files, seen)
-    local lfs = require("libs/libkoreader-lfs")
-    local budget = 20000 -- directory entries to look at, at most
-    local function walk(dir, depth)
-        if depth > 5 or budget <= 0 then return end
-        pcall(function()
-            for name in lfs.dir(dir) do
-                if name:sub(1, 1) ~= "." then
-                    budget = budget - 1
-                    local path = dir .. "/" .. name
-                    if name:match("%.sdr$") then
-                        for fname in lfs.dir(path) do
-                            local ext = fname:match("^metadata%.(.+)%.lua$")
-                            if ext then
-                                local book = path:sub(1, -5) .. "." .. ext
-                                if not seen[book] then
-                                    seen[book] = true
-                                    files[#files + 1] = book
-                                end
-                            end
-                        end
-                    elseif lfs.attributes(path, "mode") == "directory" then
-                        walk(path, depth + 1)
-                    end
-                end
-            end
-        end)
-    end
-    walk(root, 0)
-end
-
-local function titleKey(title)
-    return (title:lower():gsub("^%s+", ""):gsub("%s+$", ""))
-end
-
-local function finishedCandidates()
-    local files, has_status = {}, false
-    local all_files = rawget(_G, "all_files")
-    if type(all_files) == "table" then
-        for file, entry in pairs(all_files) do
-            if type(entry) == "table" and entry.status ~= nil then
-                has_status = true
-                if entry.status == "complete" then files[#files + 1] = file end
-            end
-        end
-    end
-    if has_status then return files end
-    local seen = {}
-    for _, item in ipairs(require("readhistory").hist or {}) do
-        if item.file and not seen[item.file] then
-            seen[item.file] = true
-            files[#files + 1] = item.file
-        end
-    end
-    local root = G_reader_settings:readSetting("home_dir") or Device.home_dir
-    if root then findBooksWithSidecar(root, files, seen) end
-    return files
-end
-
--- Sets book.finished (timestamp of the day it was marked as finished) on the finished books
-local function markFinished(book_list)
-    local DocSettings = require("docsettings")
-    local util = require("util")
-    local by_md5, by_title = {}, {}
-    for _, file in ipairs(finishedCandidates()) do
-        pcall(function()
-            local doc_settings = DocSettings:open(file)
-            local summary = doc_settings:readSetting("summary")
-            if not (summary and summary.status == "complete") then return end
-            local y, m, d = tostring(summary.modified or ""):match("(%d+)-(%d+)-(%d+)")
-            local day = y and os.time{ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 }
-                        or true -- finished, day unknown
-            local md5 = doc_settings:readSetting("partial_md5_checksum")
-            if not md5 then
-                local ok, sum = pcall(util.partialMD5, file)
-                md5 = ok and sum or nil
-            end
-            if md5 then by_md5[md5] = day end
-            local props = doc_settings:readSetting("doc_props")
-            if props and props.title and props.title ~= "" then by_title[titleKey(props.title)] = day end
-            -- the statistics use the file name when the book has no title
-            local _, name = util.splitFilePathName(file)
-            by_title[titleKey((util.splitFileNameSuffix(name)))] = day
-        end)
-    end
-    for _, book in ipairs(book_list) do
-        local day = (book.md5 and by_md5[book.md5]) or by_title[titleKey(book.title)]
-        if day then
-            book.finished = day == true and book.last_time or day
-        end
-    end
-end
+-- A book counts as finished when the furthest point reached in it (reference page, or the progress saved) is this
+-- fraction of the book; the day it was finished is the day of its last session. Nothing is read from the books'
+-- sidecar files, so opening the view stays fast.
+local FINISHED_PROGRESS = 0.98
 
 -- ===== Data =====
 
@@ -284,7 +191,7 @@ local function loadData()
         end
         local stmt = conn:prepare(string.format([[
             SELECT w.id_book, w.start_time, w.duration, w.wpm, %s, %s, %s, %s, %s, %s, %s, %s,
-                   b.title, b.authors, b.md5
+                   b.title, b.authors
             FROM   wpm_stat_data w
             LEFT JOIN book b ON b.id = w.id_book
             WHERE  w.duration > 0
@@ -323,7 +230,6 @@ local function loadData()
                 book.id = s.id_book
                 book.title = (title and tostring(title) ~= "") and tostring(title) or ("Book " .. s.id_book)
                 book.authors = authors and tostring(authors):gsub("\n", ", ") or ""
-                book.md5 = res[15][i] and tostring(res[15][i])
                 book.first_time = s.start_time
                 book.min_wpm, book.max_wpm = nil, 0
                 book.fonts = {}
@@ -358,15 +264,6 @@ local function loadData()
             end
             table.insert(data.sessions, s)
         end
-        -- The day each book was started: page_stat_data may go further back than wpm_stat_data
-        pcall(function()
-            local firsts = conn:exec("SELECT id_book, MIN(start_time) FROM page_stat_data GROUP BY id_book;")
-            for i, id in ipairs(firsts and firsts[1] or {}) do
-                local book = data.books[tonumber(id)]
-                local first = tonumber(firsts[2][i])
-                if book and first and first > 0 and first < book.first_time then book.first_time = first end
-            end
-        end)
         conn:close()
     end)
     if not ok then
@@ -393,9 +290,10 @@ local function loadData()
     data.total = total
     for _, book in ipairs(data.book_list) do
         book.wpm = accWpm(book)
+        if book.progress and book.progress >= FINISHED_PROGRESS then
+            book.finished = book.last_time -- the day of its last session
+        end
     end
-    local ok_fin, err_fin = pcall(markFinished, data.book_list)
-    if not ok_fin then logger.warn("LibrarySessionMap: error looking for finished books:", err_fin) end
     -- Most recently read first
     table.sort(data.book_list, function(a, b) return a.last_time > b.last_time end)
     -- Time read per day (sessions split at midnight)
