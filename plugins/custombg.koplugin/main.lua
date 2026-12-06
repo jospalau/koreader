@@ -2633,7 +2633,7 @@ function CustomBg:_paintBottomImage(bb, x, y)
         }, " ")
         if key ~= self._bottom_diag_key then
             self._bottom_diag_key = key
-            logger.warn("CustomBg bottom: " .. key)
+            logger.dbg("CustomBg bottom: " .. key)
         end
     end
     if not img then return end
