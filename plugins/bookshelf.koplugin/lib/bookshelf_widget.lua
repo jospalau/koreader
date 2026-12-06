@@ -315,14 +315,7 @@ function BookshelfWidget:init()
         if not ((src and (id == nil or src.kind == id)) or self:_shelvesHoldSource(id)) then return end
         UIManager:nextTick(function()
             if self._closed then return end
-            -- Spines view keeps its whole-list fetch for 30 s, keyed on the
-            -- chip and drill tip, neither of which a source's new records
-            -- change (issue 511). Expire it rather than drop it: a refetch
-            -- that brings back the same list keeps its ornament deal.
-            if self._spine_fetch_cache then self._spine_fetch_cache.at = 0 end
-            local others = self._spine_fetch_others
-            if others then for i = 1, #others do others[i].at = 0 end end
-            self:_rebuild(); UIManager:setDirty(self, "ui")
+            self:_redrawForSource()
         end)
     end
     require("lib/bookshelf_sources").onChanged("widget", self._on_source_changed)
@@ -1111,9 +1104,9 @@ end
 -- Make `key` the active chip and repaint. Mirrors the chip-tap switch in
 -- _rebuild's on_change (reset drilldown + cursor, persist, full rebuild), but
 -- as a reusable method so long-press-to-edit and add-new-chip can select the
--- tab too. Full _rebuild (not the below-hero fast path) because the chip bar
--- itself changes -- the selected highlight moves, and a freshly-added chip
--- needs to appear.
+-- tab too. Refreshed below the hero, as a tapped shelf switch is: that band
+-- holds the shelf menu, so the moved highlight and a new tab are in it, and
+-- the unchanged hero is not flashed (Anti-ghosting).
 function BookshelfWidget:_selectChip(key)
     -- User picked this chip: arm the OPDS fetch gate (see _markOpdsNav).
     self:_markOpdsNav()
@@ -1128,9 +1121,8 @@ function BookshelfWidget:_selectChip(key)
     self:_syncPageFromCursor()
     BookshelfSettings.saveDeferred("active_chip", key)
     self._switching_shelf = true
-    self:_rebuild()
+    self:_rebuildRefreshBelowHero()
     self:_noteBusy()
-    UIManager:setDirty(self, (AntiGhost and AntiGhost.refresh("ui") or "ui"))  -- Anti-ghosting
 end
 
 -- The shelf side of a chip EDIT: the chip editor changed something and handed
@@ -1198,7 +1190,7 @@ function BookshelfWidget:_syncShelfTheme()
         -- The Theme library still makes a full one as it closes, after a
         -- theme was chosen (TL.previewing). Anti-ghosting's Ghostbusters
         -- flashes the whole screen clean.
-        UIManager:setDirty("all", (AntiGhost and AntiGhost.refreshFull("ui") or "ui"))
+        if AntiGhost then AntiGhost.dirty("all", "ui", nil, UIManager) else UIManager:setDirty("all", "ui") end
     end
     self._shelf_theme_seen = true
     return changed
@@ -1553,8 +1545,12 @@ function BookshelfWidget:_rebuild()
         -- doesn't pay another DocSettings:open() for the same filepath
         -- in the same rebuild cycle. Only when the probe built a
         -- preview-book record (not the fallback to getCurrent), so the
-        -- cache is precisely scoped. Cleared in _buildHero after use.
-        if probe_book and self._preview_book
+        -- cache is precisely scoped. Cleared in _buildHero after use. Not
+        -- the preview record itself (the probe's fallback when nothing was
+        -- built, an OPDS book): _buildHero must hydrate that one, or a cover
+        -- replaced since keeps its old shape (issue 637), as _previewBook's
+        -- own hand-off already guards.
+        if probe_book and self._preview_book and probe_book ~= self._preview_book
                 and probe_book.filepath == self._preview_book.filepath then
             self._hero_book_cache = probe_book
         end
@@ -2600,7 +2596,7 @@ function BookshelfWidget:_buildChipBar(L)
                     -- Leaving expanded mode also changes the shelf row count,
                     -- so the whole layout shifts — full refresh.
                     self:_rebuild()
-                    UIManager:setDirty(self, (AntiGhost and AntiGhost.refresh("ui") or "ui"))  -- Anti-ghosting
+                    if AntiGhost then AntiGhost.dirty(self, "ui", nil, UIManager) else UIManager:setDirty(self, "ui") end  -- Anti-ghosting
                 else
                     -- Book hero <-> grid: same hero height, shelves unchanged,
                     -- so scope the refresh to the hero + chip band instead of
@@ -2643,7 +2639,7 @@ function BookshelfWidget:_buildChipBar(L)
                     -- Leaving expanded mode shifts the shelf row count — full
                     -- refresh.
                     self:_rebuild()
-                    UIManager:setDirty(self, (AntiGhost and AntiGhost.refresh("ui") or "ui"))  -- Anti-ghosting
+                    if AntiGhost then AntiGhost.dirty(self, "ui", nil, UIManager) else UIManager:setDirty(self, "ui") end  -- Anti-ghosting
                 else
                     -- Only the hero + chips change; scope the refresh to that
                     -- band rather than flashing the whole screen.
@@ -4371,7 +4367,10 @@ function BookshelfWidget:_fetchChipItems(n, want_all)
             end
         end
         if whole then
-            local books = require("lib/bookshelf_series_boxes").prepare(all, Repo.lightMetaFor)
+            -- The top level, never inside a folder: a paged source's books
+            -- are boxed here too (issue 640).
+            local books = require("lib/bookshelf_series_boxes").prepare(all, Repo.lightMetaFor,
+                { box_paged = true })
             return self:_seriesBoxPage(books, true, want_all, n)
         end
     end
@@ -6031,10 +6030,10 @@ function BookshelfWidget:_buildHero(content_w, hero_cover_w, hero_cover_h, hero_
         end,
         on_description_tap = function(b, info)
             if not Gestures.on("description") then return end
-            -- A highlight (%quote) the area cut short, or one too long to
-            -- show whole, opens in full (issue 599); everything else, the
+            -- A highlight (%quote) on show opens in full, with its chapter,
+            -- page and a way to it (issue 599); everything else, the
             -- book's details.
-            if info and info.quote and self:_showFullQuote(b, info.cut) then return end
+            if info and info.quote and self:_showFullQuote(b) then return end
             self:_showFullDescription(b)
         end,
         on_rating_change   = function(b, r)
@@ -6330,7 +6329,7 @@ function BookshelfWidget:_buildExpandedStrip(content_w, strip_h, PAD)
         if not BookshelfSettings.nilOrTrue("expanded_swipe_back") then return true end
         bw:_setExpanded(false)
         bw:_rebuild()
-        UIManager:setDirty(bw, (AntiGhost and AntiGhost.refresh("ui") or "ui"))  -- Anti-ghosting
+        if AntiGhost then AntiGhost.dirty(bw, "ui", nil, UIManager) else UIManager:setDirty(bw, "ui") end  -- Anti-ghosting
         return true
     end
     return strip
@@ -7216,7 +7215,7 @@ function BookshelfWidget:_shelfCallbacks()
                     bw:_setExpanded(false)
                     bw:_setCursorToShow(gidx, b.filepath)
                     bw:_rebuild()
-                    UIManager:setDirty(bw, (AntiGhost and AntiGhost.refresh("ui") or "ui"))  -- Anti-ghosting
+                    if AntiGhost then AntiGhost.dirty(bw, "ui", nil, UIManager) else UIManager:setDirty(bw, "ui") end  -- Anti-ghosting
                     return
                 end
                 if action == "open_double" and bw._tap_selected_fp ~= b.filepath then
@@ -7973,11 +7972,11 @@ end
 
 -- _spineLiesFlatAt() -> function(k) -> true when the shelf's k-th book
 -- (1-based, books only, in shelf order) lies flat; nil when no book on the
--- shelf does (Lay flat is a Choose for each book shelf's).
+-- shelf does.
 function BookshelfWidget:_spineLiesFlatAt()
     local SS = require("lib/bookshelf_spine_shelf")
     local spec = SS.faceOutSpec(self:_spineFaceOut())
-    if not (spec and spec.chosen and type(spec.flat) == "table" and next(spec.flat)) then return nil end
+    if not (spec and type(spec.flat) == "table" and next(spec.flat)) then return nil end
     local c = self._spine_fetch_cache
     local books = {}
     for _i, it in ipairs(c and type(c.items) == "table" and c.items or {}) do
@@ -8286,9 +8285,10 @@ function BookshelfWidget:_spineModuleMenu(entry)
         return false
     end
     -- A tap (or a hold) on another thing on the shelf goes to that thing's
-    -- menu: another piece's, or, on a hand-ordered shelf, a book's Arrange
-    -- menu, which comes back here for a tap on a piece. One way of working
-    -- for both (maintainer). A tap anywhere else closes the menu, as before.
+    -- menu: another piece's, or a book's Arrange menu (any Spines shelf:
+    -- _canArrangeBook), which comes back here for a tap on a piece. One way
+    -- of working for both (maintainer). A tap anywhere else closes the menu,
+    -- as before.
     local function onTapOther(ges)
         if not (ges and ges.pos) then return false end
         local frame = d.frame and d.frame.dimen
@@ -8300,17 +8300,13 @@ function BookshelfWidget:_spineModuleMenu(entry)
             bw:_spineModuleMenu(piece)
             return true
         end
-        if not (bw._curatedList and bw:_curatedList() and bw._curatedBookAt) then return false end
+        if not (bw._canArrangeBook and bw._curatedBookAt and bw._bookOnPage) then return false end
         local fp = bw:_curatedBookAt(ges.pos)
-        if not fp then return false end
-        for _i, item in ipairs(bw._page_items or {}) do
-            if type(item) == "table" and item.filepath == fp then
-                UIManager:close(d)
-                bw:_curatedMoveMenu(item)
-                return true
-            end
-        end
-        return false
+        local item = fp and bw:_bookOnPage(fp)
+        if not (item and bw:_canArrangeBook(item)) then return false end
+        UIManager:close(d)
+        bw:_curatedMoveMenu(item)
+        return true
     end
     -- A hold on another piece, or (on a hand-ordered shelf) a book: the two
     -- trade places, this piece staying the one arranged (maintainer: "the
@@ -9099,7 +9095,11 @@ end
 
 function BookshelfWidget:_prepareSpineItems(items, total)
     if not self:_seriesBoxesEnabled() or (total and total > #items) then return items end
-    return require("lib/bookshelf_series_boxes").prepare(items, Repo.lightMetaFor)
+    -- A paged source's books (a library server's, say) are boxed on the shelf
+    -- itself, never once the reader opens one of its folders (a MangaDex
+    -- title), where the source's order stands (issue 640).
+    local top = #(self._drilldown_path or {}) == 0
+    return require("lib/bookshelf_series_boxes").prepare(items, Repo.lightMetaFor, { box_paged = top })
 end
 
 -- _spineCachedFetch(n) — spine mode's page-turn fetch. The grid refetches
@@ -9344,6 +9344,83 @@ function BookshelfWidget:_spineItemsSig(items)
         end
     end
     return table.concat(parts, "\0")
+end
+
+-- scalarSig(r) -> every simple field (text, number, flag) of a record, in key
+-- order: what decides how it is drawn, short of its pictures' pixels.
+local function scalarSig(r)
+    local keys = {}
+    for k, v in pairs(r) do
+        local t = type(v)
+        if type(k) == "string" and (t == "string" or t == "number" or t == "boolean") then
+            keys[#keys + 1] = k
+        end
+    end
+    table.sort(keys)
+    local out = {}
+    for i, k in ipairs(keys) do out[i] = k .. "=" .. tostring(r[k]) end
+    return table.concat(out, "\1")
+end
+
+-- _pageDrawSig() -> what the page on screen shows, as a string: each record
+-- on it and each book in its boxes and runs (scalarSig), the counts the
+-- footer reads, and the top panel's book. nil when part of it is drawn from
+-- data no record holds (a module other than an ornament, or modules in the
+-- top panel: their cards read their own), which always redraws.
+function BookshelfWidget:_pageDrawSig()
+    if self._hero_mode == "micro" then return nil end
+    local parts = {}
+    local function add(r)
+        if type(r) ~= "table" then parts[#parts + 1] = tostring(r); return end
+        parts[#parts + 1] = scalarSig(r)
+        for _i, key in ipairs({ "books", "_series_display_books" }) do
+            for _j, m in ipairs(type(r[key]) == "table" and r[key] or {}) do
+                if type(m) == "table" then parts[#parts + 1] = "\2" .. scalarSig(m) end
+            end
+        end
+    end
+    for _i, it in ipairs(self._page_items or {}) do
+        local m = type(it) == "table" and it.shelf_module
+        if m and not (type(m) == "table" and m.module == "ornament") then return nil end
+        add(it)
+    end
+    parts[#parts + 1] = table.concat({ tostring(self._total_items), tostring(self._spine_books_total),
+        tostring(self._spine_books_before), tostring(self._cursor) }, "/")
+    if type(self._preview_book) == "table" then add(self._preview_book) end
+    return table.concat(parts, "\3")
+end
+
+-- _redrawForSource(): a registered source has fetched more (sourceChanged)
+-- and the shelf shows that source. Spines view keeps its whole-list fetch
+-- for 30 s, keyed on the chip and drill tip, neither of which a source's new
+-- records change (issue 511): expired rather than dropped, so a refetch that
+-- brings back the same list keeps its ornament deal. Rebuilt, and refreshed
+-- only when the page shows something else: a fetch that brought back what is
+-- drawn already (MangaDex, once a title opened for the first time has its
+-- details) refreshed the whole screen for nothing, and on a colour panel
+-- that quiet refresh redrew the colours a Ghostbusters flash had just laid
+-- down lighter (maintainer, Kobo Libra Colour).
+--
+-- Unchanged, the rebuilt page is still PAINTED, with a refresh of no area:
+-- a widget learns where it is only when it paints, so a page rebuilt and
+-- never painted took no taps until something else repainted the shelf (the
+-- first tap after opening a series did nothing, maintainer). KOReader falls
+-- back to a full-screen refresh for a repaint that asks for none, and the
+-- e-ink driver discards an empty one; at the origin it adds nothing to any
+-- refresh it meets in the queue (only touching regions are combined).
+function BookshelfWidget:_redrawForSource()
+    if self._spine_fetch_cache then self._spine_fetch_cache.at = 0 end
+    local others = self._spine_fetch_others
+    if others then for i = 1, #others do others[i].at = 0 end end
+    local before = self:_pageDrawSig()
+    self:_rebuild()
+    if before and before == self:_pageDrawSig() then
+        UIManager:setDirty(self, function()
+            return "ui", Geom:new{ x = 0, y = 0, w = 0, h = 0 }
+        end)
+        return
+    end
+    UIManager:setDirty(self, "ui")
 end
 
 -- _spineUpdateBookCounts(all_items, total_hint) — the footer's range reads
@@ -12389,7 +12466,8 @@ function BookshelfWidget:_swapShelvesInPlace()
                         self:_flashGapLater(ry, fy)
                         ry = fy
                     end
-                    return refresh_mode, Geom:new{ x = 0, y = ry, w = self.width, h = footer_band.y - ry }
+                    return refresh_mode, Geom:new{ x = 0, y = ry, w = self.width, h = footer_band.y - ry },
+                        (AntiGhost and AntiGhost.dither(refresh_mode, self.dithered)) or self.dithered
                 end)
                 UIManager:setDirty(nil, "ui", footer_rect)
             else
@@ -12400,11 +12478,13 @@ function BookshelfWidget:_swapShelvesInPlace()
                         self:_flashGapLater(ry, fy)
                         ry = fy
                     end
-                    return refresh_mode, Geom:new{ x = 0, y = ry, w = self.width, h = self.height - ry }
+                    return refresh_mode, Geom:new{ x = 0, y = ry, w = self.width, h = self.height - ry },
+                        (AntiGhost and AntiGhost.dither(refresh_mode, self.dithered)) or self.dithered
                 end)
             end
         else
-            UIManager:setDirty(self, refresh_mode)
+            UIManager:setDirty(self, refresh_mode, nil,
+                (AntiGhost and AntiGhost.dither(refresh_mode, self.dithered)) or self.dithered)
         end
     end
     -- Pagination via _swapShelvesInPlace bypasses _rebuild's persist hook;
@@ -12837,6 +12917,41 @@ function BookshelfWidget:_shelfSlotRect(fp)
     return found
 end
 
+-- _shelfBookAtPos(pos) -> the path of the book drawn under a point in the
+-- shelf's rows, or nil. By position, where _shelfSlotRect goes by path: a
+-- book standing twice on one page (in two genres, under two authors) has two
+-- slots, and a look-up by path finds the first only. A book lying in a stack
+-- is found by its stand-in in the row's registry, ahead of the stack widget
+-- (whose .book is its top one), by the book as drawn: a tap on the spine
+-- beside a flat book picked the flat book (maintainer's Arrange tutorial).
+function BookshelfWidget:_shelfBookAtPos(pos)
+    local d = self._shelf_dims
+    if not (pos and self._inner_vgroup and d) then return nil end
+    local function inside(dm) return dm and dm.w and dm.h and dm.h > 0 and pos:intersectWith(dm) end
+    local found
+    local function walk(node, depth)
+        if found or type(node) ~= "table" or depth > 8 then return end
+        local b = rawget(node, "book")
+        if b and b.filepath and inside(rawget(node, "dimen")) then found = b.filepath return end
+        for i = 1, #node do walk(node[i], depth + 1) end
+    end
+    for r = 1, (d.n_shelves or 1) do
+        local row = self._inner_vgroup[(d.shelf_top_idx or 1) + 2 * (r - 1)]
+        local slots = type(row) == "table" and rawget(row, "_slots_by_fp")
+        for fp, px in pairs(type(slots) == "table" and slots or {}) do
+            -- A flat book by the book as drawn (hitRect): its dimen is the
+            -- pile's reach, over the spines beside it. A face-out's stack,
+            -- or a flat book not painted yet, by its dimen.
+            local r = type(px) == "table" and not px.entry
+                and ((px.hitRect and px.hitRect()) or px.dimen) or nil
+            if r and inside(r) then return fp end
+        end
+        walk(row, 0)
+        if found then return found end
+    end
+    return nil
+end
+
 -- _repaintSelectionHighlight(old_fp, new_fp) — preview-tap fast path.
 --
 -- _swapShelvesInPlace was costing ~950ms per tap on a 329-item chip because
@@ -12873,6 +12988,9 @@ function BookshelfWidget:_repaintSpineSelection(old_fp, new_fp)
     end
     local changed = 0
     local faceout_hit = false
+    -- A spine flipped: it may rise into the strip above its row (below). A
+    -- face-out raised in place does not: it rises inside its own stack.
+    local spine_flipped = false
     for r = 1, (d.n_shelves or 1) do
         local row = self._inner_vgroup[(d.shelf_top_idx or 1) + 2 * (r - 1)]
         -- Row shape: OverlapGroup{ plank, HorizontalGroup{ slot, span, ... } };
@@ -12905,11 +13023,14 @@ function BookshelfWidget:_repaintSpineSelection(old_fp, new_fp)
                         slot.is_selected = (fp == new_fp)
                         expand(slot.dimen)
                         changed = changed + 1
+                        spine_flipped = true
                     elseif slot._setLifted and slot.dimen
                             and slot:_setLifted(fp == new_fp) then
                         -- A face-out raised or set down in place, its own
-                        -- stack re-arranged (SpineShelf's _setLifted).
-                        expand(slot.dimen)
+                        -- stack re-arranged (SpineShelf's _setLifted): only
+                        -- the part of it the lift moves, not the empty span
+                        -- the stack keeps above the cover (_liftRect).
+                        expand(slot._liftRect and slot:_liftRect() or slot.dimen)
                         changed = changed + 1
                     else
                         faceout_hit = true
@@ -12927,6 +13048,7 @@ function BookshelfWidget:_repaintSpineSelection(old_fp, new_fp)
                         slot.is_selected = (fp == new_fp)
                         expand(slot.dimen)
                         changed = changed + 1
+                        spine_flipped = true
                     else
                         -- A face-out wrapper: its selection LIFT is baked at
                         -- build time, so a flag flip paints nothing.
@@ -12947,11 +13069,20 @@ function BookshelfWidget:_repaintSpineSelection(old_fp, new_fp)
         -- Upward by the lift's full reach: a book as tall as the shelf allows
         -- rises into the strip above its row rather than shrinking (see
         -- SpineBookSlot's paintTo), and a dirty band that stopped at the
-        -- slot would leave the head of it on screen after a deselect.
-        local pad = math.max(Screen:scaleBySize(12),
-                             self._spine_lift_headroom or 0)
-        union.y = math.max(0, union.y - pad)
-        union.h = union.h + pad
+        -- slot would leave the head of it on screen after a deselect. Only
+        -- for a spine: a face-out raised in place rises inside its own stack
+        -- (a lift that would not fit there is a rebuild, SpineShelf's
+        -- _setLifted), so the part of its stack the lift moves is all that
+        -- changes. Refreshing more than changes is not free on a colour
+        -- panel: wallpaper last laid down by a colour flash shows lighter
+        -- after a plain refresh, so an unchanged strip above a cover still
+        -- flashed (maintainer, Kobo Libra Colour).
+        if spine_flipped then
+            local pad = math.max(Screen:scaleBySize(12),
+                                 self._spine_lift_headroom or 0)
+            union.y = math.max(0, union.y - pad)
+            union.h = union.h + pad
+        end
         -- NOT sideways. A lifted book's shadow does not move, so nothing
         -- outside the slot changes and widening this would only cost
         -- refresh area -- which on e-ink is the glitchiness itself. A
@@ -16341,7 +16472,7 @@ function BookshelfWidget:_rebuildRefreshBelowHero()
     -- hero from the switch before. When the height holds, which is nearly
     -- every switch, nothing here changes.
     if before and after and before ~= after then
-        UIManager:setDirty(self, (AntiGhost and AntiGhost.refresh("ui") or "ui"))  -- Anti-ghosting
+        if AntiGhost then AntiGhost.dirty(self, "ui", nil, UIManager) else UIManager:setDirty(self, "ui") end  -- Anti-ghosting
         return
     end
     -- The SHALLOWER of the two. The band used to start below the hero as it
@@ -16378,7 +16509,9 @@ function BookshelfWidget:_rebuildRefreshBelowHero()
         if bar_top and bar_top < below_y then below_y = bar_top end
         -- Ghostbusters (Anti-ghosting): a flash of just this band.
         UIManager:setDirty(self, function()
-            return (AntiGhost and AntiGhost.refresh("ui") or "ui"), Geom:new{ x = 0, y = below_y, w = self.width, h = self.height - below_y }, self.dithered
+            local mode = AntiGhost and AntiGhost.refresh("ui") or "ui"
+            return mode, Geom:new{ x = 0, y = below_y, w = self.width, h = self.height - below_y },
+                (AntiGhost and AntiGhost.dither(mode, self.dithered)) or self.dithered
         end)
     else
         UIManager:setDirty(self, "ui")
@@ -19590,7 +19723,7 @@ function BookshelfWidget:onBookshelfToggleHero()
     -- the cursor clamp that keeps a short shelf reachable (issue 369).
     self:_setExpanded(not self._expanded)
     self:_rebuild()
-    UIManager:setDirty(self, (AntiGhost and AntiGhost.refresh("ui") or "ui"))  -- Anti-ghosting
+    if AntiGhost then AntiGhost.dirty(self, "ui", nil, UIManager) else UIManager:setDirty(self, "ui") end  -- Anti-ghosting
     return true
 end
 
@@ -19601,6 +19734,43 @@ function BookshelfWidget:onBookshelfShuffleOrnaments()
     -- may move. Other shelves keep theirs.
     require("lib/bookshelf_ornament_deck").shuffle(self.chip)
     self:_dropOrnPages(false)
+    self:_rebuild()
+    UIManager:setDirty(self, "ui")
+    return true
+end
+
+-- A new random pick of the books facing out on the shelf on screen (issue
+-- 626: "a gesture to shuffle the face out books"): the shelf editor's
+-- Face out > Shuffle, without opening the editor. The same rate and every
+-- other reason are kept. A shelf that faces no books out at random (or shows
+-- covers) says so rather than seeming to ignore the gesture.
+function BookshelfWidget:onBookshelfShuffleFaceOut()
+    local TabModel = require("lib/bookshelf_tab_model")
+    local SpineShelf = require("lib/bookshelf_spine_shelf")
+    local tabs = TabModel.load()
+    local tab
+    for _i, x in ipairs(tabs) do
+        if x.id == self.chip then tab = x; break end
+    end
+    local spec = tab and SpineShelf.faceOutSpec(tab.spine_face_out)
+    if not (spec and spec.random and self:_isSpineMode()) then
+        UIManager:show(require("ui/widget/notification"):new{
+            text = _("This shelf doesn't face books out at random."),
+        })
+        return true
+    end
+    local seed = require("lib/bookshelf_chip_editor")._newSeed(spec.random_seed)
+    if type(tab.spine_face_out) == "table" then
+        tab.spine_face_out.random_seed = seed
+    else
+        -- "random" by name: the shape the editor's Shuffle saves.
+        tab.spine_face_out = { random = spec.random, random_seed = seed }
+    end
+    TabModel.save(tabs)
+    -- Which books face out decides where the pages break: the shelf's list
+    -- kept for 30 s and its composed pages are both of the old pick.
+    self:_expireSpineFetch()
+    self:_pageCacheClear()
     self:_rebuild()
     UIManager:setDirty(self, "ui")
     return true
@@ -20128,7 +20298,7 @@ function BookshelfWidget:onSwipeShelvesUp(_, ges)
     local _diag_t0 = _gettime()
     self:_setExpanded(true)
     self:_rebuild()
-    UIManager:setDirty(self, (AntiGhost and AntiGhost.refresh("ui") or "ui"))  -- Anti-ghosting
+    if AntiGhost then AntiGhost.dirty(self, "ui", nil, UIManager) else UIManager:setDirty(self, "ui") end  -- Anti-ghosting
     logger.dbg(string.format(
         "[bookshelf perf] toggle: dir=expand TOTAL=%.0fms chip=%s",
         (_gettime() - _diag_t0) * 1000, self.chip))
@@ -20169,7 +20339,7 @@ function BookshelfWidget:onSwipeShelvesDown(_, ges)
             self:_setCursorToShow(gidx, sel_fp)
         end
         self:_rebuild()
-        UIManager:setDirty(self, (AntiGhost and AntiGhost.refresh("ui") or "ui"))  -- Anti-ghosting
+        if AntiGhost then AntiGhost.dirty(self, "ui", nil, UIManager) else UIManager:setDirty(self, "ui") end  -- Anti-ghosting
         logger.dbg(string.format(
             "[bookshelf perf] toggle: dir=collapse TOTAL=%.0fms chip=%s",
             (_gettime() - _diag_t0) * 1000, self.chip))
@@ -20327,9 +20497,30 @@ end
 -- for progress / page position). There is no file behind a remote record and
 -- the upgrade would strip it (see _isRemoteRecord), so pass those through
 -- untouched -- the feed record already holds everything the hero can show.
+--
+-- Bar one thing for an OPDS record: its cover_sizetag, the cover's true
+-- shape, which sizes the hero's cover. The repo reads it from the cached file
+-- when it slices a page, but the previewed record is kept across rebuilds, so
+-- a cover replaced on disk (an OPDS refresh fetching it again, issue 637)
+-- would keep the old picture's shape in the hero while the grid took the new
+-- one. Read again here, the way the repo reads it, so the two agree;
+-- imageSizeTag is memoised on the path and the file's mtime, so this costs a
+-- stat. A borrowed cover is another record's, and the repo sizes none of
+-- those, so neither does this.
 function BookshelfWidget:_hydrateBook(book)
     if not book or not book.filepath then return book end
-    if self:_isRemoteRecord(book) then return book end
+    if self:_isRemoteRecord(book) then
+        local cp = book.cover_image_path
+        if type(cp) == "string" and cp ~= "" and not book.cover_borrowed
+                and book.filepath:find("^OPDS://") then
+            local ok_is, ImageSource = pcall(require, "lib/bookshelf_image_source")
+            if ok_is and ImageSource and ImageSource.imageSizeTag then
+                local ok_t, tag = pcall(ImageSource.imageSizeTag, cp)
+                if ok_t then book.cover_sizetag = tag end
+            end
+        end
+        return book
+    end
     return Repo.buildBook(book.filepath) or book
 end
 
@@ -21310,8 +21501,8 @@ function BookshelfWidget:_openGroupMenu(group, kind)
     local remaining_count = n_for_prompt - in_sel_count
     -- The strip's summary: what the stack holds, and how much of it is
     -- already selected (the headings below say what each action does).
-    local books_text = n_for_prompt == 1 and _("1 book")
-        or T(_("%1 books"), n_for_prompt)
+    local N_ = require("lib/bookshelf_plural").ngettext
+    local books_text = T(N_("%1 book", "%1 books", n_for_prompt), n_for_prompt)
     local prompt = in_sel_count > 0
         and T(_("%1, %2 selected"), books_text, in_sel_count) or books_text
 
@@ -21755,14 +21946,19 @@ function BookshelfWidget:_drillInto(entry)
     -- book the user had been reading. Sticky-hero feels less twitchy and
     -- gives the user a stable reference point regardless of where they
     -- navigate.
-    self:_rebuild()
-    UIManager:setDirty(self, "ui")
+    -- The shelf menu becomes the breadcrumb: the old tabs ghost under a quiet
+    -- "ui" (AUTO on a PW5), so Ghostbusters flashes it (Anti-ghosting). Only
+    -- below the hero, which a drill leaves as it was (sticky, above).
+    self:_rebuildRefreshBelowHero()
 end
 
 -- _drillBackTo(depth) — pop the drill path so the new tip is at index
 -- `depth`. depth 0 = back to top level (chips list); depth 1 = keep
 -- only the first crumb; etc.
-function BookshelfWidget:_drillBackTo(depth)
+-- quiet: reset the path without redrawing; the caller rebuilds and repaints
+-- (Go home, which may first show the shelf over a book being closed: a
+-- refresh queued here then flashed the book page).
+function BookshelfWidget:_drillBackTo(depth, quiet)
     depth = math.max(0, depth or 0)
     self:_clearDpadFocus()
     -- The first entry we're about to pop carries `parent_page` — the page
@@ -21810,8 +22006,10 @@ function BookshelfWidget:_drillBackTo(depth)
     -- every non-OPDS pop and every pop onto a still-cached window consumes the
     -- flag and does nothing.
     self:_markOpdsNav()
-    self:_rebuild()
-    UIManager:setDirty(self, "ui")
+    if quiet then return end
+    -- The breadcrumb becomes the shelf menu again, or a shorter breadcrumb:
+    -- the same ghost as drilling in (see _drillInto).
+    self:_rebuildRefreshBelowHero()
 end
 
 -- ── Shelf of shelves: going in and out ───────────────────────────────────────
@@ -21922,10 +22120,11 @@ function BookshelfWidget:_openShelf(id, going_in)
     self._cursor = cursor
     self:_syncPageFromCursor()
     BookshelfSettings.saveDeferred("active_chip", id)
+    -- Into a sub-shelf or back up: the menu and the breadcrumb swap places,
+    -- as in a drill (see _drillInto).
     self._switching_shelf = true
-    self:_rebuild()
+    self:_rebuildRefreshBelowHero()
     self:_noteBusy()
-    UIManager:setDirty(self, "ui")
 end
 
 function BookshelfWidget:_enterSubShelf(id)

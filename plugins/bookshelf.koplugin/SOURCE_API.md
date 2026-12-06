@@ -96,6 +96,7 @@ A record is a plain Lua table with the same fields a book on the device has. The
 | `rating` | 1 to 5, or nil. |
 | `last_opened`, `last_read_time`, `added_time` | Unix times, for the sorts. |
 | `format` | Upper case, e.g. `"EPUB"`, `"CBZ"`. The Format filter compares it literally. |
+| `pose_key` | Optional. A key that stays the same when `filepath` changes (a book under your `remote_prefix` that becomes a file once downloaded). A look the reader sets by hand in Arrange (face out, spine out, lay flat) is kept under it, so it survives the download. Without it, the look is kept under `filepath`. |
 
 Bookshelf adds `source_kind = "<your id>"` to every record it gets from you, so it can find its way back. Anything else you put on a record is left alone and comes back to your hooks, so carry your own ids there.
 
@@ -220,6 +221,8 @@ A spine shelf lays out the whole level at once, to know where its pages start, s
 Each record stands as a spine, coloured from its cover: set `cover_image_path` for books not on the device (Bookshelf does not look your books up in KOReader's cover cache), and `page_count` where you know it, for the spine's thickness.
 
 A folder record (`is_folder`) stands face-out as its folder tile, the same tile covers view draws, and a tap drills in. Give it `books`, a list of its member records, and it stands instead as a run of their spines labelled with the folder's `title`, the way Bookshelf's own Series and Authors shelves stand their groups: a Series level then reads as runs of series, not a wall of tiles. Member records are ordinary book records (Bookshelf stamps them with your `source_kind` as it does top-level ones). Bookshelf keeps the level until you call `sourceChanged`, the reader refreshes or edits the shelf, or a book is closed, so the whole-level fetch is not repeated as the reader turns pages.
+
+With series boxes on, loose books on your shelf's top level that share a `series_name` are boxed together, as Bookshelf's own are; inside one of your folders they stay in your order.
 
 Without `spines = true`, a fetch-mode shelf has no Spines view, as before.
 

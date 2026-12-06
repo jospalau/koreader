@@ -625,6 +625,15 @@ local function showText(title, text, buttons)
     end
     -- No Close row: the title bar's X closes it (STYLE.md).
     v = TextViewer:new{ title = title, text = text, buttons_table = rows, add_default_buttons = false }
+    -- Closed, its area is redrawn as Anti-ghosting asks: a full refresh
+    -- under Ghostbusters, where KOReader's own quiet one left the text's
+    -- ghost on the shelf.
+    function v:onCloseWidget()
+        local frame = self.frame and self.frame.dimen
+        UIManager():setDirty(nil, function()
+            return require("lib/bookshelf_anti_ghost").refresh("partial"), frame
+        end)
+    end
     UIManager():show(v)
     return v
 end
@@ -677,7 +686,8 @@ local function deleteMany(ids, label)
         or T(_("Delete %1 downloaded chapters of %2 from the device?"), #ids, label)
     confirm(q, _("Delete"), function()
         for _i, id in ipairs(ids) do Src.deleteDownload(id) end
-        Src.notify(#ids == 1 and _("Deleted 1 chapter.") or T(_("Deleted %1 chapters."), #ids))
+        local N_ = require("lib/bookshelf_plural").ngettext
+        Src.notify(T(N_("Deleted %1 chapter.", "Deleted %1 chapters.", #ids), #ids))
     end)
 end
 
@@ -784,7 +794,8 @@ function M.folderDialog(rec, ctx)
         if label then add(T(_("On your MangaDex list: %1"), label())) end
         local new = rec.new_chapters or manga.new_chapters
         if new and new > 0 then
-            add(new == 1 and _("1 new chapter") or T(_("%1 new chapters"), new))
+            local N_ = require("lib/bookshelf_plural").ngettext
+            add(T(N_("%1 new chapter", "%1 new chapters", new), new))
         end
     end
     local dl = downloadedOf(manga_id, volume)
@@ -1732,8 +1743,13 @@ local function signIn(touchmenu)
                                 Src.syncNow(true)
                                 if touchmenu then touchmenu:updateItems() end
                             else
+                                -- The details were taken, the token they got
+                                -- refused (issue 642): MangaDex's reason, not
+                                -- "check your details".
+                                local refused = type(err) == "string" and err:match("^refused: (.*)$")
                                 Src.notify(err == "auth"
                                     and _("MangaDex did not accept those details. Check your username, password, client id and secret.")
+                                    or refused and T(_("MangaDex accepted those details, but its API then refused the sign-in (%1). Try again later."), refused)
                                     or Src.errorText(err))
                             end
                         end,
@@ -1933,15 +1949,25 @@ local function allItems()
             end,
         },
         {
+            text = _("Cover in the downloaded file"),
+            help_text = _("Puts the volume's cover in each whole volume you download as its first page, so the file keeps its cover: in other apps, and after Reset book data, which clears the cover Bookshelf gives it otherwise. A volume that already starts with its cover may show it twice. Applies to new downloads; single chapters are left as they are."),
+            enabled_func = on,
+            checked_func = function() return Src.setting("embed_cover", true) ~= false end,
+            keep_menu_open = true,
+            callback = function()
+                Src.saveSetting("embed_cover", Src.setting("embed_cover", true) == false)
+            end,
+        },
+        {
             text_func = function()
                 local n = tonumber(Src.setting("ahead", 0)) or 0
                 if n == 0 then return _("Download ahead: off") end
                 if Src.volumeBooks() then
-                    if n == 1 then return _("Download ahead: 1 volume") end
-                    return T(_("Download ahead: %1 volumes"), n)
+                    local N_ = require("lib/bookshelf_plural").ngettext
+                    return T(N_("Download ahead: %1 volume", "Download ahead: %1 volumes", n), n)
                 end
-                if n == 1 then return _("Download ahead: 1 chapter") end
-                return T(_("Download ahead: %1 chapters"), n)
+                local N_ = require("lib/bookshelf_plural").ngettext
+                return T(N_("Download ahead: %1 chapter", "Download ahead: %1 chapters", n), n)
             end,
             help_text = _("When you open a downloaded chapter or volume, however you open it, also download the next ones in the background, so they are ready without Wi-Fi."),
             enabled_func = on,

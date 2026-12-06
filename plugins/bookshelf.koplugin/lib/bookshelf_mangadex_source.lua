@@ -280,10 +280,37 @@ end
 -- opened from.
 local function listLevel(source, drill)
     if type(drill) == "table" and type(drill.list_source) == "table" then
+        -- A title opened from that list (stamped by viaList): the list's
+        -- source, not the shelf's underneath. On the Downloaded shelf, the
+        -- shelf's would show only the title's downloads ("Nothing
+        -- downloaded yet" for a related title never fetched).
+        if drill.manga then return drill.list_source, drill end
         return drill.list_source, nil
     end
     return source, drill
 end
+
+-- viaList(recs, list_source) -> recs whose drills carry the list they came
+-- from, so a title opened from "Related", "More like this", an author or a
+-- search is fetched as that list's, whatever shelf it was opened on. Copies:
+-- the records are the list's memo.
+local function viaList(recs, list_source)
+    local out = {}
+    for i, r in ipairs(recs) do
+        if type(r) == "table" and type(r.drill) == "table" and r.drill.manga then
+            local c, d = {}, {}
+            for k, v in pairs(r) do c[k] = v end
+            for k, v in pairs(r.drill) do d[k] = v end
+            d.list_source = list_source
+            c.drill = d
+            out[i] = c
+        else
+            out[i] = r
+        end
+    end
+    return out
+end
+M._viaList = viaList
 M._listLevel = listLevel
 
 local _failed = {}   -- key -> time of the last failure
@@ -743,6 +770,9 @@ function M.chapterRecord(ch, manga, cover, read)
         description = manga and manga.description or nil,
         md_chapter = ch.id, md_manga = manga and manga.id or ch.manga_id,
         md_volume = ch.volume,
+        -- A look set by hand keeps its key when the chapter downloads and
+        -- its path becomes a file's (SpineShelf.poseKey).
+        pose_key = M.PREFIX .. "chapter/" .. ch.id,
     }
     if cover then
         rec.cover_image_path, rec.has_cover = cover, true
@@ -792,6 +822,7 @@ function M.volumeRecord(manga, vol, cover, read)
     local rec = {
         binding_hint = M.BINDING,
         filepath = dl and dl.path or (M.PREFIX .. "volume/" .. manga.id .. "/" .. vol.volume .. "/book"),
+        pose_key = M.PREFIX .. "volume/" .. manga.id .. "/" .. vol.volume .. "/book",
         title = label, display_title = label,
         authors = authors, author = authors[1],
         series_name = manga.title, series = manga.title,
@@ -1060,7 +1091,12 @@ local function buildDownloaded(drill)
     for _i, g in ipairs(groups) do
         if ratingOk(g.manga) and (not (drill and drill.manga) or g.manga.id == drill.manga) then
             local books = {}
-            local c = Store.chapters[g.manga.id]
+            -- The title's chapter list as kept on the device (read once a
+            -- session), for each volume's own cover. Memory holds it only
+            -- once the title was opened, so after a restart every volume
+            -- wore the title's cover while its file, and so the top panel,
+            -- showed its own.
+            local c = Store.chaptersOf(g.manga.id)
             for _j, v in ipairs(g.volumes or {}) do
                 local rec = M.volumeRecord(g.manga, { volume = v.volume, chapters = v.chapters },
                     M.volumeCover(g.manga, c, v.volume), nil)
@@ -1266,6 +1302,9 @@ local function buildList(l, whole)
 end
 
 function M.fetch(source, drill, offset, limit)
+    -- A list of its own opened inside a shelf (openList): its titles keep it.
+    local via = type(drill) == "table" and type(drill.list_source) == "table"
+        and not drill.manga and drill.list_source or nil
     source, drill = listLevel(source or {}, drill)
     source = source or {}
     offset, limit = offset or 0, limit or 20
@@ -1274,7 +1313,10 @@ function M.fetch(source, drill, offset, limit)
     if source.list == "downloaded" then return fetchDownloaded(drill, offset, limit) end
     if drill and drill.manga then
         if drill.downloaded then return fetchDownloaded(drill, offset, limit) end
-        return fetchManga(source, drill, offset, limit)
+        local recs, total = fetchManga(source, drill, offset, limit)
+        -- A volume opened from a title opened from a list keeps the list too.
+        if drill.list_source and type(recs) == "table" then recs = viaList(recs, drill.list_source) end
+        return recs, total
     end
     local key = M.levelKey(source)
     local l = Store.level(key)
@@ -1328,7 +1370,9 @@ function M.fetch(source, drill, offset, limit)
     -- view is told how many there are in all, so it offers further pages.
     local total = (whole or l.complete) and #e.recs
         or math.max(#e.recs, math.min(l.total or #e.recs, A.WINDOW) - e.hidden)
-    return slice(e.recs, offset, limit), total
+    local page = slice(e.recs, offset, limit)
+    if via then page = viaList(page, via) end
+    return page, total
 end
 
 -- empty(source, drill) -> title, hint for an empty shelf level: why it is
@@ -1626,6 +1670,24 @@ local function loadThen(manga_id, opts, retry)
         end
     end)
     return true
+end
+
+-- embedCoverUrl(manga, volume) -> the full-size cover a whole volume's
+-- download puts first in its file (Settings > MangaDex > Cover in the
+-- downloaded file, on by default): the volume's own, else the title's. nil
+-- when the setting is off. On by default: of 41 volumes sampled from the
+-- most followed titles, about one opened on its cover already (most open on
+-- scanlation credits or a chapter title page), so the duplicate it can make
+-- is rare, and comparing images could not tell those few apart. Volumes
+-- only: a chapter opening on the volume's cover would be a page of noise in
+-- front of every chapter. Set apart from the custom cover the shelf gives a
+-- download (writeMetadata), which lives in the book's settings and goes
+-- with Reset book data.
+function M.embedCoverUrl(manga, volume)
+    if M.setting("embed_cover", true) == false or type(manga) ~= "table" then return nil end
+    local c = Store.chaptersOf(manga.id)
+    local file = volume and c and c.volume_covers and c.volume_covers[volume]
+    return A.coverUrl(manga.id, file or manga.cover_file)
 end
 
 -- download(chapter_id, manga_id, opts) -- queue a chapter's download. It
@@ -1929,7 +1991,8 @@ function M.downloadVolume(manga_id, volume, opts)
     local label = volumeLabel(volume)
     queueDownload(key, "download_volume",
         { chapters = vol.chapters, manga = manga, volume = volume, title = label,
-          dir = dir, file_name = file_name, data_saver = M.setting("data_saver", true) == true },
+          dir = dir, file_name = file_name, data_saver = M.setting("data_saver", true) == true,
+          cover_url = M.embedCoverUrl(manga, volume) },
         label, manga.title, #vol.chapters,
         function(res)
             Store.addVolume(manga, volume, res.path,

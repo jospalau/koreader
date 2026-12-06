@@ -1316,24 +1316,81 @@ SpineShelf.FACE_RECENT_DEFAULT = 5
 -- boolean; `false` IS a choice (none), so "is it set?" is not truthiness.
 -- The main shelf and a Shelf module showing the same shelf both ask here.
 function SpineShelf.faceOutFor(tab)
-    local modes = { none = true, all = true }
-    for _i, r in ipairs(SpineShelf.FACE_REASONS or {}) do modes[r] = true end
-    local function isSet(v)
-        local t = type(v)
-        if t == "table" or t == "boolean" then return true end
-        return t == "string" and modes[v] == true
+    local function choice()
+        local modes = { none = true, all = true }
+        for _i, r in ipairs(SpineShelf.FACE_REASONS or {}) do modes[r] = true end
+        local function isSet(v)
+            local t = type(v)
+            if t == "table" or t == "boolean" then return true end
+            return t == "string" and modes[v] == true
+        end
+        if tab and isSet(tab.spine_face_out) then return tab.spine_face_out end
+        local ok, Store = pcall(require, "lib/bookshelf_settings_store")
+        local g = ok and Store and Store.read("spine_face_out")
+        if isSet(g) then return g end
+        return "favorites"
     end
-    if tab and isSet(tab.spine_face_out) then return tab.spine_face_out end
-    local ok, Store = pcall(require, "lib/bookshelf_settings_store")
-    local g = ok and Store and Store.read("spine_face_out")
-    if isSet(g) then return g end
-    return "favorites"
+    local v = choice()
+    local poses = SpineShelf.posesOf and SpineShelf.posesOf(tab)
+    -- Choose for each book (6.7.0): every book out but the ones turned, so
+    -- All books with those books' looks (posesOf reads its sets).
+    if type(v) == "table" and v.chosen and not v.all then
+        if not poses then return "all" end
+        return { _base = "all", poses = poses }
+    end
+    if not poses then return v end
+    if type(v) == "table" then
+        local c = {}
+        for k, x in pairs(v) do c[k] = x end
+        c.poses = poses
+        return c
+    end
+    return { _base = v, poses = poses }
+end
+
+-- posesOf(tab): the shelf's hand-set looks (lib/bookshelf_shelf_poses).
+function SpineShelf.posesOf(tab)
+    return require("lib/bookshelf_shelf_poses").posesOf(tab)
+end
+
+
+-- withPoses(spec, poses) -> spec with the hand-set looks (posesOf) over it:
+-- flat books for the planner's stacks, and, on a Choose for each book shelf,
+-- its spine-out set. New tables: the stored ones are not this spec's to
+-- change.
+function SpineShelf.withPoses(spec, poses)
+    spec.poses = poses
+    local flat = {}
+    for fp, on in pairs(spec.flat or {}) do flat[fp] = on end
+    local spine
+    if spec.chosen then
+        spine = {}
+        for fp, on in pairs(spec.spine or {}) do spine[fp] = on end
+    end
+    for fp, p in pairs(poses) do
+        if p == "flat" then flat[fp] = true
+        elseif p == "spine" and spine then spine[fp] = true end
+    end
+    spec.flat = flat
+    if spine then spec.spine = spine end
+    return spec
 end
 
 -- faceOutSpec(v) -> { favorites=, first=, reading=, all=, recent=N|nil }
 -- or { chosen = true, spine = { [fp] = true }, flat = { [fp] = true } }
--- (Choose for each book).
+-- (Choose for each book); with poses = { [fp] = "out"|"spine"|"flat" } and
+-- flat when the shelf has hand-set looks.
 function SpineShelf.faceOutSpec(v)
+    -- A shelf's choice carrying its hand-set looks (faceOutFor): the
+    -- choice's own spec, with the looks over it (withPoses).
+    if type(v) == "table" and (v._base ~= nil or type(v.poses) == "table") then
+        local base = v._base
+        if base == nil then
+            base = {}
+            for k, x in pairs(v) do if k ~= "poses" then base[k] = x end end
+        end
+        return SpineShelf.withPoses(SpineShelf.faceOutSpec(base), v.poses)
+    end
     if v == false then return {} end
     if v == nil or v == true then return { favorites = true } end
     if type(v) == "string" then
@@ -1380,6 +1437,9 @@ end
 -- faceOutEmpty(spec) -> true when nothing would face out.
 function SpineShelf.faceOutEmpty(spec)
     if spec.all or spec.chosen then return false end
+    for _fp, p in pairs(spec.poses or {}) do
+        if p == "out" then return false end
+    end
     for _i, k in ipairs(SpineShelf.FACE_REASONS) do
         if spec[k] then return false end
     end
@@ -1538,11 +1598,18 @@ function SpineShelf.resolvedStatus(src)
     return st
 end
 
--- liesFlat(face_spec, src) -> true when the reader laid this book flat (only
--- a Choose for each book shelf has that).
+-- liesFlat(face_spec, src) -> true when the reader laid this book flat.
 function SpineShelf.liesFlat(face_spec, src)
-    return face_spec ~= nil and face_spec.chosen == true and src ~= nil
-        and type(face_spec.flat) == "table" and face_spec.flat[src.filepath] == true
+    return face_spec ~= nil and src ~= nil
+        and type(face_spec.flat) == "table" and face_spec.flat[SpineShelf.poseKey(src)] == true
+end
+
+-- poseKey(src) -> what a book's hand-set look (tab.spine_poses) is kept under:
+-- the key its source gives it when its path changes under it (pose_key: a
+-- MangaDex chapter's mangadex:// path stays its key once it is a file on the
+-- device), else its path.
+function SpineShelf.poseKey(src)
+    return src and (src.pose_key or src.filepath) or nil
 end
 
 -- randomPick(fp, one_in, seed) -> true for about one book in one_in, the
@@ -1572,10 +1639,16 @@ end
 -- reason is enough; they are not ranked.
 function SpineShelf.facesOut(face_spec, f, src, fav, face_recent)
     if not src.filepath then return false end
+    -- Set by hand from Arrange (posesOf): over every reason, All included.
+    local key = SpineShelf.poseKey(src)
+    local pose = face_spec.poses and face_spec.poses[key]
+    if pose == "out" then return true end
+    if pose == "spine" or pose == "flat" then return false end
+    if face_spec.flat and face_spec.flat[key] then return false end
     if face_spec.all then return true end
     if face_spec.chosen then
-        return not ((face_spec.spine and face_spec.spine[src.filepath])
-            or (face_spec.flat and face_spec.flat[src.filepath]))
+        return not ((face_spec.spine and face_spec.spine[key])
+            or (face_spec.flat and face_spec.flat[key]))
     end
     return (face_spec.favorites and fav)
         -- Series, run or book alone: see markSeriesHeads.
@@ -2255,18 +2328,15 @@ local function _statusGlyph(book)
         end
         return g
     end
-
-    if book and book._spine_status_checked and book.status == nil
+if book and book._spine_status_checked and book.status == nil
             and not require("readhistory"):getIndexByFile(book.filepath) then
         -- Checked at plan time and genuinely never opened: nothing for
         -- decide() to say, and its lazy fallback would re-open the sidecar.
         return cloudOr(nil)
     end
-
     local d
     local ok = pcall(function() d = CoverProgress.decide(book, "spines") end)
     if not ok or type(d) ~= "table" then return nil end
-
     if d.glyph == "in_progress" then return cloudOr(CoverProgress.GLYPH_BOOKMARK) end
     if d.glyph == "complete_bookmark" or d.glyph == "complete_tickbox" then
         return CoverProgress.GLYPH_BOOKMARK_CHECK
@@ -5450,7 +5520,7 @@ function SpineShelf.plan(items, opts)
     end
     -- Runs of flat books pile into stacks, one entry each, so a stack pages
     -- as a unit. Inside the cached block: the cache holds folded entries.
-    if face_spec.chosen and next(face_spec.flat) then
+    if type(face_spec.flat) == "table" and next(face_spec.flat) then
         local FlatStack = require("lib/bookshelf_flat_stack")
         entries = FlatStack.fold(entries, FlatStack.limit(opts.row_h or 0))
     end
@@ -6479,6 +6549,20 @@ function SpineShelf.rowWidget(opts)
                         if stack.resetLayout then stack:resetLayout() end
                         lifted = on
                         return true
+                    end
+                    -- _liftRect() -> the part of the stack a lift changes:
+                    -- from where the raised cover's head reaches down. The
+                    -- empty span above that stays as it was, and the
+                    -- selection repaint refreshing the whole stack flashed
+                    -- it as a tall strip over the cover on a colour panel
+                    -- (maintainer, Kobo Libra Colour).
+                    function stack._liftRect(self)
+                        local d = self.dimen
+                        if not d then return nil end
+                        local top = math.min(d.h, math.max(0,
+                            fo_stand - cover_h - depth - raise))
+                        return Geom:new{ x = d.x, y = d.y + top,
+                                         w = d.w, h = d.h - top }
                     end
                     -- Mark the wrapper so the selection repaint can find it
                     -- (it has no .entry; flips fall back to a full swap).

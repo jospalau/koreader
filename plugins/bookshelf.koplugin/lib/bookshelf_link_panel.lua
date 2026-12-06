@@ -137,7 +137,8 @@ function M.show(o)
         return true
     end
     function dialog:onCloseWidget()
-        UIManager:setDirty(nil, function() return "ui", frame.dimen end)
+        -- Anti-ghosting: a full refresh under Ghostbusters.
+        require("lib/bookshelf_anti_ghost").dirty(nil, "ui", frame.dimen, UIManager)
     end
     UIManager:show(dialog)
     return dialog

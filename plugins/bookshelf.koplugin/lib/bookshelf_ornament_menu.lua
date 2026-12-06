@@ -688,7 +688,8 @@ function M.show(entry, bw, piece, widget, opts)
         Orn.saveReader()
         local r = drawnRect()
         if r and rect then r = r:combine(rect) end
-        if r then UIManager:setDirty(nil, function() return "ui", r end) end
+        -- Anti-ghosting: a full refresh under Ghostbusters.
+        if r then require("lib/bookshelf_anti_ghost").dirty(nil, "ui", r, UIManager) end
     end
     dialog:reinit()
     place()

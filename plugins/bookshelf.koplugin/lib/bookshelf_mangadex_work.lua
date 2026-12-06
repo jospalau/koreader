@@ -62,6 +62,25 @@ local function token(args)
     return fresh.access
 end
 
+-- Not worth a note: no answer, slow down, nothing there.
+local PASSING = { offline = true, ratelimited = true, not_found = true }
+
+-- note(args, url, opts, why, code, rid) -- a signed-in call MangaDex refused,
+-- kept for the UI process to log (jobs.lua: crash.log, where a reader can
+-- find it and paste it): the endpoint with its ids masked, MangaDex's reason,
+-- the HTTP status, its request id, and the token's shape (Net.tokenShape,
+-- never the token). The first in a task. Issue 642: "Invalid token sub
+-- format" on every shelf, and nothing in crash.log to say why.
+local UUID_ANY = "%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x"
+local function note(args, url, opts, why, code, rid)
+    -- No status: nothing reached MangaDex (Net.api's hold after an IP ban).
+    if args._diag or PASSING[why] or code == nil then return end
+    local path = (url:match("^https://[^/]+(/[^?]*)") or "?"):gsub(UUID_ANY, ":id")
+    local method = opts.method or ((opts.json or opts.form) and "POST" or "GET")
+    args._diag = string.format("%s %s: %s, HTTP %s, request %s, %s", method, path, tostring(why),
+        tostring(code or "?"), tostring(rid or "?"), Net.tokenShape(opts.token))
+end
+
 -- api(args, url, opts) -> data, err; signed in when args.auth is given. An
 -- access token the server no longer takes is refreshed once.
 local function api(args, url, opts)
@@ -70,14 +89,15 @@ local function api(args, url, opts)
     local tok, err = token(args)
     if not tok then return nil, err end
     opts.token = tok
-    local data, why = Net.api(url, opts)
+    local data, why, code, rid = Net.api(url, opts)
     if why == "auth" and args.auth.refresh then
         args.auth.access = nil
         tok, err = token(args)
         if not tok then return nil, err end
         opts.token = tok
-        data, why = Net.api(url, opts)
+        data, why, code, rid = Net.api(url, opts)
     end
+    if not data then note(args, url, opts, why, code, rid) end
     return data, why
 end
 
@@ -95,7 +115,25 @@ function W.login(args)
     }
     if not data then return nil, err end
     local auth = tokensFrom(data, args)
-    local me = Net.api(A.API .. "/user/me", { token = auth.access })
+    local me_url, me_opts = A.API .. "/user/me", { token = auth.access }
+    local me, why, code, rid = Net.api(me_url, me_opts)
+    if not me then
+        note(args, me_url, me_opts, why, code, rid)
+        -- A token MangaDex's own API refuses straight after its sign-in
+        -- server gave it out (issue 642, "Invalid token sub format") is no
+        -- sign-in: said now, with MangaDex's reason, rather than "Signed in"
+        -- and every shelf failing after. Only a definite refusal: a 401, or
+        -- MangaDex's own error on a 400 or 200. A 403 may be an IP ban, and
+        -- a 5xx, no answer or a page that is not MangaDex's (a 400 with no
+        -- reason, a 200 that is not JSON) passing trouble: those sign in as
+        -- before, under the name typed.
+        local said = type(why) == "string" and why ~= "bad_response" and not why:match("^http ")
+        if code == 401 then
+            return nil, "refused: HTTP 401"
+        elseif (code == 400 or code == 200 or code == 201) and said then
+            return nil, "refused: " .. why
+        end
+    end
     local name = me and type(me.data) == "table" and type(me.data.attributes) == "table"
         and A.str(me.data.attributes.username) or args.username
     return { auth = auth, username = name }
@@ -628,6 +666,23 @@ local function fileSize(path)
     return sz
 end
 
+-- fetchCover(args, work) -> { name, path } of the cover put first in the
+-- file (args.cover_url), or nil: a cover that will not come down leaves the
+-- book without it rather than failing the download. Named to sort before
+-- every page ("c001_001.jpg"). Whole volumes only (embedCoverUrl).
+local function fetchCover(args, work)
+    if type(args.cover_url) ~= "string" then return nil end
+    local ext = (args.cover_url:match("%.(%a+)$") or "jpg"):lower()
+    local name = "000_cover." .. ext
+    local path = work .. "/" .. name
+    if not W.imageKind(path) then
+        local got = Net.fetchFile(args.cover_url, path, { total_timeout = 30 })
+        if not (got and W.imageKind(path)) then os.remove(path) return nil end
+    end
+    return { name = name, path = path }
+end
+W._fetchCover = fetchCover
+
 local function finishZip(args, files, info)
     local dest = args.dir .. "/" .. args.file_name
     local part = dest .. ".part"
@@ -675,6 +730,10 @@ function W.download_volume(args, progress)
     for _i, ch in ipairs(chapters) do total = total + math.max(1, tonumber(ch.pages) or 1) end
     local done_before = 0
     local all, ranges, calls_total, groups, seen_g = {}, {}, 0, {}, {}
+    -- The cover first, when asked for: every chapter's pages come after it,
+    -- and its ranges (the table of contents, read marks) say so.
+    local cover = fetchCover(args, work)
+    if cover then all[1] = cover end
     for k, ch in ipairs(chapters) do
         local weight = math.max(1, tonumber(ch.pages) or 1)
         local files, calls = fetchPages(ch, work, string.format("c%03d_", k), args.data_saver, function(i, n)
