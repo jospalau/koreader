@@ -1056,14 +1056,16 @@ function Common.hoursInit(self, sessions)
     self.pad = Size.padding.large
     self.hours = {}
     for h = 0, 23 do self.hours[h] = Common.newAcc() end
-    -- Each session split by the hours it covers
+    -- Each session split by the hours it covers. The clock span is the wall-clock time (wall_duration);
+    -- the time that is added is the effective one (s.duration), shared out in proportion to each hour's chunk
     for _, s in ipairs(sessions) do
-        local t, left = s.start_time, s.duration
+        local span = s.wall_duration or s.duration
+        local t, left = s.start_time, span
         while left > 0 do
             local lt = os.date("*t", t)
             local chunk = math.min(left, 3600 - (lt.min * 60 + lt.sec))
             if chunk <= 0 then chunk = math.min(left, 3600) end
-            Common.accAdd(self.hours[lt.hour], s, s.duration > 0 and chunk / s.duration or 1)
+            Common.accAdd(self.hours[lt.hour], s, span > 0 and chunk / span or 1)
             t, left = t + chunk, left - chunk
         end
     end

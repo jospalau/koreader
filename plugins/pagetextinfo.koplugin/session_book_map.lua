@@ -130,6 +130,12 @@ local BookMapRow = BookMapWidget.BookMapRow
 -- the data check, the table (save of the session, queries, layout) and the other views (TOC, header...)
 local DEBUG_TIMES = false
 
+-- true: when the map is opened, the statistics plugin's insertDB() is called (it flushes the pages in memory to
+-- page_stat_data, only once the session is valid: 3 minutes and 3 pages; it does not reset the session or save it in
+-- wpm_stat_data). false: it is not called; the time and pages of the session in progress are the same, they are read
+-- from memory and from the database.
+local SAVE_SESSION_ON_OPEN = true
+
 local UITime = require("ui/time")
 
 -- Starts a timer; call the returned function with a label to log the ms since the start
@@ -382,6 +388,13 @@ local function loadData(ui, session)
                 cpl        = tonumber(res[13][i]),
                 lf         = tonumber(res[14][i]),
             })
+        end
+        -- Time of a saved session = the time really read (read_secs: pages counted as read, as the session in progress
+        -- is measured), not the wall-clock duration the plugin also saves (it includes skipped pages and pauses). The
+        -- wall-clock one stays in wall_duration. Old rows without read_secs keep the wall-clock one.
+        for _, s in ipairs(data.sessions) do
+            s.wall_duration = s.duration
+            if s.read_secs and s.read_secs > 0 then s.duration = s.read_secs end
         end
         -- MD5 of the book (to find its chapters in the cache when it is not open)
         pcall(function()
@@ -2880,6 +2893,10 @@ local ReadingStatsTable = (function()
         if not seconds or seconds <= 0 then
             return "0m"
         end
+        -- under a minute: seconds, not "0m" (the session in progress is often that short)
+        if seconds < 60 then
+            return string.format("%ds", math.floor(seconds))
+        end
         local hours = math.floor(seconds / 3600)
         local minutes = math.floor((seconds % 3600) / 60)
         if hours > 0 then
@@ -3048,8 +3065,12 @@ local ReadingStatsTable = (function()
                 table.insert(sessions, {
                     start_time = tonumber(results.start_time[i]) or 0,
                     date = results.dates[i],
-                    duration = num("duration", i) or 0,
+                    -- time really read (read_secs) when saved, else the wall-clock duration of the old rows
+                    duration = (num("read_secs", i) and num("read_secs", i) > 0) and num("read_secs", i)
+                        or num("duration", i) or 0,
                     read_secs = num("read_secs", i),
+                    -- wall-clock time of the session (what the Book total adds up)
+                    wall_duration = num("duration", i),
                     screens = num("total_pages", i),
                     pages = num("ref_pages", i),
                     first_page = num("ref_start", i),
@@ -3074,6 +3095,7 @@ local ReadingStatsTable = (function()
                 day = {
                     date = s.date,
                     duration = 0,
+                    wall_duration = 0,
                     read_secs = 0,
                     pages = nil,
                     first_page = nil,
@@ -3090,6 +3112,7 @@ local ReadingStatsTable = (function()
             end
             day.sessions = day.sessions + 1
             day.duration = day.duration + (s.duration or 0)
+            day.wall_duration = day.wall_duration + (s.wall_duration or s.duration or 0)
             day.read_secs = day.read_secs + (s.read_secs or 0)
             if s.pages then
                 day.pages = (day.pages or 0) + s.pages
@@ -3232,6 +3255,15 @@ local ReadingStatsTable = (function()
         local total = 0
         for _, row in ipairs(stats or {}) do
             total = total + (tonumber(row.duration) or 0)
+        end
+        return total
+    end
+
+    -- Wall-clock time (what the session lasted, skipped pages included); old rows without it count their duration
+    local function sumWallDuration(stats)
+        local total = 0
+        for _, row in ipairs(stats or {}) do
+            total = total + (tonumber(row.wall_duration) or tonumber(row.duration) or 0)
         end
         return total
     end
@@ -3752,6 +3784,9 @@ local ReadingStatsTable = (function()
         else
             session_duration = getCurrentSessionDuration(book_id, period_start, conn) + (live_seconds or 0)
         end
+        -- wall-clock time of the session in progress (never less than the time counted)
+        local session_wall = session_duration
+        if period_start then session_wall = math.max(session_duration, os.time() - period_start) end
         local session_stored = false
         if period_start then
             for _i, s in ipairs(session_stats) do
@@ -3782,6 +3817,7 @@ local ReadingStatsTable = (function()
                 first = {
                     date = today,
                     duration = 0,
+                    wall_duration = 0,
                     read_secs = 0,
                     progress = first and first.progress, -- last stored progress
                     delta_duration = 0,
@@ -3792,6 +3828,7 @@ local ReadingStatsTable = (function()
                 table.insert(daily_stats, 1, first)
             end
             first.duration = first.duration + session_duration
+            first.wall_duration = (first.wall_duration or first.duration - session_duration) + session_wall
             first.read_secs = first.read_secs + session_duration
             first.sessions = first.sessions + 1
             if cur_pages then
@@ -3822,6 +3859,7 @@ local ReadingStatsTable = (function()
                 start_time = period_start or os.time(),
                 date = today,
                 duration = session_duration,
+                wall_duration = session_wall,
                 read_secs = session_duration,
                 pages = cur_pages,
                 first_page = cur_first,
@@ -3912,7 +3950,7 @@ local ReadingStatsTable = (function()
             return row
         end
 
-        local total_book_time = sumDuration(daily_stats)
+        local total_book_time = sumWallDuration(daily_stats)
 
         -- title and author
         local title = VerticalGroup:new{
@@ -5281,18 +5319,26 @@ local function snapshotSession(ui)
             -- last saved session, e.g. the book stayed open through a suspend). Then the saved sessions were
             -- taken for the one in progress ("already stored") and nothing was added to today. What comes after
             -- the end of the last saved session of the book is the session in progress.
-            local last_end = tonumber(conn:rowexec(string.format(
+            -- A scalar query: rowexec() returns NO value (not even nil) when the result is NULL, as with max() or sum()
+            -- over a book with no rows (a new book): tonumber() with no argument raised an error, the pcall swallowed it
+            -- and everything after it was skipped, so db_secs stayed 0 and the time already flushed to page_stat_data
+            -- never counted in "This session". Each query has its own pcall and keeps exactly one value.
+            local function scalar(sql)
+                local ok, v = pcall(function() return (conn:rowexec(sql)) end)
+                return ok and tonumber(v) or nil
+            end
+            local last_end = scalar(string.format(
                 "SELECT max(start_time + duration) FROM wpm_stat_data WHERE id_book = %d;",
-                stats.id_curr_book)))
+                stats.id_curr_book))
             if last_end and (not s.start or last_end > s.start) then s.start = last_end end
             -- Reference total of the most recent saved session: the scale of ref_start / ref_end
-            s.ref_total = tonumber(conn:rowexec(string.format(
+            s.ref_total = scalar(string.format(
                 "SELECT ref_total FROM wpm_stat_data WHERE id_book = %d AND ref_total > 0 ORDER BY start_time DESC LIMIT 1;",
-                stats.id_curr_book)))
+                stats.id_curr_book))
             if s.start then
-                db_secs = tonumber(conn:rowexec(string.format(
+                db_secs = scalar(string.format(
                     "SELECT sum(duration) FROM page_stat_data WHERE id_book = %d AND start_time >= %d;",
-                    stats.id_curr_book, s.start))) or 0
+                    stats.id_curr_book, s.start)) or 0
             end
             conn:close()
         end)
@@ -5360,7 +5406,7 @@ local function snapshotSession(ui)
     end
 
     -- Save the session in progress, so the database has it
-    if stats.insertDB then
+    if SAVE_SESSION_ON_OPEN and stats.insertDB then
         local ok, err = pcall(stats.insertDB, stats)
         if not ok then logger.warn("SessionBookMap: insertDB failed:", err) end
     end
