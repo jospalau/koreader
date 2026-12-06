@@ -472,7 +472,7 @@ function LibraryBooks:paintTo(bb, x, y)
         bb:paintBorder(bx, by, bar_w, bar_h, Size.border.thin, Blitbuffer.COLOR_GRAY)
         if b.progress then
             local pw = math.floor(b.progress * bar_w)
-            if pw > 0 then Common.rect(bb, bx, by, pw, bar_h, Blitbuffer.COLOR_BLACK) end
+            if pw > 0 then Common.rect(bb, bx, by, pw, bar_h, Common.ink("black")) end
             paintText(bb, string.format("%d%%", math.floor(b.progress * 100 + 0.5)), self.face,
                       bx + bar_w + Size.padding.default, ry)
         end
@@ -1257,7 +1257,7 @@ function LibraryMonths:getNotes()
             table.insert(notes, { "line", string.format("Your speed holds from month to month (%+.1f ± %.1f wpm a month, within the noise).", b, se) })
         end
     end
-    table.insert(notes, { "muted", "One bar per month: its height is the time read, its tone the wpm (dark = faster; months under 30 minutes do not set the scale). The number on top: hours read. Swipe up: earlier months." })
+    table.insert(notes, { "muted", "One bar per month: its height is the time read, its tone the wpm (" .. Common.dk() .. " = faster; months under 30 minutes do not set the scale). The number on top: hours read. Swipe up: earlier months." })
     return notes
 end
 
@@ -1331,7 +1331,7 @@ function LibrarySpeed:getNotes()
         table.insert(notes, { "line", string.format("The book weighs a lot: %s at %d wpm, %s at %d wpm (books with 1 hour or more).",
             fast.title, fast.wpm, slow.title, slow.wpm) })
     end
-    table.insert(notes, { "muted", string.format("One bar per week (weeks with 10 minutes or more), its height the wpm, up to %d. Dashed: the average · tone: dark = faster. Swipe up: earlier weeks.", self.top) })
+    table.insert(notes, { "muted", string.format("One bar per week (weeks with 10 minutes or more), its height the wpm, up to %d. Dashed: the average · tone: %s = faster. Swipe up: earlier weeks.", self.top, Common.dk()) })
     return notes
 end
 
@@ -1341,7 +1341,7 @@ function LibraryHours:getNotes()
     return Common.hoursNotes(self, self.parent.data.total.wpm, {
         empty = "No reading saved yet.",
         head = "You read the most at %d h: %s, %d%% of all your reading",
-        muted = "One bar per hour of the day, all the books together: its height is the time read at that hour (sessions split by the hours they cover), its tone the wpm (dark = faster). Hours with less than 5 minutes do not count for speed.",
+        muted = "One bar per hour of the day, all the books together: its height is the time read at that hour (sessions split by the hours they cover), its tone the wpm (" .. Common.dk() .. " = faster). Hours with less than 5 minutes do not count for speed.",
     })
 end
 
@@ -1559,7 +1559,7 @@ function BookCard:paintTo(bb, x, y)
     Common.rect(bb, ix, py, W, ph, Blitbuffer.COLOR_LIGHT_GRAY)
     local pct = b.progress or 0
     if pct > 0 then
-        Common.rect(bb, ix, py, math.max(2, math.floor(W * pct)), ph, Blitbuffer.COLOR_BLACK)
+        Common.rect(bb, ix, py, math.max(2, math.floor(W * pct)), ph, Common.ink("black"))
     end
     local ptext = b.progress and string.format("%d%% of the book", math.floor(pct * 100 + 0.5)) or "progress unknown"
     local ptw = textWidth(ptext, self.label_face)

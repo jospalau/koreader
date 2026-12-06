@@ -489,8 +489,29 @@ function SessionRow:init()
     end
 end
 
+-- The book map paints its bars with bb:paintRect(), which fills colours as grays: it paints on this stand-in of the
+-- buffer, whose paintRect() goes through Common.rect(); everything else is the real buffer's
+local function colorProxy(bb)
+    return setmetatable({}, {
+        __index = function(_t, k)
+            if k == "paintRect" then
+                return function(_self, ...) return Common.rect(bb, ...) end
+            end
+            local v = bb[k]
+            if type(v) == "function" then
+                return function(_self, ...) return v(bb, ...) end
+            end
+            return v
+        end,
+    })
+end
+
 function SessionRow:paintTo(bb, x, y)
-    BookMapRow.paintTo(self, bb, x, y)
+    if Common.colorOn() then
+        BookMapRow.paintTo(self, colorProxy(bb), x, y)
+    else
+        BookMapRow.paintTo(self, bb, x, y)
+    end
     local stripe = math.max(1, math.ceil(self.span_height / 10))
     for _, hatch in ipairs(self.hatches) do
         bb:hatchRect(x + self.pages_frame_offset_x + hatch.x, y + hatch.y, hatch.w, hatch.h,
@@ -797,7 +818,7 @@ function SessionList:paintTo(bb, x, y)
         if s.current then
             bb:hatchRect(sx, by, sw, bar_h, math.max(1, math.floor(bar_h / 4)), Blitbuffer.COLOR_BLACK)
         else
-            Common.rect(bb, sx, by, sw, bar_h, Blitbuffer.COLOR_BLACK)
+            Common.rect(bb, sx, by, sw, bar_h, Common.ink("black"))
         end
         cx = cx + self.pos_w + self.sp
         -- Pages
@@ -1328,7 +1349,7 @@ function SessionHours:getNotes()
     return Common.hoursNotes(self, self.parent.avg_wpm, {
         empty = "No reading saved in this book yet.",
         head = "You read this book the most at %d h: %s, %d%% of your time",
-        muted = "One bar per hour of the day: its height is the time read at that hour (sessions split by the hours they cover), its tone the wpm (dark = faster). Hours with less than 5 minutes do not count for speed.",
+        muted = "One bar per hour of the day: its height is the time read at that hour (sessions split by the hours they cover), its tone the wpm (" .. Common.dk() .. " = faster). Hours with less than 5 minutes do not count for speed.",
     })
 end
 
@@ -2147,7 +2168,7 @@ function SessionTypo:getNotes()
         table.insert(notes, { "line", string.format("%d sessions, %s, %d %s. Each one weighs its reading time; ± is 1 standard error, and an effect is clear beyond 2 of them.",
             self.n, shortDuration(secs), #self.groups, #self.groups == 1 and "value" or "values") })
     end
-    table.insert(notes, { "muted", "Dots: one per session (bigger = longer; light = early in the book, black = late). Black line: the wpm of each value. @ = average place in the book of its sessions." })
+    table.insert(notes, { "muted", "Dots: one per session (bigger = longer; " .. (Common.dk() == "dark" and "light" or "dark") .. " = early in the book, " .. (Common.dk() == "dark" and "black" or "white") .. " = late). Black line: the wpm of each value. @ = average place in the book of its sessions." })
     return notes
 end
 

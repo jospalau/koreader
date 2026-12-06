@@ -14,6 +14,31 @@ return function(PageTextInfo)
     local T = require("ffi/util").template
     -- Card shown while a script runs (frontend/ui/widget/busy_widget.lua, shared with the search
     -- of the highlight); if it is missing the old InfoMessage is used.
+    -- Colour screens: the dark bars and the active toggles are green instead of black (reading_common.lua fills real
+    -- colours; FrameContainer would paint them as grays)
+    local ok_common, Common = pcall(require, "reading_common")
+    if not ok_common then Common = nil end
+    local FrameContainer = require("ui/widget/container/framecontainer")
+    local Blitbuffer = require("ffi/blitbuffer")
+    -- (the tone is the one of the setting "Interface color" of the pagetextinfo menu)
+    local TINT_TITLE, TINT_ACTIVE, TINT_HEADER
+    local function loadTints()
+        if Common and Common.uiColor then
+            TINT_TITLE, TINT_ACTIVE, TINT_HEADER = Common.uiColor("accent"), Common.uiColor("active"), Common.uiColor("header")
+        end
+    end
+    local function colorOn()
+        return Common and Common.colorOn and Common.rect and Common.colorOn() or false
+    end
+    -- A FrameContainer with an optional colour behind it (tint); without it, the usual background
+    local TintedFrame = FrameContainer:extend{ tint = nil }
+    function TintedFrame:paintTo(bb, x, y)
+        if self.tint then
+            local sz = self:getSize()
+            Common.rect(bb, x, y, sz.w, sz.h, self.tint)
+        end
+        return FrameContainer.paintTo(self, bb, x, y)
+    end
     local ok_busy, BusyWidget = pcall(require, "ui/widget/busy_widget")
     if not ok_busy then BusyWidget = nil end
     -- Scrollable window for the output of a script (frontend/ui/widget/output_window.lua); same fallback
@@ -1166,9 +1191,12 @@ return function(PageTextInfo)
             }))
         end
         local title_h = math.max(header_h, title_group:getSize().h + 2 * Size.padding.small)
-        local title_frame = FrameContainer:new{
+        local COLOR_ON = colorOn()
+        if COLOR_ON then loadTints() end
+        local title_frame = TintedFrame:new{
             bordersize = 0,
-            background = Blitbuffer.COLOR_BLACK,
+            tint = COLOR_ON and TINT_TITLE or nil,
+            background = (not COLOR_ON) and Blitbuffer.COLOR_BLACK or nil,
             margin = 0,
             padding = 0,
             CenterContainer:new{
@@ -1206,10 +1234,11 @@ return function(PageTextInfo)
                     }
                     this_header_h = math.max(header_h, header_content:getSize().h + 2 * Size.padding.small)
                 end
-                local header_frame = FrameContainer:new{
+                local header_frame = TintedFrame:new{
                     bordersize = thin,
                     color = Blitbuffer.COLOR_BLACK,
-                    background = Blitbuffer.COLOR_LIGHT_GRAY,
+                    tint = COLOR_ON and TINT_HEADER or nil,
+                    background = (not COLOR_ON) and Blitbuffer.COLOR_LIGHT_GRAY or nil,
                     margin = 0,
                     padding = 0,
                     CenterContainer:new{
@@ -1237,10 +1266,12 @@ return function(PageTextInfo)
                 max_width = this_w - 2 * Size.padding.small,
             }
             centerText(text_widget, text_h)
-            local cell_frame = FrameContainer:new{
+            local cell_frame = TintedFrame:new{
                 bordersize = thin,
                 color = is_active and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK,
-                background = is_active and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE,
+                tint = (COLOR_ON and is_active) and TINT_ACTIVE or nil,
+                background = (COLOR_ON and is_active) and nil
+                    or (is_active and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE),
                 margin = 0,
                 padding = 0,
                 CenterContainer:new{
@@ -1365,7 +1396,12 @@ return function(PageTextInfo)
                     local on = cell.action.active() and true or false
                     cell.text.fgcolor = on and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
                     cell.frame.color = on and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
-                    cell.frame.background = on and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
+                    if COLOR_ON then
+                        cell.frame.tint = on and TINT_ACTIVE or nil
+                        cell.frame.background = (not on) and Blitbuffer.COLOR_WHITE or nil
+                    else
+                        cell.frame.background = on and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
+                    end
                 end
             end
             UIManager:setDirty(self, "ui", self.frame_rect)

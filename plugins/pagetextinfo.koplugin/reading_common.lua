@@ -35,20 +35,142 @@ Common.COLOR_TRACK, Common.COLOR_SOFT = COLOR_TRACK, COLOR_SOFT
 -- ── Colour ramp (colour screens with color rendering on) ─────────────────────
 -- One green ramp; in night mode it is shown inverted, like the text.
 local logged_color
+local logged_night, logged_on
 local function colorOn()
     local on = Screen.isColorEnabled and Screen:isColorEnabled() or false
     if logged_color ~= on then
         logged_color = on
         require("logger").warn("reading_common: colour =", on, "night =", Screen.night_mode)
     end
+    local night = Screen.night_mode and true or false
+    if night ~= logged_night or on ~= logged_on then
+        logged_night, logged_on = night, on
+        Common.probeNight()
+        if Common.syncTones then Common.syncTones() end -- shared colours follow the night mode
+    end
     return on
 end
 Common.colorOn = colorOn
+
+-- One-off diagnostic (written to crash.log): how this KOReader paints an RGB colour on an inverted buffer
+function Common.probeNight()
+    local ok, err = pcall(function()
+        local logger = require("logger")
+        local inv = Screen.bb and Screen.bb.getInverse and Screen.bb:getInverse()
+        local function px(bb, x, y)
+            local c = bb:getPixel(x, y)
+            local okc, r, g, b = pcall(function() return c.r, c.g, c.b end)
+            if okc and r then return string.format("%d,%d,%d", r, g, b) end
+            local okg, v = pcall(function() return c:getColor8().a end)
+            return okg and ("gray " .. tostring(v)) or "?"
+        end
+        local res = {}
+        for _i, mode in ipairs({ "setPixel", "paintRect", "paintBorder", "paintRoundedRect", "rectSetter" }) do
+            local bb = Blitbuffer.new(12, 12, Blitbuffer.TYPE_BBRGB32)
+            bb:fill(Blitbuffer.ColorRGB32(255, 255, 255, 0xFF))
+            if inv == 1 and bb.setInverse then bb:setInverse(1) end
+            local col = Blitbuffer.ColorRGB32(100, 150, 200, 0xFF)
+            if mode == "setPixel" then bb:setPixel(5, 5, col)
+            elseif mode == "paintRect" then bb:paintRect(2, 2, 8, 8, col)
+            elseif mode == "paintBorder" then bb:paintBorder(1, 1, 10, 10, 2, col)
+            elseif mode == "paintRoundedRect" then bb:paintRoundedRect(0, 0, 12, 12, col, 3)
+            else bb:paintRect(2, 2, 8, 8, col, function(b, x, y, c) return b:setPixel(x, y, c) end) end
+            local x = (mode == "paintBorder") and 1 or 5
+            res[#res + 1] = mode .. "=" .. px(bb, x, x)
+            bb:free()
+        end
+        local a, b2 = COLOR_ACCENT, COLOR_BAR
+        logger.warn("reading_common PROBE night =", Screen.night_mode, "screen inverse =", inv,
+            "hue =", Common.uiHue(), "accent =", a.r, a.g, a.b, "bar =", b2.r, b2.g, b2.b,
+            "| painting (100,150,200) gives:", table.concat(res, "  "))
+    end)
+    if not ok then require("logger").warn("reading_common PROBE failed", err) end
+end
 
 -- Blitbuffer:paintRect() / paintRoundedRect() fill a colour screen's colours as grays (only the soft edges of a rounded
 -- square kept their colour: those go through setPixel). Every fill of these views goes through Common.rect() and
 -- Common.roundedRect(): a colour (RGB32) is filled pixel by pixel with setPixel, which keeps it (and the night mode
 -- inversion); grays and everything else go to the normal functions.
+-- ── Tone of the colour (setting "ui_color_hue", chosen in the pagetextinfo menu) ─────────────────────────────
+-- Every colour of these views is made from one hue (0-359, default 135 = green) with a fixed saturation / value.
+local DEFAULT_HUE = 135
+local function uiHue()
+    local ok, h = pcall(function() return tonumber(G_reader_settings:readSetting("ui_color_hue")) end)
+    if ok and h then return h % 360 end
+    return DEFAULT_HUE
+end
+Common.uiHue = uiHue
+
+-- RGB of a hue / saturation / value, as it is for the day
+local function hsvRaw(hue, s, v)
+    local h = (hue % 360) / 60
+    local i = math.floor(h)
+    local f = h - i
+    local p, q, t = v * (1 - s), v * (1 - s * f), v * (1 - s * (1 - f))
+    local r, g, b
+    if i == 0 then r, g, b = v, t, p
+    elseif i == 1 then r, g, b = q, v, p
+    elseif i == 2 then r, g, b = p, v, t
+    elseif i == 3 then r, g, b = p, q, v
+    elseif i == 4 then r, g, b = t, p, v
+    else r, g, b = v, p, q end
+    return math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5)
+end
+
+-- Night mode inverts the whole screen when it is shown (probe: screen inverse = 1), so every colour is given as it is
+-- for the day and what appears is its negative, like the text
+local hsv = hsvRaw
+Common.hsv = hsv
+
+-- name -> { saturation, value }
+local UI_TONES = {
+    accent = { 0.80, 0.42 },  -- highlighted bars, dots, title bar of the menu
+    bar    = { 0.45, 0.80 },  -- regular bars
+    active = { 0.75, 0.49 },  -- active toggles of the menu
+    header = { 0.12, 0.96 },  -- section headers of the menu
+    lvl1 = { 0.25, 0.93 }, lvl2 = { 0.45, 0.82 }, lvl3 = { 0.68, 0.62 }, lvl4 = { 0.80, 0.42 },
+    tone0 = { 0.18, 0.92 }, tone1 = { 0.85, 0.36 }, -- slowest -> fastest
+}
+function Common.uiColor(name)
+    local t = UI_TONES[name]
+    local r, g, b = hsv(uiHue(), t[1], t[2])
+    return Blitbuffer.ColorRGB32(r, g, b, 0xFF)
+end
+
+-- COLOR_ACCENT and COLOR_BAR are made once, when the plugin loads: they are these two fixed greens, and they are
+-- changed for the colour of the setting when they are painted (so a change of tone needs no restart)
+-- COLOR_ACCENT and COLOR_BAR are objects shared by every file (borders, text and bars use them): they are changed in
+-- place when the tone changes, so everything that holds them follows it
+function Common.syncTones()
+    for name, c in pairs({ accent = COLOR_ACCENT, bar = COLOR_BAR }) do
+        local ok = pcall(function() return c.r end)
+        if ok and c.r ~= nil then
+            local t = UI_TONES[name]
+            local r, g, b = hsvRaw(uiHue(), t[1], t[2])
+            -- colour rendering off: these shared colours (text, borders) are the gray of the tone
+            if not (Screen.isColorEnabled and Screen:isColorEnabled()) then
+                local y = math.floor(0.299 * r + 0.587 * g + 0.114 * b + 0.5)
+                r, g, b = y, y, y
+            end
+            c.r, c.g, c.b = r, g, b
+        end
+    end
+end
+Common.syncTones()
+
+local ACCENT_KEY, BAR_KEY = 0x1B6B32, 0x7BC47F
+local function remapTone(c)
+    -- the two shared colours are always repainted with the current tone (hue and night mode), whatever they hold
+    local same_accent, same_bar = pcall(function() return rawequal(c, COLOR_ACCENT) or c == COLOR_ACCENT end)
+    if same_accent and (rawequal(c, COLOR_ACCENT) or c == COLOR_ACCENT) then return Common.uiColor("accent") end
+    if same_bar and (rawequal(c, COLOR_BAR) or c == COLOR_BAR) then return Common.uiColor("bar") end
+    local ok, key = pcall(function() return c.r * 65536 + c.g * 256 + c.b end)
+    if not ok then return c end
+    if key == ACCENT_KEY then return Common.uiColor("accent") end
+    if key == BAR_KEY then return Common.uiColor("bar") end
+    return c
+end
+
 local function slowSetter(bb, x, y, c) return bb:setPixel(x, y, c) end
 local function isRGB(c)
     if not c then return false end
@@ -63,6 +185,7 @@ end
 
 function Common.rect(bb, x, y, w, h, color, setter)
     if setter == nil and isRGB(color) then
+        color = remapTone(color)
         -- color rendering off (or a black and white screen): the same, in gray
         if not (Screen.isColorEnabled and Screen:isColorEnabled()) then
             return bb:paintRect(x, y, w, h, toGray(color))
@@ -80,6 +203,7 @@ end
 
 function Common.roundedRect(bb, x, y, w, h, color, radius)
     radius = radius or 0
+    if isRGB(color) then color = remapTone(color) end
     if isRGB(color) and not (Screen.isColorEnabled and Screen:isColorEnabled()) then
         color = toGray(color)
     end
@@ -111,18 +235,18 @@ local function shownColor(r, g, b)
 end
 Common.shownColor = shownColor
 
-local DAY_LEVELS = { 0xB7E0B0, 0x7BC47F, 0x3A9A4D, 0x1B6B32 }
-local DAY_TONE = { 0xC8E6C9, 0x1B5E20 }    -- slowest -> fastest
-
-local function lerpHex(a, b, t)
-    local ar, ag, ab = hexRGB(a)
-    local br, bg, bb = hexRGB(b)
-    return math.floor(ar + (br - ar) * t + 0.5), math.floor(ag + (bg - ag) * t + 0.5), math.floor(ab + (bb - ab) * t + 0.5)
+-- Colour of a tone between the slowest (t = 0) and the fastest (t = 1), in the hue of the setting
+local function toneRGB(t)
+    local a, b = UI_TONES.tone0, UI_TONES.tone1
+    return hsv(uiHue(), a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t)
 end
 
 local FONT_CAPTION = 13
 
 function Common.getFace(size)
+    -- every view asks for its fonts when it is built, before its first paint: the shared colours (borders, text) are
+    -- brought up to date here with the colour rendering and the night mode of that moment
+    colorOn()
     return Font:getFace("cfont", size)
 end
 local getFace = Common.getFace
@@ -310,8 +434,10 @@ local RANK_COLORS = { "red", "orange", "yellow", "green", "olive", "cyan", "blue
 -- apart without colour. Returns text colour, fill colour and border width.
 function Common.rankStyle(rank)
     if Screen.isColorEnabled and Screen:isColorEnabled() then
-        local ok, c = pcall(Blitbuffer.colorFromName, RANK_COLORS[(rank - 1) % #RANK_COLORS + 1])
-        if ok and c then return Blitbuffer.COLOR_BLACK, c, Size.border.thin end
+        -- one colour per book: the hue of the setting, moved a bit for each rank so they can be told apart
+        local offsets = { 0, 40, -40, 80, -80, 120, -120, 160 }
+        local r, g, b = Common.hsv(Common.uiHue() + offsets[(rank - 1) % #offsets + 1], 0.55, 0.88)
+        return Blitbuffer.COLOR_BLACK, Blitbuffer.ColorRGB32(r, g, b, 0xFF), Size.border.thin
     end
     if rank % 2 == 1 then
         return Blitbuffer.COLOR_WHITE, Blitbuffer.Color8(48), Size.border.thin
@@ -444,10 +570,8 @@ local FONT_DEVICE = 11  -- device name on the stretches
 -- Look of the bars of the hours chart: green on a color screen, dark gray on black and white
 function Common.hoursFill()
     if Screen.isColorEnabled and Screen:isColorEnabled() then
-        local ok, c = pcall(Blitbuffer.colorFromName, "green")
-        if ok and c then
-            return c
-        end
+        local r, g, b = Common.hsv(Common.uiHue(), 0.65, 0.78)
+        return Blitbuffer.ColorRGB32(r, g, b, 0xFF)
     end
     return Blitbuffer.Color8(90)
 end
@@ -892,8 +1016,7 @@ function Common.toneColor(v, lo, hi)
     if hi > lo then t = (v - lo) / (hi - lo) end
     t = math.max(0, math.min(1, t))
     if colorOn() then
-        local ramp = DAY_TONE
-        return shownColor(lerpHex(ramp[1], ramp[2], t))
+        return shownColor(toneRGB(t))
     end
     return Blitbuffer.Color8(math.floor(0xC8 * (1 - t)))
 end
@@ -905,6 +1028,9 @@ function Common.ink(kind)
     return ({ black = Blitbuffer.COLOR_BLACK, dark = Blitbuffer.COLOR_DARK_GRAY, gray = Blitbuffer.COLOR_GRAY,
               gray5 = Blitbuffer.COLOR_GRAY_5, light = Blitbuffer.COLOR_LIGHT_GRAY })[kind]
 end
+
+-- Words of the notes under the charts: at night the tones are negatives, so what is darker by day is lighter
+function Common.dk() return Screen.night_mode and "light" or "dark" end
 
 function Common.bottomSwipeDir(ges)
     local limit = math.floor(Screen:getHeight() * (1 - BOTTOM_SWIPE_RATIO))
@@ -1144,8 +1270,8 @@ Common.LEVEL_FILL, Common.LEGEND_LABELS = LEVEL_FILL, LEGEND_LABELS
 -- Fill of a day square: the gray ramp, or the green one on a color screen (an empty day stays gray)
 function Common.levelFill(level)
     if level > 0 and colorOn() then
-        local ramp = DAY_LEVELS
-        return shownColor(hexRGB(ramp[level]))
+        local tn = UI_TONES["lvl" .. level]
+        return shownColor(hsv(uiHue(), tn[1], tn[2]))
     end
     return Blitbuffer.Color8(LEVEL_FILL[level])
 end

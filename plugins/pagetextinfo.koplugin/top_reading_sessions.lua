@@ -787,8 +787,8 @@ local function buildDaysReadChartView(w_width, parent)
 end
 
 -- No reading, then 0-25%, 25-50%, 50-75% and 75-100% of the busiest day
-local HEAT_COLORS = { COLOR_SOFT, Common.levelFill(1), Common.levelFill(2), Common.levelFill(3), Common.levelFill(4) }
-if not Common.colorOn() then HEAT_COLORS = { COLOR_SOFT, gray(200), gray(155), gray(100), COLOR_ACCENT } end
+-- (made when asked for: the tone of the colour can change in the menu)
+local HEAT_COLORS = setmetatable({ COLOR_SOFT }, { __index = function(_t, i) return Common.levelFill(i - 1) end })
 local DAY_LETTERS = { _("S"), _("M"), _("T"), _("W"), _("T"), _("F"), _("S") } -- Sunday first
 
 local function heatLevel(seconds, max_seconds)

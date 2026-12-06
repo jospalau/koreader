@@ -1023,6 +1023,98 @@ function PageTextInfo:overlayColorMenuItem()
     }
 end
 
+-- Tone of the colour of the session maps, the reading summary and the actions menu (reading_common.lua): one hue,
+-- saved in the global setting "ui_color_hue" (0-359). Only offered on a color screen. Default: green (135).
+PageTextInfo.ui_color_palette = {
+    { _("Green"), 135 },
+    { _("Teal"), 170 },
+    { _("Blue"), 215 },
+    { _("Indigo"), 235 },
+    { _("Purple"), 285 },
+    { _("Pink"), 335 },
+    { _("Red"), 5 },
+    { _("Orange"), 25 },
+    { _("Gold"), 45 },
+}
+
+function PageTextInfo.getUiHue()
+    local h = tonumber(G_reader_settings:readSetting("ui_color_hue"))
+    return h and (h % 360) or 135
+end
+
+function PageTextInfo:uiColorMenuItem()
+    local function save(hue)
+        G_reader_settings:saveSetting("ui_color_hue", hue)
+        G_reader_settings:flush()
+        local ok, Common = pcall(require, "reading_common")
+        if ok and Common and Common.syncTones then Common.syncTones() end -- the shared colors take the new tone
+        UIManager:setDirty("all", "ui") -- what is on the screen is painted again with the new tone
+    end
+    local function nameOf(hue)
+        for _i, c in ipairs(PageTextInfo.ui_color_palette) do
+            if c[2] == hue then return c[1] end
+        end
+        return T(_("Hue %1"), hue)
+    end
+    return {
+        text_func = function()
+            return T(_("Interface color: %1"), nameOf(PageTextInfo.getUiHue()))
+        end,
+        help_text = _([[Tone of the colors of the session maps, the reading summary, the charts and the actions menu on a color screen. Pick a color or a free hue. Black and white screens (or color rendering off) are not affected.]]),
+        enabled_func = function() return PageTextInfo.screenHasColor() end,
+        keep_menu_open = true,
+        sub_item_table_func = function()
+            local items = {}
+            for _i, c in ipairs(PageTextInfo.ui_color_palette) do
+                items[#items + 1] = {
+                    text = c[1],
+                    radio = true,
+                    checked_func = function() return PageTextInfo.getUiHue() == c[2] end,
+                    callback = function(touchmenu_instance)
+                        save(c[2])
+                        if touchmenu_instance then touchmenu_instance:updateItems() end
+                    end,
+                }
+            end
+            items[#items + 1] = {
+                text_func = function()
+                    local hue = PageTextInfo.getUiHue()
+                    for _i, c in ipairs(PageTextInfo.ui_color_palette) do
+                        if c[2] == hue then return _("Custom hue...") end
+                    end
+                    return T(_("Custom hue: %1"), hue)
+                end,
+                radio = true,
+                checked_func = function()
+                    local hue = PageTextInfo.getUiHue()
+                    for _i, c in ipairs(PageTextInfo.ui_color_palette) do
+                        if c[2] == hue then return false end
+                    end
+                    return true
+                end,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance)
+                    local SpinWidget = require("ui/widget/spinwidget")
+                    UIManager:show(SpinWidget:new{
+                        title_text = _("Hue (0 red, 120 green, 240 blue)"),
+                        value = PageTextInfo.getUiHue(),
+                        value_min = 0,
+                        value_max = 359,
+                        value_step = 5,
+                        value_hold_step = 30,
+                        wrap = true,
+                        callback = function(spin)
+                            save(spin.value)
+                            if touchmenu_instance then touchmenu_instance:updateItems() end
+                        end,
+                    })
+                end,
+            }
+            return items
+        end,
+    }
+end
+
 -- Fade greys from the chosen color to cfg.fade_end (with the default color: cfg.fade_colors as before)
 function PageTextInfo:getOverlayFadeColors(color)
     local cfg = PageTextInfo.session_overlay_cfg
@@ -3380,6 +3472,7 @@ function PageTextInfo:addToMainMenu(menu_items)
                     end,
                 },
                 self:overlayColorMenuItem(),
+                self:uiColorMenuItem(),
                 {
                     text_func = function()
                         return T(_("Big texts duration: %1 s"), self:getOverlayHold())
@@ -3862,6 +3955,7 @@ This is to be active only if the option flash buttons and menu items or the opti
                     end,
                 },
                 self:overlayColorMenuItem(),
+                self:uiColorMenuItem(),
                 {
                     text_func = function()
                         return T(_("Big texts duration: %1 s"), self:getOverlayHold())
