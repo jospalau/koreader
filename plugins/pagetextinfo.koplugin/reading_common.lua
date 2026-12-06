@@ -38,54 +38,15 @@ local logged_color
 local logged_night, logged_on
 local function colorOn()
     local on = Screen.isColorEnabled and Screen:isColorEnabled() or false
-    if logged_color ~= on then
-        logged_color = on
-        require("logger").warn("reading_common: colour =", on, "night =", Screen.night_mode)
-    end
     local night = Screen.night_mode and true or false
     if night ~= logged_night or on ~= logged_on then
         logged_night, logged_on = night, on
-        Common.probeNight()
         if Common.syncTones then Common.syncTones() end -- shared colours follow the night mode
     end
     return on
 end
 Common.colorOn = colorOn
 
--- One-off diagnostic (written to crash.log): how this KOReader paints an RGB colour on an inverted buffer
-function Common.probeNight()
-    local ok, err = pcall(function()
-        local logger = require("logger")
-        local inv = Screen.bb and Screen.bb.getInverse and Screen.bb:getInverse()
-        local function px(bb, x, y)
-            local c = bb:getPixel(x, y)
-            local okc, r, g, b = pcall(function() return c.r, c.g, c.b end)
-            if okc and r then return string.format("%d,%d,%d", r, g, b) end
-            local okg, v = pcall(function() return c:getColor8().a end)
-            return okg and ("gray " .. tostring(v)) or "?"
-        end
-        local res = {}
-        for _i, mode in ipairs({ "setPixel", "paintRect", "paintBorder", "paintRoundedRect", "rectSetter" }) do
-            local bb = Blitbuffer.new(12, 12, Blitbuffer.TYPE_BBRGB32)
-            bb:fill(Blitbuffer.ColorRGB32(255, 255, 255, 0xFF))
-            if inv == 1 and bb.setInverse then bb:setInverse(1) end
-            local col = Blitbuffer.ColorRGB32(100, 150, 200, 0xFF)
-            if mode == "setPixel" then bb:setPixel(5, 5, col)
-            elseif mode == "paintRect" then bb:paintRect(2, 2, 8, 8, col)
-            elseif mode == "paintBorder" then bb:paintBorder(1, 1, 10, 10, 2, col)
-            elseif mode == "paintRoundedRect" then bb:paintRoundedRect(0, 0, 12, 12, col, 3)
-            else bb:paintRect(2, 2, 8, 8, col, function(b, x, y, c) return b:setPixel(x, y, c) end) end
-            local x = (mode == "paintBorder") and 1 or 5
-            res[#res + 1] = mode .. "=" .. px(bb, x, x)
-            bb:free()
-        end
-        local a, b2 = COLOR_ACCENT, COLOR_BAR
-        logger.warn("reading_common PROBE night =", Screen.night_mode, "screen inverse =", inv,
-            "hue =", Common.uiHue(), "accent =", a.r, a.g, a.b, "bar =", b2.r, b2.g, b2.b,
-            "| painting (100,150,200) gives:", table.concat(res, "  "))
-    end)
-    if not ok then require("logger").warn("reading_common PROBE failed", err) end
-end
 
 -- Blitbuffer:paintRect() / paintRoundedRect() fill a colour screen's colours as grays (only the soft edges of a rounded
 -- square kept their colour: those go through setPixel). Every fill of these views goes through Common.rect() and

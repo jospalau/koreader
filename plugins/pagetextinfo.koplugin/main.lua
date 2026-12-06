@@ -5905,9 +5905,6 @@ function PageTextInfo:_buildBottomHero(mode, opts)
                 { side = true, ui = self.ui, page_turn = page_turn }
             )
         end
-        -- DIAGNOSTIC (night mode): look for "pagetextinfo bottom" in crash.log. Remove when it is solved.
-        logger.warn("pagetextinfo bottom: mode=" .. tostring(mode) .. " hero_built=" .. tostring(hero ~= nil)
-            .. " night=" .. tostring(Screen.night_mode) .. " color=" .. tostring(self:wantBottomColor(custombg)))
         if not hero then return false end
         local style = plain and "plain" or (HERO_SETT.frame_style or "rule")
         -- square corners: the picture is a buffer, so rounded ones would show white wedges over the text

@@ -2620,22 +2620,6 @@ end
 
 function CustomBg:_paintBottomImage(bb, x, y)
     local img = self._bottom_image
-    -- DIAGNOSTIC (night mode): one log line each time the state changes, to see why the picture may not show.
-    -- Look for "CustomBg bottom" in crash.log. Remove when it is solved.
-    do
-        local w0, h0 = img and img:getWidth() or 0, img and img:getHeight() or 0
-        local key = table.concat({
-            "image=" .. tostring(img ~= nil), "mode=" .. tostring(self:getBottomMode()),
-            "bbtype=" .. tostring(bb:getType()), "inverse=" .. tostring(bb:getInverse()),
-            "night=" .. tostring(Screen.night_mode), "color_img=" .. tostring(self._bottom_color_image ~= nil),
-            "mask=" .. tostring(self._bottom_is_mask), "size=" .. w0 .. "x" .. h0,
-            "bb=" .. bb:getWidth() .. "x" .. bb:getHeight(), "margin=" .. tostring(self._bottom_margin),
-        }, " ")
-        if key ~= self._bottom_diag_key then
-            self._bottom_diag_key = key
-            logger.dbg("CustomBg bottom: " .. key)
-        end
-    end
     if not img then return end
     local w, h = img:getWidth(), img:getHeight()
     local dx = (x or 0) + math.floor((bb:getWidth() - w) / 2)
