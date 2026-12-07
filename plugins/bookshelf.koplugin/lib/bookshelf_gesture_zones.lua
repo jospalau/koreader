@@ -18,6 +18,9 @@
 
 local GestureZones = {}
 
+-- Set per gesture by tryLiveZones; read by _forwardToHost.
+local _gesture_allowed = false
+
 -- Shared zone walk: the host's own _ordered_touch_zones plus every child
 -- module's (issue #79: menu-open zones can be registered on modules other
 -- than host.menu). `allowed(id)` is the per-host id filter; exclude_child
@@ -119,6 +122,28 @@ function GestureZones.tryReaderPluginZones(ev, rui)
     end, nil)
 end
 
+-- tryParkedBottomLeftTap(ev, rui) -> boolean
+-- Hot parking: the FileManager's "filemanager_tap_bottom_left" zone (tap in
+-- the bottom left corner = library session map, FileManager:initGesListener)
+-- has no FileManager to live on while the shelf sits above a parked reader.
+-- Same zone, same size (the bottom 8% by the left 20%), same action:
+-- PageTextInfo:onShowLibrarySessionMap(). It is called directly, not through
+-- a Dispatcher event, so forwardToLive's parked-reader gate never sees it.
+-- Every other tap stays the shelf's (a stray one would turn pages under it).
+function GestureZones.tryParkedBottomLeftTap(ev, rui)
+    if not (rui and ev and ev.ges == "tap" and ev.pos) then return false end
+    local Screen = require("device").screen
+    if ev.pos.x >= Screen:getWidth() * 0.2 then return false end
+    if ev.pos.y < Screen:getHeight() * (1 - 0.08) then return false end
+    local ok_fm, FM = pcall(require, "apps/filemanager/filemanager")
+    local pti = rui.pagetextinfo or (ok_fm and FM and FM.pagetextinfo)
+    if pti and pti.onShowLibrarySessionMap then
+        pti:onShowLibrarySessionMap()
+        return true
+    end
+    return false
+end
+
 -- matchesReaderMenuZone(ev, rui) -> boolean
 -- Probe only: would this gesture hit one of the reader's stock menu-open
 -- zones? No handler is fired. Used by the parked shelf to detect a
@@ -214,7 +239,6 @@ end
 -- Only these multiswipes are forwarded to the reader parked under the shelf
 -- (so it can be unparked). Other gestures are not forwarded to it.
 local ALLOWED_MULTISWIPES = { ["east north"] = true, ["west south"] = true }
-local _gesture_allowed = false
 
 local function _forwardToHost(host, event, self_widget)
     if NEVER_FORWARD[event.handler] then return false end
@@ -305,8 +329,9 @@ function GestureZones.tryLiveZones(ev, opts)
         Park.finishToMenu()
         return true
     end
-    -- Taps never reach the parked reader (no menu, no forwarding)
-    if ev.ges == "tap" then return false end
+    -- Taps never reach the parked reader (no menu, no forwarding), except
+    -- the bottom left corner: the library session map, as in FileManager
+    if ev.ges == "tap" then return GestureZones.tryParkedBottomLeftTap(ev, host) end
     return GestureZones.tryReaderZones(ev, host)
 end
 
