@@ -649,6 +649,24 @@ function PageTextInfo:initGesListener()
             handler = function() return self:onAboveBottomRightTap() end,
         },
         {
+            -- Tap in a vertical strip in the middle of the screen (30% of its width, not the top and bottom bands, where
+            -- the menu and the footer have their own zones): the same big texts as above the bottom right corner (clock,
+            -- session time, wpm) and what has been read today, in clock time (see onCenterTap)
+            id = "pagetextinfo_tap_center_strip",
+            ges = "tap",
+            screen_zone = {
+                ratio_x = 0.35, ratio_y = 0.15, ratio_w = 0.3, ratio_h = 0.7,
+            },
+            overrides = {
+                "pagetextinfo_tap",
+                "tap_backward",
+                "tap_forward",
+                "readerfooter_tap",
+                "readerconfigmenu_tap",
+            },
+            handler = function() return self:onCenterTap() end,
+        },
+        {
             -- Double tap in the bottom left corner: lines on / off (see onBottomDoubleTap)
             id = "pagetextinfo_double_tap_bottom_left",
             ges = "double_tap",
@@ -1318,9 +1336,48 @@ function PageTextInfo:getSessionWpm()
     return 0
 end
 
+-- Time read today, in clock time (the same figure as the Today view of the reading stats): the saved sessions of
+-- wpm_stat_data clipped to today, plus the session in progress, which is not saved yet (from the start of the session, or
+-- from the end of the last saved row of this book inside it, until now).
+function PageTextInfo:getTodayClockSeconds()
+    local now = os.time()
+    local t = os.date("*t", now)
+    local day_start = os.time{ year = t.year, month = t.month, day = t.day, hour = 0, min = 0, sec = 0 }
+    local total = 0
+    local ok_open, conn = pcall(SQ3.open, DataStorage:getSettingsDir() .. "/statistics.sqlite3", "ro")
+    if not (ok_open and conn) then return 0 end
+    pcall(function()
+        -- (the extra parentheses keep one value: rowexec() returns nothing when the result is NULL)
+        total = tonumber((conn:rowexec(string.format([[
+            SELECT COALESCE(SUM(CASE WHEN start_time + duration >= %d AND start_time <= %d
+                THEN MIN(start_time + duration, %d) - MAX(start_time, %d) ELSE 0 END), 0)
+            FROM wpm_stat_data WHERE start_time + duration >= %d;]],
+            day_start, now, now, day_start, day_start)))) or 0
+        local stats = self.ui and self.ui.statistics
+        local topbar = self.view and self.view.topbar
+        local live_start = (topbar and topbar.start_session_time) or (stats and tonumber(stats.start_current_period))
+        if live_start and live_start > 0 then
+            local covered = live_start
+            local book = stats and tonumber(stats.id_curr_book)
+            if book and book > 0 then
+                local last_end = tonumber((conn:rowexec(string.format(
+                    "SELECT max(start_time + duration) FROM wpm_stat_data WHERE id_book = %d AND start_time + duration > %d;",
+                    book, live_start))))
+                if last_end and last_end > covered then covered = last_end end
+            end
+            if now - covered >= 5 then
+                total = total + math.max(0, now - math.max(covered, day_start))
+            end
+        end
+    end)
+    conn:close()
+    return total
+end
+
 -- texts (optional): list of texts to show, one per part of the screen. Without it: clock, session time, wpm.
+-- with_today (optional, only without texts): one more text under the clock, with the time read today (clock time).
 -- strike_icon (optional): icon at the start of the first text that gets a diagonal line over it.
-function PageTextInfo:showSessionOverlay(texts, strike_icon)
+function PageTextInfo:showSessionOverlay(texts, strike_icon, with_today)
     local cfg = PageTextInfo.session_overlay_cfg
     self:closeSessionOverlay()
 
@@ -1334,6 +1391,10 @@ function PageTextInfo:showSessionOverlay(texts, strike_icon)
             formatSessionTime(secs),
             string.format("%d wpm", self:getSessionWpm()),
         }
+        if with_today then
+            -- under the clock
+            table.insert(texts, 2, string.format("%s today", formatSessionTime(self:getTodayClockSeconds())))
+        end
     end
 
     -- font of the document: the plugin's own helper if it has one, else the family of the document with "-Regular"
@@ -1434,6 +1495,13 @@ end
 function PageTextInfo:onAboveBottomRightTap()
     if not self.initialized then return false end
     self:showSessionOverlay()
+    return true
+end
+
+-- Tap in the middle strip of the screen: clock, time read today, session time and wpm, over the page
+function PageTextInfo:onCenterTap()
+    if not self.initialized then return false end
+    self:showSessionOverlay(nil, nil, true)
     return true
 end
 
