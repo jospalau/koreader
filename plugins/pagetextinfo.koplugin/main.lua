@@ -595,6 +595,25 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onTwoFingerSwipe(nil, ges) end,
         },
         {
+            -- Pinch (fingers together): warm light at 100 %. Spread (fingers apart): warm light off (see setWarmLight)
+            id = "pagetextinfo_pinch",
+            ges = "pinch",
+            screen_zone = {
+                ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1,
+            },
+            overrides = { "pinch_gesture" },
+            handler = function() return self:setWarmLight(100) end,
+        },
+        {
+            id = "pagetextinfo_spread",
+            ges = "spread",
+            screen_zone = {
+                ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1,
+            },
+            overrides = { "spread_gesture" },
+            handler = function() return self:setWarmLight(0) end,
+        },
+        {
             -- Tap in the bottom left corner: session map (see onBottomTap)
             id = "pagetextinfo_tap_bottom_left",
             ges = "tap",
@@ -866,6 +885,22 @@ function PageTextInfo:turnOffLights()
     end
     if self.session_overlay then self:closeSessionOverlay() end
     self:showSessionOverlay({ "☼ " .. _("Off") }, "☼")
+    if powerd.updateResumeFrontlightState then powerd:updateResumeFrontlightState() end
+    UIManager:broadcastEvent(Event:new("FrontlightStateChanged"))
+    return true
+end
+
+-- Warm light only (pinch / spread), level 0..100. A level above 0 also turns the frontlight on if it is off (the warm
+-- light would not be seen); level 0 leaves the frontlight as it is.
+function PageTextInfo:setWarmLight(level)
+    if not (Device:hasFrontlight() and Device.hasNaturalLight and Device:hasNaturalLight()) then return false end
+    local powerd = Device:getPowerDevice()
+    if self.session_overlay then self:closeSessionOverlay() end
+    if level > 0 and not powerd:isFrontlightOn() then
+        powerd:turnOnFrontlight()
+    end
+    powerd:setWarmth(level)
+    self:showSessionOverlay({ "☼ " .. (level > 0 and (level .. " %") or _("Warm off")) }, "☼")
     if powerd.updateResumeFrontlightState then powerd:updateResumeFrontlightState() end
     UIManager:broadcastEvent(Event:new("FrontlightStateChanged"))
     return true
@@ -2381,8 +2416,8 @@ function PageTextInfo:onSwipe(arg, ges)
         -- end
         -- UIManager:broadcastEvent(Event:new("BookshelfOpenMicroModules"))
         -- UIManager:broadcastEvent(Event:new("BookshelfOpenStartMenu"))
-        -- Session map, same as the tap bottom left (see onBottomTap)
-        self:onShowSessionBookMap()
+        -- Bookshelf hero card (the session map stays on the tap bottom left, see onBottomTap)
+        self:showBookshelfHeroPopup()
         return true
     end
     return false
@@ -6348,6 +6383,60 @@ function PageTextInfo.closeReadingMotive()
     pcall(UIManager.close, UIManager, widget)
 end
 
+
+-- The bookshelf hero card of the reload motive, shown on demand (east swipe) whatever the
+-- "Show bookshelf hero as reload motive" setting says. Any tap, swipe or key closes it.
+function PageTextInfo:showBookshelfHeroPopup()
+    local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
+    local hero = buildBookshelfHero(
+        math.floor(screen_w * HERO_SETT.width_pct / 100),
+        math.floor(screen_h * HERO_SETT.height_pct / 100)
+    )
+    if not hero then
+        UIManager:show(Notification:new{ text = _("Bookshelf hero not available") })
+        return
+    end
+
+    local GestureRange = require("ui/gesturerange")
+    local full = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
+    local popup = InputContainer:new{
+        dimen = full,
+        CenterContainer:new{
+            dimen = full:copy(),
+            FrameContainer:new{      -- hollow outer frame, as in the reload motive
+                color = Blitbuffer.COLOR_BLACK,
+                bordersize = Screen:scaleBySize(HERO_SETT.outer_border),
+                radius = Size.radius.window,
+                margin = 0,
+                padding = Screen:scaleBySize(HERO_SETT.outer_gap),
+                FrameContainer:new{
+                    background = HERO_SETT.background,
+                    color = Blitbuffer.COLOR_BLACK,
+                    bordersize = Screen:scaleBySize(HERO_SETT.border),
+                    radius = Size.radius.window,
+                    margin = 0,
+                    padding = Screen:scaleBySize(HERO_SETT.padding),
+                    hero,
+                },
+            },
+        },
+    }
+    popup.ges_events = {
+        TapClose = { GestureRange:new{ ges = "tap", range = full } },
+        SwipeClose = { GestureRange:new{ ges = "swipe", range = full } },
+    }
+    if Device:hasKeys() then
+        popup.key_events = { AnyKeyPressed = { { Device.input.group.Any } } }
+    end
+    local function close()
+        UIManager:close(popup, "ui")
+        return true
+    end
+    popup.onTapClose = close
+    popup.onSwipeClose = close
+    popup.onAnyKeyPressed = close
+    UIManager:show(popup, "ui")
+end
 
 -- ===== Función principal =====
 function PageTextInfo:onShowReadingMotive()
