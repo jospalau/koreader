@@ -853,6 +853,24 @@ function PageTextInfo:cycleFrontlight()
     return true
 end
 
+-- Frontlight AND warmth off, always (two fingers down). Unlike cycleFrontlight() it never turns anything on:
+-- if the light is already off it is still made sure that the warmth is at its minimum.
+function PageTextInfo:turnOffLights()
+    if not Device:hasFrontlight() then return false end
+    local powerd = Device:getPowerDevice()
+    if powerd:isFrontlightOn() then
+        powerd:turnOffFrontlight()
+    end
+    if Device.hasNaturalLight and Device:hasNaturalLight() and powerd.setWarmth then
+        pcall(powerd.setWarmth, powerd, powerd.fl_warmth_min or 0)
+    end
+    if self.session_overlay then self:closeSessionOverlay() end
+    self:showSessionOverlay({ "☼ " .. _("Off") }, "☼")
+    if powerd.updateResumeFrontlightState then powerd:updateResumeFrontlightState() end
+    UIManager:broadcastEvent(Event:new("FrontlightStateChanged"))
+    return true
+end
+
 -- Double tap detection on / off. Disabled = page turns are immediate (no waiting to see if a second tap comes).
 -- Disabled also means "hold corners ignored" (lock icon of the top bar) and no vocabulary highlight.
 -- Turning the detection off also turns the vocabulary highlight off.
@@ -2088,8 +2106,13 @@ function PageTextInfo:onTwoFingerSwipe(arg, ges)
         self:cycleFrontlight()
         return true
     end
-    -- Two fingers down and the other directions are not ours: false, so the gesture goes on to the next zone (the action
-    -- set in KOReader's gestures for it, "two_finger_swipe_south")
+    if direction == "south" then
+        -- Two fingers down: light and warmth off, always (it never turns them on)
+        self:turnOffLights()
+        return true
+    end
+    -- The other directions are not ours: false, so the gesture goes on to the next zone (the action
+    -- set in KOReader's gestures for them)
     return false
 end
 
