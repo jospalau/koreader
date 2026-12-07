@@ -3,8 +3,9 @@ Library session map
 The reading sessions of all the books (table wpm_stat_data of statistics.sqlite3), for the file manager.
 It is the library-wide companion of session_book_map.lua (which is about the book open in the reader).
 
-Seven views. Swipe left / right: next / previous view. The menu icon at the top left also goes to the
-next one: books -> calendar -> sessions -> months -> speed -> hours -> fonts.
+Seven views: books -> calendar -> sessions -> months -> speed -> hours -> fonts. Swipe left / right: next /
+previous view. The menu icon at the top left does not change the view: it shows, for a few seconds, what time
+the current view measures.
 
 Books
 - One entry per book, the most recently read first: title, how far you got (furthest reference page),
@@ -216,6 +217,12 @@ local function loadData()
                 legibility = tonumber(res[11][i]),
                 pct_end    = tonumber(res[12][i]),
             }
+            -- Time of a session = the time really read (read_secs: pages counted as read), as in the session map of a
+            -- book; the wall-clock time the plugin also saves (skipped pages and pauses included) stays in
+            -- wall_duration and is used where the session is placed on the clock or the calendar. Old rows
+            -- without read_secs keep the wall-clock one.
+            s.wall_duration = s.duration
+            if s.read_secs and s.read_secs > 0 then s.duration = s.read_secs end
             -- Pages read in the session (reference pages, both ends included), when known
             if s.ref_start and s.ref_end and s.ref_end >= s.ref_start then
                 s.pages = s.ref_end - s.ref_start + 1
@@ -246,7 +253,7 @@ local function loadData()
             accAdd(book, s)
             book.sessions = book.sessions + 1
             book.pages = book.pages + s.pages
-            book.last_time = s.start_time + s.duration
+            book.last_time = s.start_time + s.wall_duration
             -- How far you got: the reference page reached, or else the book progress saved (pct_end, in %)
             local pct
             if s.ref_end and s.ref_total and s.ref_total > 0 then
@@ -299,7 +306,7 @@ local function loadData()
     -- Time read per day (sessions split at midnight)
     data.day_secs = {} -- [midnight timestamp] = seconds
     for _, s in ipairs(data.sessions) do
-        local t, left = s.start_time, s.duration
+        local t, left = s.start_time, s.wall_duration
         while left > 0 do
             local day = midnight(t)
             local dt = os.date("*t", day)
@@ -1549,8 +1556,8 @@ local function loadDayData(data, day)
     local day_end = os.time{ year = dt.year, month = dt.month, day = dt.day + 1, hour = 0 }
     local rows = {}
     for _, s in ipairs(data.sessions) do -- oldest first
-        if s.start_time + s.duration > day and s.start_time < day_end then
-            table.insert(rows, { book = s.id_book, title = s.book.title, start = s.start_time, duration = s.duration })
+        if s.start_time + s.wall_duration > day and s.start_time < day_end then
+            table.insert(rows, { book = s.id_book, title = s.book.title, start = s.start_time, duration = s.wall_duration })
         end
     end
     return Common.summarizeDay(rows, day, day_end)
@@ -2041,6 +2048,18 @@ local VIEW_CLASSES = {
     fonts = LibraryFonts,
 }
 
+-- What each view measures, shown for a few seconds when the menu icon (top left) is tapped.
+-- The icon does not change the view (swipe left / right does).
+local VIEW_NOTES = {
+    books = "Books show reading time in recent sessions and clock time in older ones",
+    calendar = "Calendar shows clock time, from opening to closing the book",
+    sessions = "Sessions show reading time in recent sessions and clock time in older ones",
+    months = "Months show reading time in recent sessions and clock time in older ones",
+    speed = "Speed uses reading time in recent sessions and clock time in older ones",
+    hours = "Time of day is placed by clock hour, with reading time in recent sessions and clock time in older ones",
+    fonts = "Fonts show mostly clock time, because only recent sessions have reading time",
+}
+
 local nextIn = Common.nextIn
 
 local prevIn = Common.prevIn
@@ -2075,7 +2094,7 @@ function LibrarySessionMap:init()
         title = VIEW_TITLES.books,
         subtitle = "All books",
         left_icon = "appbar.menu",
-        left_icon_tap_callback = function() self:setView(nextIn(VIEWS, self.view_mode)) end,
+        left_icon_tap_callback = function() self:showViewNote() end,
         close_callback = function() self:onClose() end,
         show_parent = self,
     }
@@ -2115,6 +2134,14 @@ function LibrarySessionMap:refreshView()
         },
     }
     UIManager:setDirty(self, function() return "ui", self.dimen end)
+end
+
+function LibrarySessionMap:showViewNote()
+    if self.view_note then UIManager:close(self.view_note) end
+    local text = VIEW_NOTES[self.view_mode]
+    if not text then return end
+    self.view_note = InfoMessage:new{ text = text, timeout = 4 }
+    UIManager:show(self.view_note)
 end
 
 function LibrarySessionMap:setView(mode)

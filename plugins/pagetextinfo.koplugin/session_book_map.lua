@@ -33,7 +33,7 @@ Chapters (the grid, by chapter)
 - One row per chapter (parts and chapters): its title, pages read and time, one square per page with the tones
   of the grid, and the speed in that chapter (a session in two chapters is shared out by its pages).
 - Bold title: the chapter you are in. Tap on a square: the same card as in the grid.
-- Two fingers up / down: smaller / bigger rows (3 sizes; the smaller ones leave out pages and time).
+- Two fingers up / down, or pinch in / spread out: smaller / bigger rows (3 sizes; the smaller ones leave out pages and time).
 - Swipe up: next screen. It opens on the screen of the current position.
 
 Map (like the KOReader book map)
@@ -188,7 +188,7 @@ local function tocItemStableLabel(ui, item, offset)
             if not xp and item.page and ui.document.getPageXPointer then
                 xp = ui.document:getPageXPointer(item.page)
             end
-            if xp then label = tonumber(ui.pagemap:getXPointerPageLabel(xp, true)) end
+            if xp then label = tonumber((ui.pagemap:getXPointerPageLabel(xp, true))) end
         end)
     end
     if label then label = label + (offset or 0) end
@@ -206,7 +206,9 @@ local function refLabelOffset(ui)
         local stats = ui and ui.statistics
         if not (stats and stats.getCurrentRefPage and ui.pagemap) then return end
         local plugin_ref = tonumber(stats:getCurrentRefPage())
-        local label = tonumber(ui.pagemap:getCurrentPageLabel(true))
+        -- (getCurrentPageLabel returns label, idx, count: the extra parentheses keep only the label; without them
+        -- tonumber() took idx as the BASE, read the label wrongly and shifted every chapter by a large constant)
+        local label = tonumber((ui.pagemap:getCurrentPageLabel(true)))
         if plugin_ref and label then offset = plugin_ref - label end
     end)
     -- A difference of one page is not a different numbering: the screen shows the end of one stable page and
@@ -272,7 +274,7 @@ function TocCache.save(ui, fill, only_if_changed)
         if not nb_pages or nb_pages <= 0 then return end
         local items = {}
         local ref_total
-        pcall(function() ref_total = tonumber(ui.pagemap:getLastPageLabel(true)) end)
+        pcall(function() ref_total = tonumber((ui.pagemap:getLastPageLabel(true))) end)
         local offset = refLabelOffset(ui)
         for _, item in ipairs(ui.toc.toc or {}) do
             if item.page and item.depth then
@@ -2465,6 +2467,8 @@ function SessionBookMap:init()
             Swipe = { GestureRange:new{ ges = "swipe", range = range } },
             MultiSwipe = { GestureRange:new{ ges = "multiswipe", range = range } },
             TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = range } },
+            Pinch = { GestureRange:new{ ges = "pinch", range = range } },
+            Spread = { GestureRange:new{ ges = "spread", range = range } },
             Hold = { GestureRange:new{ ges = "hold", range = range } },
         }
     end
@@ -2754,7 +2758,7 @@ local ReadingStatsTable = (function()
             ["RANGE"] = "RANGE",
             ["Days Read"] = "Days read",
             ["reading in this session"] = "reading in this session",
-            ["Book total"] = "Book total",
+            ["Total session time"] = "Total session time",
             ["Actual reading total"] = "Actual reading",
             ["Visible period"] = "Visible period",
             ["Visible sessions"] = "Visible sessions",
@@ -3969,7 +3973,7 @@ local ReadingStatsTable = (function()
         -- the book in three numbers
         local book_row = statRow{
             { string.format("%dd", days_read), _("Days Read") },
-            { formatDurationCompact(total_book_time), _("Book total") },
+            { formatDurationCompact(total_book_time), _("Total session time") },
             { formatDurationCompact(actual_book_time), _("Actual reading total") },
         }
 
@@ -4470,7 +4474,7 @@ function SessionBookMap:prepareData()
         ref = tonumber(ref)
         if not ref then return nil end
         local now_total
-        pcall(function() now_total = tonumber(self.ui.pagemap:getLastPageLabel(true)) end)
+        pcall(function() now_total = tonumber((self.ui.pagemap:getLastPageLabel(true))) end)
         if now_total and now_total > 0 and now_total ~= ref_total then
             ref = math.floor((ref - 1) * ref_total / now_total) + 1
         end
@@ -4841,7 +4845,7 @@ function SessionBookMap:goToRefPage(ref)
     local ui = self.ui
     if not (ui and ui.document) then return end
     local now_total
-    pcall(function() now_total = tonumber(ui.pagemap:getLastPageLabel(true)) end)
+    pcall(function() now_total = tonumber((ui.pagemap:getLastPageLabel(true))) end)
     local label = ref
     if now_total and now_total > 0 and now_total ~= self.ref_total then
         label = math.floor((ref - 1) * now_total / self.ref_total) + 1
@@ -5218,6 +5222,25 @@ function SessionBookMap:onTwoFingerSwipe(_, ges)
     return true
 end
 
+-- Pinch in / spread out: smaller / bigger rows of the chapters, the same as two fingers up / down
+function SessionBookMap:onPinch()
+    if self.view_mode == "chapters" and self.view_widget and self.view_widget.zoom then
+        if self.view_widget:zoom(1) then
+            UIManager:setDirty(self, function() return "ui", self.dimen end)
+        end
+    end
+    return true
+end
+
+function SessionBookMap:onSpread()
+    if self.view_mode == "chapters" and self.view_widget and self.view_widget.zoom then
+        if self.view_widget:zoom(-1) then
+            UIManager:setDirty(self, function() return "ui", self.dimen end)
+        end
+    end
+    return true
+end
+
 -- Long press in the table: the typography window. In the book map: one more chapter level (after the deepest, none)
 function SessionBookMap:onHold()
     if self.view_mode == "table" then
@@ -5303,7 +5326,7 @@ local function snapshotSession(ui)
     end
     pcall(function() s.nb_pages = ui.document:getPageCount() end)
     -- Reference total of the reader now (it can differ from the one the saved sessions use)
-    pcall(function() s.now_ref_total = tonumber(ui.pagemap:getLastPageLabel(true)) end)
+    pcall(function() s.now_ref_total = tonumber((ui.pagemap:getLastPageLabel(true))) end)
     -- (the progress of the book, s.progress, is computed below with stable pages, once the reference
     -- total of the saved sessions is known)
 
@@ -5373,6 +5396,13 @@ local function snapshotSession(ui)
     end
     s.live_seconds = live_secs
     s.duration = db_secs + mem_secs + live_secs
+    -- The time the plugin will save as read_secs when this session is saved: its own counter, _total_read_time. It adds
+    -- the time of every page turn between min_sec and max_sec (max_sec when longer) but not the page on screen when the
+    -- book is opened or resumed (_skip_first_turn) nor the last one when it is closed. The sum above comes from
+    -- page_stat_data, which keeps those pages too, so it came out about a page longer than what ends up saved. The counter
+    -- is only reset when a session starts, not by insertDB(). Without it (another version of the plugin): the sum above.
+    local counted = tonumber(stats._total_read_time)
+    if counted then s.duration = counted end
 
     -- Stable pages of the session in progress, on the scale of the saved sessions (the same scale as
     -- ref_start / ref_end and pct_end = ref_end / ref_total): for the RANGE, TOTAL and ΔPROG of today.
