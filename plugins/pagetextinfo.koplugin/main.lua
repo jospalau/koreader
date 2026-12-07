@@ -2416,8 +2416,8 @@ function PageTextInfo:onSwipe(arg, ges)
         -- end
         -- UIManager:broadcastEvent(Event:new("BookshelfOpenMicroModules"))
         -- UIManager:broadcastEvent(Event:new("BookshelfOpenStartMenu"))
-        -- Bookshelf hero card (the session map stays on the tap bottom left, see onBottomTap)
-        self:showBookshelfHeroPopup()
+        -- Cover in a centered card (the session map stays on the tap bottom left, see onBottomTap)
+        self:showCoverCardPopup()
         return true
     end
     return false
@@ -6384,43 +6384,164 @@ function PageTextInfo.closeReadingMotive()
 end
 
 
--- The bookshelf hero card of the reload motive, shown on demand (east swipe) whatever the
--- "Show bookshelf hero as reload motive" setting says. Any tap, swipe or key closes it.
-function PageTextInfo:showBookshelfHeroPopup()
-    local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
-    local hero = buildBookshelfHero(
-        math.floor(screen_w * HERO_SETT.width_pct / 100),
-        math.floor(screen_h * HERO_SETT.height_pct / 100)
-    )
-    if not hero then
-        UIManager:show(Notification:new{ text = _("Bookshelf hero not available") })
+-- Part of the open book read today (0..1), as the ΔPROG of today in the sessions window: the saved sessions of
+-- today (stable pages when they have them, else pct_*) plus the session in progress.
+function PageTextInfo:getTodayProgress()
+    local stats = self.ui and self.ui.statistics
+    if not stats then return 0 end
+    local total = 0
+    if stats.id_curr_book then
+        local conn
+        pcall(function()
+            conn = SQ3.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
+            -- rowexec() returns no value at all for a NULL sum, hence the parentheses
+            local sum = (conn:rowexec(string.format([[
+                SELECT sum(CASE
+                    WHEN ref_start IS NOT NULL AND ref_end IS NOT NULL AND ref_total > 0
+                        THEN (ref_end - ref_start) * 1.0 / ref_total
+                    WHEN pct_start IS NOT NULL AND pct_end IS NOT NULL
+                        THEN (pct_end - pct_start) / 100.0
+                END)
+                FROM wpm_stat_data
+                WHERE id_book = %d
+                  AND date(start_time, 'unixepoch', 'localtime') = date('now', 'localtime');
+            ]], stats.id_curr_book)))
+            total = tonumber(sum) or 0
+        end)
+        if conn then pcall(conn.close, conn) end
+    end
+    -- the session in progress is not saved yet
+    pcall(function()
+        local start_ref = tonumber(stats._session_start_ref or stats._pending_start_ref)
+        local cur_ref = start_ref and tonumber((stats:getCurrentRefPage()))
+        local ref_total = start_ref and self.ui.pagemap and tonumber((self.ui.pagemap:getLastPageLabel(true)))
+        if cur_ref and ref_total and ref_total > 0 then
+            total = total + (cur_ref - start_ref) / ref_total
+        else
+            local start_pct = tonumber(stats._session_start_pct or stats._pending_start_pct)
+            local cur_pct = tonumber((stats:getCurrentProgress()))
+            if start_pct and cur_pct then total = total + (cur_pct - start_pct) / 100 end
+        end
+    end)
+    return total
+end
+
+-- East swipe: the cover of the open book centered, without frame, and under it (not over it) the page, the part of
+-- the book read and the part read today. Size: the "Centered card" one of BookLoadCover Plus
+-- (patches/2-bookloadcover.lua). Any tap, swipe or key closes it.
+function PageTextInfo:showCoverCardPopup()
+    local ok, cover_bb = pcall(function()
+        return require("apps/filemanager/filemanagerbookinfo"):getCoverImage(self.ui.document)
+    end)
+    if not (ok and cover_bb) then
+        UIManager:show(Notification:new{ text = _("No cover for this book") })
         return
     end
 
+    local ImageWidget = require("ui/widget/imagewidget")
     local GestureRange = require("ui/gesturerange")
+    local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
     local full = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
+
+    local percent = tonumber(G_reader_settings:readSetting("bookloadcover_card_size_percent")) or 70
+    percent = math.max(30, math.min(95, math.floor(percent))) / 100
+    local cfg = PageTextInfo.banner_cfg
+    local line_h = math.floor(screen_h * 0.07) -- height of the text under the cover
+    local box_h = line_h + 2 * cfg.line
+    local max_cover_w = math.floor(screen_w * percent)
+    -- cover and box under it must fit the screen together
+    local max_cover_h = math.min(math.floor(screen_h * percent), screen_h - box_h - 2 * Screen:scaleBySize(8))
+    local image = ImageWidget:new{
+        image = cover_bb,
+        image_disposable = true, -- the cover is ours: freed with the popup
+        scale_factor = math.min(max_cover_w / cover_bb:getWidth(), max_cover_h / cover_bb:getHeight()),
+        alpha = true,
+    }
+    local img = image:getSize()
+    local img_w, img_h = img.w, img.h
+
+    -- same font and color as the banner of the tap in the center
+    local candidates = {}
+    if self.getFaceName then
+        local ok_name, name = pcall(self.getFaceName, self)
+        if ok_name and name then candidates[#candidates + 1] = name end
+    end
+    pcall(function()
+        local family = self.ui.document._document:getFontFace()
+        if family then
+            candidates[#candidates + 1] = family:gsub("%s+", "") .. "-Regular"
+            candidates[#candidates + 1] = family
+        end
+    end)
+    local face_source = { font_candidates = candidates }
+    local color = PageTextInfo.overlayToColor(self:getOverlayColor())
+
+    -- stable pages when the reader uses them, else screen pages; the percentage always from the screen pages
+    local page, page_count = self.view.state.page, self.ui.document:getPageCount()
+    local page_label, last_label = page, page_count
+    pcall(function()
+        if self.ui.pagemap and self.ui.pagemap:wantsPageLabels() then
+            local cur = self.ui.pagemap:getCurrentPageLabel(true)
+            local last = self.ui.pagemap:getLastPageLabel(true)
+            if cur and last then page_label, last_label = cur, last end
+        end
+    end)
+    local page_text = string.format("Page %s of %s  ·  %d%% read  ·  %.1f%% today",
+        tostring(page_label), tostring(last_label), math.floor(page / page_count * 100),
+        self:getTodayProgress() * 100)
+
+    local box_w = img_w - 2 * cfg.line -- inside the border of the box
+    local max_text_w = math.floor(box_w * 0.95)
+    local max_text_h = math.floor(line_h * cfg.height_fill)
+    -- the biggest size at which the line fits the width of the cover and the height of the box
+    local size = cfg.font_size
+    while size > cfg.min_font_size do
+        local w = TextWidget:new{ text = page_text, face = SessionOverlay.getFace(face_source, size), padding = 0 }
+        local sz = w:getSize()
+        w:free()
+        if sz.w <= max_text_w and sz.h <= max_text_h then break end
+        size = size - 1
+    end
+
+    local box = FrameContainer:new{
+        background = Blitbuffer.COLOR_WHITE,
+        color = Blitbuffer.COLOR_BLACK,
+        bordersize = cfg.line,
+        margin = 0,
+        padding = 0,
+        CenterContainer:new{
+            dimen = Geom:new{ w = box_w, h = line_h },
+            TextWidget:new{
+                text = page_text,
+                face = SessionOverlay.getFace(face_source, size),
+                fgcolor = color,
+                padding = 0,
+                max_width = max_text_w,
+            },
+        },
+    }
+
+    -- no frame around the cover: this container only keeps the place of the whole on the screen (card.dimen),
+    -- for the refresh
+    local card = FrameContainer:new{
+        bordersize = 0,
+        margin = 0,
+        padding = 0,
+        VerticalGroup:new{
+            align = "center",
+            image,
+            box,
+        },
+    }
     local popup = InputContainer:new{
         dimen = full,
         CenterContainer:new{
             dimen = full:copy(),
-            FrameContainer:new{      -- hollow outer frame, as in the reload motive
-                color = Blitbuffer.COLOR_BLACK,
-                bordersize = Screen:scaleBySize(HERO_SETT.outer_border),
-                radius = Size.radius.window,
-                margin = 0,
-                padding = Screen:scaleBySize(HERO_SETT.outer_gap),
-                FrameContainer:new{
-                    background = HERO_SETT.background,
-                    color = Blitbuffer.COLOR_BLACK,
-                    bordersize = Screen:scaleBySize(HERO_SETT.border),
-                    radius = Size.radius.window,
-                    margin = 0,
-                    padding = Screen:scaleBySize(HERO_SETT.padding),
-                    hero,
-                },
-            },
+            card,
         },
     }
+    -- the cover is a gray image: dithered, and a flashing refresh of the card only, so nothing of the page stays in it
+    popup.dithered = true
     popup.ges_events = {
         TapClose = { GestureRange:new{ ges = "tap", range = full } },
         SwipeClose = { GestureRange:new{ ges = "swipe", range = full } },
@@ -6429,13 +6550,15 @@ function PageTextInfo:showBookshelfHeroPopup()
         popup.key_events = { AnyKeyPressed = { { Device.input.group.Any } } }
     end
     local function close()
-        UIManager:close(popup, "ui")
+        UIManager:close(popup, "flashui", card.dimen)
         return true
     end
     popup.onTapClose = close
     popup.onSwipeClose = close
     popup.onAnyKeyPressed = close
-    UIManager:show(popup, "ui")
+    UIManager:show(popup, function()
+        return "flashui", card.dimen, true
+    end)
 end
 
 -- ===== Función principal =====
