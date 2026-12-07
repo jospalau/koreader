@@ -1300,6 +1300,7 @@ local function loadSummaryData()
             local periods = {
                 { "today",     day_start, now },
                 { "yesterday", day_start - SECONDS_PER_DAY, day_start - 1 },
+                { "week",      week_start, now },
                 { "month",     month_start, now },
                 { "lmonth",    lmonth_start, month_start - 1 },
                 { "year",      year_start, now },
@@ -1349,9 +1350,10 @@ local function loadSummaryData()
                 if stored or not (snap and snap.start) then return 0 end
                 return math.max(0, math.min(now, to) - math.max(snap.start, from))
             end
-            out.unsaved_in = unsavedIn   -- also used for the week (below)
+            out.unsaved_in = unsavedIn
             out.today     = out.today     + unsavedIn(day_start, now)
             out.yesterday = out.yesterday + unsavedIn(day_start - SECONDS_PER_DAY, day_start - 1)
+            out.week      = out.week      + unsavedIn(week_start, now)
             out.month     = out.month     + unsavedIn(month_start, now)
             out.lmonth    = out.lmonth    + unsavedIn(lmonth_start, month_start - 1)
             out.year      = out.year      + unsavedIn(year_start, now)
@@ -1437,20 +1439,7 @@ local function loadSummaryData()
                 local row = stmt:bind(day_start):step()
                 out.page_secs  = tonumber(row[1]) or 0
                 out.page_count = tonumber(row[2]) or 0
-                stmt:clearbind():reset()
-                row = stmt:bind(week_start):step()
-                out.week = tonumber(row[1]) or 0
                 stmt:close()
-                -- The week comes from page_stat_data, which insertDB() fills even when the session is not valid.
-                -- Add the session in progress only if none of its pages is there (so it is never counted twice).
-                local snap = out.snap
-                if out.week and snap and snap.book and snap.start and not out.snap_stored then
-                    local q = conn:prepare("SELECT COUNT(*) FROM page_stat_data WHERE id_book = ? AND start_time >= ?")
-                    local ok_q3, r3 = pcall(function() return q:bind(snap.book, snap.start):step() end)
-                    local has_pages = ok_q3 and (tonumber(r3[1]) or 0) > 0
-                    q:close()
-                    if not has_pages then out.week = out.week + out.unsaved_in(week_start, now) end
-                end
             end)
             Perf.log("  loadSummaryData: page_stat_data", t_page)
 

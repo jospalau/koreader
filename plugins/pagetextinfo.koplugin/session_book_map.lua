@@ -1355,7 +1355,7 @@ local SessionHours = Widget:extend{
 }
 
 function SessionHours:init()
-    Common.hoursInit(self, self.parent.data.sessions)
+    Common.hoursInit(self, self.parent:sessionsWithCurrent())
 end
 
 -- The text under the hours chart
@@ -1384,7 +1384,17 @@ function SessionFonts:init()
     self.small_face = Font:getFace("smallinfofont", 12)
     self.text_h = TextWidget.getTextHeight("0", self.face)
     self.pad = Size.padding.large
-    self.rows, self.max_wpm = Common.byFont(self.parent.data.sessions, function(s) return s.last_page - s.first_page + 1 end)
+    -- Pages of a session as the table counts them: ref_pages (ref_end - ref_start), on the reference total in use. Not
+    -- last - first + 1: the page where a session stops is the one where the next starts, and it was counted twice
+    local ref_total = self.parent.ref_total
+    local function sessionPagesOf(s)
+        if s.ref_pages then
+            local scale = (s.ref_total and s.ref_total > 0 and ref_total) and ref_total / s.ref_total or 1
+            return s.ref_pages * scale
+        end
+        return math.max(0, (s.last_page or 0) - (s.first_page or 0))
+    end
+    self.rows, self.max_wpm = Common.byFont(self.parent:sessionsWithCurrent(), sessionPagesOf)
     self.row_h = math.floor(self.text_h * 2.6)
 end
 
@@ -1457,7 +1467,7 @@ function SessionFonts:paintTo(bb, x, y)
         cx = cx + bar_w + Size.padding.default
         paintText(bb, string.format("%d wpm", acc.wpm), face, cx, ry)
         -- Second line: time, pages, sessions, legibility
-        local details = string.format("%s · %d pages · %d %s", shortDuration(acc.secs), acc.pages,
+        local details = string.format("%s · %d pages · %d %s", shortDuration(acc.secs), math.floor(acc.pages + 0.5),
             acc.sessions, acc.sessions == 1 and "session" or "sessions")
         if acc.leg_n > 0 then
             details = details .. string.format(" · legibility %d", math.floor(acc.leg_sum / acc.leg_n + 0.5))
@@ -2760,6 +2770,7 @@ local ReadingStatsTable = (function()
             ["reading in this session"] = "reading in this session",
             ["Total session time"] = "Total session time",
             ["Actual reading total"] = "Actual reading",
+            ["Pages read"] = "Pages read",
             ["Visible period"] = "Visible period",
             ["Visible sessions"] = "Visible sessions",
             ["Daily avg"] = "Daily avg",
@@ -3886,6 +3897,7 @@ local ReadingStatsTable = (function()
             session_stats = session_stats,
             daily_stats = daily_stats,
             session_duration = session_duration,
+            session_pages = cur_pages, -- stable pages of the session in progress (nil without stable pages)
             actual_book_time = actual_book_time,
             days_read = days_read,
             book_title = getBookTitle(self.ui),
@@ -3971,10 +3983,17 @@ local ReadingStatsTable = (function()
         }
 
         -- the book in three numbers
+        -- stable pages read in all the sessions (ref_pages of each one, the session in progress included; the old sessions
+        -- that saved none are not counted)
+        local total_pages_read = 0
+        for _i, row in ipairs(session_stats) do
+            total_pages_read = total_pages_read + (row.pages or 0)
+        end
         local book_row = statRow{
             { string.format("%dd", days_read), _("Days Read") },
             { formatDurationCompact(total_book_time), _("Total session time") },
             { formatDurationCompact(actual_book_time), _("Actual reading total") },
+            { formatPages(total_pages_read), _("Pages read") },
         }
 
         local all_time = sumDuration(all_stats)
@@ -4011,9 +4030,11 @@ local ReadingStatsTable = (function()
             speed_row,
         }
 
+        local session_text = formatSeconds(session_duration)
+        if d.session_pages then session_text = session_text .. "  ·  " .. formatPages(d.session_pages) .. "pg" end
         local session_widget = HorizontalGroup:new{
             TextWidget:new{ text = _("This session") .. "  ", face = fonts.session, fgcolor = COLOR_MUTED },
-            TextWidget:new{ text = formatSeconds(session_duration), face = fonts.session_bold, fgcolor = COLOR_TEXT },
+            TextWidget:new{ text = session_text, face = fonts.session_bold, fgcolor = COLOR_TEXT },
         }
 
         local note_widget = TextWidget:new{
@@ -4555,6 +4576,47 @@ function SessionBookMap:prepareData()
     makeMonotonic(self.toc)
 end
 
+-- The session in progress as a row like the saved ones (time = what the plugin will save as read_secs), or nil when
+-- there is none. The views that add up the sessions (hours, fonts) use it so they count it as the others do
+function SessionBookMap:getCurrentSessionRow()
+    local sess = self.session
+    if not (sess and (self.nb_current or 0) > 0) then return nil end
+    local secs = sess.duration or 0
+    if secs <= 0 then return nil end
+    local first, last
+    for page in pairs(self.current_pages) do
+        if not first or page < first then first = page end
+        if not last or page > last then last = page end
+    end
+    local now = os.time()
+    local start = sess.start or now
+    local wpm = self.session_wpm or 0
+    return {
+        current = true,
+        start_time = start,
+        duration = secs,
+        wall_duration = math.max(secs, now - start),
+        wpm = wpm,
+        words = wpm > 0 and wpm * secs / 60 or nil,
+        read_secs = secs,
+        font_name = sess.font_name,
+        first_page = first,
+        last_page = last,
+        ref_total = self.ref_total,
+        -- as the plugin saves ref_pages: ref_end - ref_start (no +1)
+        ref_pages = (first and last) and (last - first) or 0,
+    }
+end
+
+-- The saved sessions plus the one in progress
+function SessionBookMap:sessionsWithCurrent()
+    local list = {}
+    for i, s in ipairs(self.data.sessions) do list[i] = s end
+    local cur = self:getCurrentSessionRow()
+    if cur then list[#list + 1] = cur end
+    return list
+end
+
 -- The tiles of the header: sessions, time, wpm, how much of the book is read, and the session in
 -- progress (or the pages left when there is none)
 function SessionBookMap:getSummaryTiles()
@@ -4585,7 +4647,9 @@ function SessionBookMap:getSummaryTiles()
         if self.session_wpm and self.session_wpm > 0 then
             label = string.format("now · %d wpm", self.session_wpm)
         end
-        table.insert(tiles, { string.format("%d p", self.nb_current), label })
+        -- pages as the table counts them (ref_end - ref_start): the squares of the session are one more than that,
+        -- the start page and the page where you are both count as squares
+        table.insert(tiles, { string.format("%d p", math.max(0, self.nb_current - 1)), label })
     else
         table.insert(tiles, { tostring(math.max(0, self.ref_total - self.cur_ref_page)), "pages left" })
     end
@@ -4988,7 +5052,7 @@ function PageDetailsDialog:init()
         local d = { "In progress" }
         local sess = map.session
         if sess and sess.duration and sess.duration > 0 then table.insert(d, formatDuration(sess.duration)) end
-        if map.nb_current > 0 then table.insert(d, string.format("%d pages so far", map.nb_current)) end
+        if map.nb_current > 0 then table.insert(d, string.format("%d pages so far", math.max(0, map.nb_current - 1))) end
         sessionBlock("Now · this session", map.session_wpm, table.concat(d, "  ·  "), true)
     end
     for i, s in ipairs(sessions) do
@@ -5395,6 +5459,12 @@ local function snapshotSession(ui)
         live_secs = math.min(max_sec, math.max(0, now - math.max(stats.page_start_time, from)))
     end
     s.live_seconds = live_secs
+    -- Font of the session in progress (the one the plugin saves when it has no better one): for the fonts view
+    pcall(function()
+        local doc = ui.rolling and ui.document and ui.document._document
+        local face = doc and doc:getFontFace()
+        if face and face ~= "" then s.font_name = tostring(face) end
+    end)
     s.duration = db_secs + mem_secs + live_secs
     -- The time the plugin will save as read_secs when this session is saved: its own counter, _total_read_time. It adds
     -- the time of every page turn between min_sec and max_sec (max_sec when longer) but not the page on screen when the

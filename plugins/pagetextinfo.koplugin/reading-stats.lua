@@ -147,19 +147,61 @@ function ReadingHoursWindow:init()
 				end
 			end
 		end
+
+		-- Session in progress: it is not in wpm_stat_data until it is saved, so its clock time is added here, as the
+		-- Today view does: from the start of the session (or the end of the last saved row of this book inside it)
+		-- until now. A session that crosses midnight is split between the two days.
+		local live_pieces = {}
+		if ok and self.live_start and self.live_start > 0 then
+			pcall(function()
+				local reader = ReaderUI.instance
+				local stats = reader and reader.statistics
+				local book = stats and tonumber(stats.id_curr_book)
+				local now = os.time()
+				local covered_until = self.live_start
+				local live_title = (stats and stats.data and stats.data.title) or ""
+				if book and book > 0 then
+					-- (the extra parentheses keep one value: rowexec() returns nothing when the result is NULL)
+					local last_end = tonumber((conn:rowexec(string.format(
+						"SELECT max(start_time + duration) FROM wpm_stat_data WHERE id_book = %d AND start_time + duration > %d;",
+						book, self.live_start))))
+					if last_end and last_end > covered_until then covered_until = last_end end
+					local t = (conn:rowexec(string.format("SELECT title FROM book WHERE id = %d;", book)))
+					if t and tostring(t) ~= "" then live_title = tostring(t) end
+				end
+				local left = now - covered_until
+				if left < 5 then return end
+				local t0 = covered_until
+				while left > 0 do
+					local d = os.date("*t", t0)
+					local to_midnight = seconds_in_day - (d.hour * 3600 + d.min * 60 + d.sec)
+					local chunk = math.min(left, math.max(1, to_midnight))
+					table.insert(live_pieces, { start = t0, dur = chunk, title = live_title })
+					t0, left = t0 + chunk, left - chunk
+				end
+			end)
+		end
 		conn:close()
 
 		if not ok then
 			return nil, "Failed to query statistics database"
 		end
 
-		if not pre_result or not pre_result.date or #pre_result.date == 0 then
+		if (not pre_result or not pre_result.date or #pre_result.date == 0) and #live_pieces == 0 then
 			return nil, "No reading over the last 30 days"
 		end
 
 		local lookup = {}
-		for i = 1, #pre_result.date do
-			lookup[tostring(pre_result.date[i])] = tonumber(pre_result.seconds[i])
+		if pre_result and pre_result.date then
+			for i = 1, #pre_result.date do
+				lookup[tostring(pre_result.date[i])] = tonumber(pre_result.seconds[i])
+			end
+		end
+		for _i, piece in ipairs(live_pieces) do
+			local d = os.date("%Y-%m-%d", piece.start)
+			lookup[d] = (lookup[d] or 0) + piece.dur
+			sessions_by_date[d] = sessions_by_date[d] or {}
+			table.insert(sessions_by_date[d], 1, { start = piece.start, dur = piece.dur, title = piece.title })
 		end
 
 		local required_dates = {}
@@ -498,13 +540,13 @@ function ReadingHoursWindow:onToggle()
 	local new_state = not self.show_all_days
 	G_reader_settings:saveSetting("reading_hours_show_all_days", new_state)
 	UIManager:close(self)
-	UIManager:show(ReadingHoursWindow:new(), "ui")
+	UIManager:show(ReadingHoursWindow:new({ live_start = self.live_start }), "ui")
 end
 
 function ReadingHoursWindow:onToggleSessions()
 	G_reader_settings:saveSetting("reading_hours_show_sessions", not self.show_sessions)
 	UIManager:close(self)
-	UIManager:show(ReadingHoursWindow:new(), "ui")
+	UIManager:show(ReadingHoursWindow:new({ live_start = self.live_start }), "ui")
 end
 
 function ReadingHoursWindow:onTapClose(arg, ges_ev)
@@ -529,10 +571,14 @@ function ReaderUI:onShowReadingHoursDaily()
     local util = require("util")
     local is_pdf = self.document and util.getFileNameSuffix(self.document.file) == "pdf"
     if is_pdf then return end
+	-- Start of the session in progress, taken BEFORE insertDB() (it puts start_current_period back to "now")
+	local topbar = self.view and self.view.topbar
+	local live_start = (topbar and topbar.start_session_time)
+		or (self.statistics and tonumber(self.statistics.start_current_period))
 	if self.statistics then
 		self.statistics:insertDB()
 	end
-	local widget = ReadingHoursWindow:new()
+	local widget = ReadingHoursWindow:new({ live_start = live_start })
 	UIManager:show(widget, "ui", widget.dimen)
 end
 
