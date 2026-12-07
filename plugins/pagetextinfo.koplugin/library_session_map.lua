@@ -170,6 +170,27 @@ local FINISHED_PROGRESS = 0.98
 
 -- ===== Data =====
 
+-- The session in progress (the book open in the reader, e.g. under Bookshelf), not saved yet: nil without one.
+-- It only counts where clock time per day is shown: calendar, month, day and heatmap.
+local function getLiveSession(data)
+    local ok, ui = pcall(function() return require("apps/reader/readerui").instance end)
+    if not ok or not ui or not ui.document then return nil end
+    local topbar = ui.view and ui.view.topbar
+    local stats = ui.statistics
+    local start = (topbar and topbar.start_session_time) or (stats and tonumber(stats.start_current_period))
+    local id_book = stats and tonumber(stats.id_curr_book)
+    if not start or start <= 0 or not id_book then return nil end
+    local book = data.books[id_book]
+    -- what is already saved is not counted twice
+    for _, s in ipairs(book and book.session_list or {}) do
+        start = math.max(start, s.start_time + s.wall_duration)
+    end
+    local duration = os.time() - start
+    if duration < 5 then return nil end
+    local title = (book and book.title) or (stats.data and stats.data.title) or ("Book " .. id_book)
+    return { id_book = id_book, title = title, start = start, duration = duration }
+end
+
 local function loadData()
     local db_location = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
     local data = { sessions = {}, books = {}, book_list = {} }
@@ -305,8 +326,12 @@ local function loadData()
     table.sort(data.book_list, function(a, b) return a.last_time > b.last_time end)
     -- Time read per day (sessions split at midnight)
     data.day_secs = {} -- [midnight timestamp] = seconds
-    for _, s in ipairs(data.sessions) do
-        local t, left = s.start_time, s.wall_duration
+    data.live = getLiveSession(data)
+    local spans = {}
+    for _, s in ipairs(data.sessions) do table.insert(spans, { s.start_time, s.wall_duration }) end
+    if data.live then table.insert(spans, { data.live.start, data.live.duration }) end
+    for _, span in ipairs(spans) do
+        local t, left = span[1], span[2]
         while left > 0 do
             local day = midnight(t)
             local dt = os.date("*t", day)
@@ -1538,8 +1563,8 @@ BookCard.onSwipeClose = BookCard.onClose
 -- Adapted from the Today view (buildTodayDayView, loadTodayData and TodayChart of top_reading_sessions): the total of
 -- the day and how many books, when it started and stopped, the longest reading and the best hour, a stacked chart with
 -- one bar per hour split in a segment per book (the rank number of each book is also in its badge in the list) and the
--- books of the day with their time. It is built here from the sessions already loaded (every book), so the session
--- in progress is not in it. A tap on the window switches between this look and the same day by hour (one row per hour
+-- books of the day with their time. It is built here from the sessions already loaded (every book), plus the session
+-- in progress. A tap on the window switches between this look and the same day by hour (one row per hour
 -- with reading, each stretch read drawn inside the hour), as in the Today view. Two fingers left / right (or a swipe
 -- left / right): previous / next day. A tap outside the window, a swipe up or down, a multiswipe or Back closes it.
 
@@ -1559,6 +1584,11 @@ local function loadDayData(data, day)
         if s.start_time + s.wall_duration > day and s.start_time < day_end then
             table.insert(rows, { book = s.id_book, title = s.book.title, start = s.start_time, duration = s.wall_duration })
         end
+    end
+    local live = data.live
+    if live and live.start + live.duration > day and live.start < day_end then
+        table.insert(rows, { book = live.id_book, title = live.title, start = live.start, duration = live.duration })
+        table.sort(rows, function(a, b) return a.start < b.start end)
     end
     return Common.summarizeDay(rows, day, day_end)
 end
