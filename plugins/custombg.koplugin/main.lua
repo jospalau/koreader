@@ -1605,9 +1605,11 @@ local SLEEP_ICON_NAME_KEY = "custombg_sleep_icon_name"   -- icon filename select
 local SLEEP_ICON_SIZE_KEY = "custombg_sleep_icon_size"   -- percentage of the screen's short side taken by the icon's longest side
 local SLEEP_ICON_BG_KEY = "custombg_sleep_icon_bg"       -- screen-off background: transparent / white / black
 
+-- Sleep icons live in <koreader>/settings/custombg/sleep/ (next to the backgrounds of settings/custombg/). Created when missing.
 function CustomBg:getSleepIconsFolder()
-    local folder = getBackgroundsFolder() .. "sleep/"
-    pcall(function() lfs.mkdir(folder) end)
+    local parent = getSettingsBackgroundsFolder()   -- settings/custombg/ (creates it)
+    local folder = parent .. "sleep/"
+    if not lfs.attributes(folder) then pcall(function() lfs.mkdir(folder) end) end
     return folder
 end
 
