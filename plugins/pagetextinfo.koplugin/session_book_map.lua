@@ -5472,7 +5472,17 @@ local function snapshotSession(ui)
     -- page_stat_data, which keeps those pages too, so it came out about a page longer than what ends up saved. The counter
     -- is only reset when a session starts, not by insertDB(). Without it (another version of the plugin): the sum above.
     local counted = tonumber(stats._total_read_time)
-    if counted then s.duration = counted end
+    if counted then
+        s.duration = counted
+        -- The counter only moves when a page is turned, so the time on the page shown now was missing and the figures did not
+        -- change between page turns. It is added as it will be counted when the page is turned: only if the plugin will count
+        -- that turn (not the first one after opening or resuming) and the page has been open for min_sec or more, with max_sec
+        -- as the most it counts. (The counter itself, and what is saved, are not changed.)
+        local min_sec = tonumber(stats.settings and stats.settings.min_sec) or 5
+        if live_secs >= min_sec and not stats._skip_first_turn and not ui.searching then
+            s.duration = counted + live_secs
+        end
+    end
 
     -- Stable pages of the session in progress, on the scale of the saved sessions (the same scale as
     -- ref_start / ref_end and pct_end = ref_end / ref_total): for the RANGE, TOTAL and ΔPROG of today.

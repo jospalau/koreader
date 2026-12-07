@@ -579,7 +579,7 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onMultiSwipe(nil, ges) end,
         },
         {
-            -- Two fingers swipe (up / down). Up: frontlight cycle. Down: double tap detection on / off.
+            -- Two fingers swipe. Up: frontlight cycle. Down: not ours, it goes through to KOReader's own gesture.
             id = "pagetextinfo_two_finger_swipe",
             ges = "two_finger_swipe",
             overrides = {
@@ -631,7 +631,7 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onBottomTap("right", ges) end,
         },
         {
-            -- Tap just above the bottom right corner, same size: session time and wpm overlay
+            -- Tap just above the bottom right corner, same size: double tap detection on / off (see onAboveBottomRightTap)
             id = "pagetextinfo_tap_above_bottom_right",
             ges = "tap",
             screen_zone = {
@@ -647,6 +647,25 @@ function PageTextInfo:initGesListener()
                 "readerconfigmenu_tap",
             },
             handler = function() return self:onAboveBottomRightTap() end,
+        },
+        {
+            -- Tap just above the bottom left corner, same size (mirror of the one on the right): double tap detection
+            -- on / off (see onAboveBottomLeftTap)
+            id = "pagetextinfo_tap_above_bottom_left",
+            ges = "tap",
+            screen_zone = {
+                ratio_x = 0, ratio_y = 1 - 2 * PageTextInfo.bottom_tap_zone.ratio_h,
+                ratio_w = PageTextInfo.bottom_tap_zone.ratio_w, ratio_h = PageTextInfo.bottom_tap_zone.ratio_h,
+            },
+            overrides = {
+                "pagetextinfo_tap",
+                "tap_backward",
+                "tap_forward",
+                "tap_left_bottom_corner",
+                "readerfooter_tap",
+                "readerconfigmenu_tap",
+            },
+            handler = function() return self:onAboveBottomLeftTap() end,
         },
         {
             -- Tap in a vertical strip in the middle of the screen (30% of its width, not the top and bottom bands, where
@@ -1464,6 +1483,147 @@ function PageTextInfo:showSessionOverlay(texts, strike_icon, with_today)
     UIManager:scheduleIn(self:getOverlayHold(), function() fadeStep(1) end)
 end
 
+-- ===== Session banner: the message of the tap in the center =====
+-- A strip anchored to the top of the screen, as wide as the screen and a fraction of its height (a banner), with the
+-- clock, the time read today, the session time and the wpm side by side. White background and a line under it, so it
+-- reads over any page. It takes no events (the page below keeps working) and goes away after the same time as the big
+-- texts (hold + fade steps). Everything to tune is in this table.
+PageTextInfo.banner_cfg = {
+    height_ratio = 0.10,   -- height of the banner (ratio of the screen height); 0.10 = a tenth
+    font_size = 60,        -- biggest size (points); it is reduced until every text fits its column and the banner
+    min_font_size = 12,
+    col_ratio = 0.92,      -- max width of a text (ratio of its column)
+    height_fill = 0.62,    -- max height of a text (ratio of the banner height)
+    line = 2,              -- px of the line under the banner
+}
+
+local SessionBanner = WidgetContainer:extend{
+    name = "pagetextinfo_session_banner",
+    toast = true, -- painted over everything and it does not take the events (the page below keeps working)
+}
+
+-- Same face lookup as the big texts (font of the document, else the fallback font)
+SessionBanner.getFace = SessionOverlay.getFace
+
+function SessionBanner:init()
+    local cfg = PageTextInfo.banner_cfg
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local bh = math.max(1, math.floor(sh * cfg.height_ratio))
+    local border = math.min(cfg.line, bh - 1)
+    local n = math.max(1, #self.texts)
+    local col_w = math.floor(sw / n)
+    local max_w = math.floor(col_w * cfg.col_ratio)
+    local max_h = math.floor((bh - border) * cfg.height_fill)
+    local color = PageTextInfo.overlayToColor(self.text_color or PageTextInfo.session_overlay_cfg.color)
+
+    -- one size for every text: the biggest at which all of them fit their column and the height of the banner
+    local size = cfg.font_size
+    while size > cfg.min_font_size do
+        local fits = true
+        for _i, text in ipairs(self.texts) do
+            local w = TextWidget:new{ text = text, face = self:getFace(size), fgcolor = color, padding = 0 }
+            local sz = w:getSize()
+            w:free()
+            if sz.w > max_w or sz.h > max_h then fits = false; break end
+        end
+        if fits then break end
+        size = size - 2
+    end
+
+    self.widgets, self.positions = {}, {}
+    for i, text in ipairs(self.texts) do
+        -- max_width: at the smallest size a long text is cut with "…" instead of leaving its column
+        local w = TextWidget:new{ text = text, face = self:getFace(size), fgcolor = color, padding = 0, max_width = max_w }
+        local sz = w:getSize()
+        self.widgets[i] = w
+        self.positions[i] = {
+            x = (i - 1) * col_w + math.floor((col_w - sz.w) / 2),
+            y = math.floor((bh - border - sz.h) / 2),
+        }
+    end
+    self.color = color
+    self.banner_h, self.border, self.n_cols, self.col_w = bh, border, n, col_w
+    self.dimen = Geom:new{ x = 0, y = 0, w = sw, h = bh }
+end
+
+function SessionBanner:paintTo(bb, x, y)
+    local sw = Screen:getWidth()
+    bb:paintRect(0, 0, sw, self.banner_h, Blitbuffer.COLOR_WHITE)
+    bb:paintRect(0, self.banner_h - self.border, sw, self.border, Blitbuffer.COLOR_BLACK)
+    for i, w in ipairs(self.widgets) do
+        w:paintTo(bb, self.positions[i].x, self.positions[i].y)
+    end
+end
+
+function SessionBanner:handleEvent(event)
+    -- it takes no events (the page below keeps working), only frees its texts when it is closed
+    if event and event.handler == "onCloseWidget" then self:onCloseWidget() end
+    return false
+end
+
+function SessionBanner:onCloseWidget()
+    for _i, w in ipairs(self.widgets or {}) do w:free() end
+end
+
+function PageTextInfo:closeSessionBanner()
+    self.session_banner_token = (self.session_banner_token or 0) + 1 -- cancels the pending close
+    local banner = self.session_banner
+    self.session_banner = nil
+    if banner then
+        UIManager:close(banner, PageTextInfo.session_overlay_kindle and "partial" or "ui", banner.dimen)
+    end
+end
+
+-- Clock, time read today, session time and wpm in a banner at the top of the screen
+function PageTextInfo:showSessionBanner()
+    local cfg = PageTextInfo.session_overlay_cfg
+    self:closeSessionOverlay()
+    self:closeSessionBanner()
+
+    local topbar = self.view and self.view.topbar
+    local stats = self.ui and self.ui.statistics
+    local start = (topbar and topbar.start_session_time) or (stats and tonumber(stats.start_current_period))
+    local secs = start and (os.time() - start) or 0
+    local texts = {
+        os.date("%H:%M"),
+        string.format("%s today", formatSessionTime(self:getTodayClockSeconds())),
+        formatSessionTime(secs),
+        string.format("%d wpm", self:getSessionWpm()),
+    }
+
+    -- font of the document, as in showSessionOverlay
+    local candidates = {}
+    if self.getFaceName then
+        local ok, name = pcall(self.getFaceName, self)
+        if ok and name then candidates[#candidates + 1] = name end
+    end
+    pcall(function()
+        local family = self.ui.document._document:getFontFace()
+        if family then
+            candidates[#candidates + 1] = family:gsub("%s+", "") .. "-Regular"
+            candidates[#candidates + 1] = family
+        end
+    end)
+
+    local banner = SessionBanner:new{
+        font_candidates = candidates,
+        texts = texts,
+        text_color = self:getOverlayColor(),
+        -- same reason as the big texts: UIManager:show() would switch the double tap off
+        disable_double_tap = self:isDoubleTapDisabled(),
+    }
+    self.session_banner = banner
+    local token = self.session_banner_token
+    UIManager:show(banner, PageTextInfo.session_overlay_kindle and "partial" or "ui", banner.dimen)
+
+    -- gone after the same time as the big texts: seconds fully visible + the fade steps
+    local fade_colors = self:getOverlayFadeColors(self:getOverlayColor())
+    UIManager:scheduleIn(self:getOverlayHold() + #fade_colors * cfg.fade_interval, function()
+        if self.session_banner_token ~= token or self.session_banner ~= banner then return end
+        self:closeSessionBanner()
+    end)
+end
+
 -- Taps in the bottom corners. Left: session map (session_book_map.lua), first view: Reading History Popup Table Plus.
 -- Right: opens the top reading sessions.
 function PageTextInfo:onBottomTap(side, ges)
@@ -1477,7 +1637,7 @@ function PageTextInfo:onBottomTap(side, ges)
     return true
 end
 
--- Toggles the double tap detection (from vocabulary mode: double tap ON, vocabulary off). Two fingers down.
+-- Toggles the double tap detection (from vocabulary mode: double tap ON, vocabulary off). Tap above the bottom right or left corner.
 function PageTextInfo:toggleDoubleTapDetection()
     if not self.initialized then return false end
     -- In vocabulary mode the double tap is already on: the tap leaves the vocabulary and keeps the double tap ON
@@ -1501,17 +1661,23 @@ function PageTextInfo:toggleDoubleTapDetection()
     return true
 end
 
--- Session time (top half) and wpm (bottom half) over the page, fading out after a moment
+-- Tap just above the bottom right corner: double tap detection on / off (what two fingers down used to do; two fingers
+-- down now goes through to the gesture of KOReader, see onTwoFingerSwipe)
 function PageTextInfo:onAboveBottomRightTap()
     if not self.initialized then return false end
-    self:showSessionOverlay()
-    return true
+    return self:toggleDoubleTapDetection()
 end
 
--- Tap in the middle strip of the screen: clock, time read today, session time and wpm, over the page
+-- Tap just above the bottom left corner: the same as the one on the right, double tap detection on / off
+function PageTextInfo:onAboveBottomLeftTap()
+    if not self.initialized then return false end
+    return self:toggleDoubleTapDetection()
+end
+
+-- Tap in the middle strip of the screen: clock, time read today, session time and wpm, in a banner at the top
 function PageTextInfo:onCenterTap()
     if not self.initialized then return false end
-    self:showSessionOverlay(nil, nil, true)
+    self:showSessionBanner()
     return true
 end
 
@@ -1921,11 +2087,9 @@ function PageTextInfo:onTwoFingerSwipe(arg, ges)
         -- Two fingers up: cycle the frontlight through the levels of the device (see frontlight_cycle_by_device)
         self:cycleFrontlight()
         return true
-    elseif direction == "south" then
-        -- Two fingers down: double tap detection on / off
-        return self:toggleDoubleTapDetection()
     end
-    -- Other directions are not ours
+    -- Two fingers down and the other directions are not ours: false, so the gesture goes on to the next zone (the action
+    -- set in KOReader's gestures for it, "two_finger_swipe_south")
     return false
 end
 
