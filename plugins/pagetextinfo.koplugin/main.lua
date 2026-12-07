@@ -679,7 +679,12 @@ function PageTextInfo:initGesListener()
                 "double_tap_left_side",
                 "double_tap_bottom_left_corner",
             },
-            handler = function(ges) return self:onBottomDoubleTap("left", ges) end,
+            -- Disabled: it returns false, so the double tap goes on to the next handler (the normal double tap).
+            -- Set PageTextInfo.bottom_double_tap_enabled = true to have it back.
+            handler = function(ges)
+                if not PageTextInfo.bottom_double_tap_enabled then return false end
+                return self:onBottomDoubleTap("left", ges)
+            end,
         },
         {
             -- Double tap in the bottom right corner: background (picture) on / off (see onBottomDoubleTap)
@@ -694,7 +699,12 @@ function PageTextInfo:initGesListener()
                 "double_tap_right_side",
                 "double_tap_bottom_right_corner",
             },
-            handler = function(ges) return self:onBottomDoubleTap("right", ges) end,
+            -- Disabled: it returns false, so the double tap goes on to the next handler (the normal double tap).
+            -- Set PageTextInfo.bottom_double_tap_enabled = true to have it back.
+            handler = function(ges)
+                if not PageTextInfo.bottom_double_tap_enabled then return false end
+                return self:onBottomDoubleTap("right", ges)
+            end,
         },
         {
             -- Tap in the bottom center (same zone as the stock footer / bookends): see onBottomCenterTap
