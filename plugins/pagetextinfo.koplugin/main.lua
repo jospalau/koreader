@@ -3517,14 +3517,13 @@ function PageTextInfo:showMonkeyPatches()
 end
 
 -- ===== Dogear icon picker =====
--- Returns the sub menu with every dogear-*.png / dogear-*.svg found in <koreader>/resources/icons and
--- <koreader>/icons. Picking one stores its file name in G_reader_settings "custom_dogear_icon" and rebuilds the live dogear
+-- Returns the sub menu with every dogear-*.png / dogear-*.svg found in <koreader>/settings/dogears (the only folder the
+-- custom dogear patch reads the icons from). Picking one stores its file name in G_reader_settings "custom_dogear_icon" and rebuilds the live dogear
 -- (the custom dogear patch, 2-custom-dogear.lua, provides ReaderDogear:reloadCustomIcon()).
 function PageTextInfo:getDogearIconMenu()
     local lfs = require("libs/libkoreader-lfs")
-    local base = DataStorage:getDataDir()
     local found, seen = {}, {}
-    for __, dir in ipairs({ base .. "/resources/icons", base .. "/icons" }) do
+    for __, dir in ipairs({ DataStorage:getSettingsDir() .. "/dogears" }) do
         local ok, iter, dir_obj = pcall(lfs.dir, dir)
         if ok and iter then
             for entry in iter, dir_obj do
@@ -3566,7 +3565,7 @@ function PageTextInfo:getDogearIconMenu()
     end
     if #items == 0 then
         table.insert(items, {
-            text = _("No dogear-*.png found in koreader/resources/icons"),
+            text = _("No dogear-*.png found in koreader/settings/dogears"),
             enabled = false,
         })
     end
@@ -4134,7 +4133,7 @@ This is to be active only if the option flash buttons and menu items or the opti
                     end,
                 },
                 {
-                    -- Lists every dogear-*.png / .svg found in resources/icons and icons (rescanned each time the menu opens).
+                    -- Lists every dogear-*.png / .svg found in settings/dogears (rescanned each time the menu opens).
                     -- The choice is stored in G_reader_settings "custom_dogear_icon" and read by the custom dogear patch.
                     text_func = function()
                         local sel = G_reader_settings:readSetting("custom_dogear_icon")

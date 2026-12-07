@@ -11,9 +11,9 @@
 --
 -- Because nothing is changed in readerview.lua any more, you can undo your edit of that file.
 --
--- Where to put the icon (first match wins):
---   <koreader>/resources/icons/dogear-custom.png   (or .svg)
---   <koreader>/icons/dogear-custom.png             (or .svg)
+-- Where to put the icons: ONLY in <koreader>/settings/dogears/
+--   <koreader>/settings/dogears/dogear-custom.png   (or .svg)  = default icon
+--   plus any other dogear-*.png / .svg you want to pick from the Page text info menu.
 -- If no icon is found the stock one is used.
 
 local BD = require("ui/bidi")
@@ -52,13 +52,11 @@ local function findIcon()
     end
     for _, name in ipairs(ICON_NAMES) do names[#names + 1] = name end
 
-    local base = DataStorage:getDataDir()
+    local dir = DataStorage:getSettingsDir() .. "/dogears/"
     for _, name in ipairs(names) do
-        for _, dir in ipairs({ base .. "/resources/icons/", base .. "/icons/" }) do
-            local path = dir .. name
-            if lfs.attributes(path, "mode") == "file" then
-                return path
-            end
+        local path = dir .. name
+        if lfs.attributes(path, "mode") == "file" then
+            return path
         end
     end
 end
