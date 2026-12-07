@@ -1142,11 +1142,12 @@ function ReaderStatistics:checkNewDay()
         self._session_start_pct = nil
         self._pending_start_pct = nil
         self._ref_mode = nil
-        -- The page on screen was opened before midnight: its words must not be counted against only the time since
-        -- then, in the new session (same as after a resume or a reload, see onPageUpdate). Without this, right after
-        -- midnight PageTextInfo:getSessionWpm() counted that page live (its time started the day before) and the wpm
-        -- of the new session was not 0, and the first page turn put that page into the new session.
-        self._skip_first_turn = true
+        -- The new session starts now, as when a book is opened: the page on screen counts in it, with its timer
+        -- starting now (so the time before midnight is not counted, neither here nor in the live wpm).
+        self._skip_first_turn = nil
+        local page_data = self.page_stat[self.curr_page]
+        local tuple = page_data and page_data[#page_data]
+        if tuple and tuple[2] == 0 then tuple[1] = now_ts end
         return true
     end
     return false
@@ -3746,7 +3747,7 @@ function ReaderStatistics:onResume()
         -- Now: P0 is turned to and bookmarked before suspending, and read after the resume (it is almost never read
         --   before). Its timer starts now (resetVolatileStats above), so at the first page turn its words, time and
         --   page are counted in the new session, and the session starts on P0, where the previous one ended.
-        -- A reload and a new day still skip the first page turn: there the page on screen may be partly read.
+        -- A reload still skips the first page turn: there the page on screen may be partly read.
         -- self._skip_first_turn = true
         self._prev_ref = self:getCurrentRefPage()
         self._prev_pct, self._prev_page = self:getCurrentProgress()
