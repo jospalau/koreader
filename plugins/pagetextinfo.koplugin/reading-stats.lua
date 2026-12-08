@@ -309,8 +309,9 @@ function ReadingHoursWindow:init()
 		local scrollbar_width = ScrollableContainer:getScrollbarWidth()
 		local content_width = w_width - scrollbar_width
 		local gap = SPACE.xl
-		local day_h = math.max(Screen:scaleBySize(34), textHeight(FONT_TEXT) + SPACE.m)
-		local session_h = math.max(Screen:scaleBySize(22), textHeight(FONT_CAPTION) + SPACE.s)
+		-- Days and sessions are rows of the same height, and the scroll shows a whole number of them: no row is ever
+		-- cut and no gap is left at the bottom
+		local row_h = math.max(Screen:scaleBySize(28), textHeight(FONT_TEXT) + SPACE.m)
 
 		local today = os.date("%Y-%m-%d")
 		local days, date_w, dur_w = {}, 0, 0
@@ -349,13 +350,10 @@ function ReadingHoursWindow:init()
 		local rows = VerticalGroup:new({ align = "left" })
 		for i, day in ipairs(days) do
 			local is_today = (day.date == today)
-			if i > 1 then
-				table.insert(rows, LineWidget:new({
-					background = look.track,
-					dimen = Geom:new({ w = content_width, h = Size.line.thin }),
-				}))
-			end
-			table.insert(rows, HorizontalGroup:new({
+			-- the separator line takes its place inside the row of the day, not between rows
+			local line_h = i > 1 and Size.line.thin or 0
+			local day_h = row_h - line_h
+			local day_row = HorizontalGroup:new({
 				align = "center",
 				cell(LeftContainer, date_w, day_h,
 					text(day.label, FONT_TEXT, is_today and look.text or look.muted, true)),
@@ -370,7 +368,19 @@ function ReadingHoursWindow:init()
 				HorizontalSpan:new({ width = gap }),
 				cell(RightContainer, dur_w, day_h,
 					text(day.time, FONT_TEXT, day.seconds > 0 and look.text or look.muted, true)),
-			}))
+			})
+			if line_h > 0 then
+				table.insert(rows, VerticalGroup:new({
+					align = "left",
+					LineWidget:new({
+						background = look.track,
+						dimen = Geom:new({ w = content_width, h = line_h }),
+					}),
+					day_row,
+				}))
+			else
+				table.insert(rows, day_row)
+			end
 
 			if self.show_sessions then
 				local sessions = sessions_by_date[day.date] or {}
@@ -378,19 +388,18 @@ function ReadingHoursWindow:init()
 					local range = os.date("%H:%M", s.start) .. " - " .. os.date("%H:%M", s.start + s.dur)
 					local srow = HorizontalGroup:new({
 						align = "center",
-						cell(LeftContainer, range_w, session_h, text(range, FONT_CAPTION, look.muted)),
+						cell(LeftContainer, range_w, row_h, text(range, FONT_CAPTION, look.muted)),
 						HorizontalSpan:new({ width = gap }),
-						cell(RightContainer, sdur_w, session_h,
+						cell(RightContainer, sdur_w, row_h,
 							text(secsToTimestring(s.dur), FONT_CAPTION, look.text, false, sdur_w)),
 					})
 					if title_w > Screen:scaleBySize(30) then
 						table.insert(srow, HorizontalSpan:new({ width = gap }))
-						table.insert(srow, cell(LeftContainer, title_w, session_h,
+						table.insert(srow, cell(LeftContainer, title_w, row_h,
 							text(s.title, FONT_CAPTION, look.muted, false, title_w)))
 					end
 					table.insert(rows, srow)
 				end
-				if #sessions > 0 then table.insert(rows, VerticalSpan:new({ width = SPACE.m })) end
 			end
 		end
 
@@ -455,14 +464,17 @@ function ReadingHoursWindow:init()
 		})
 
 		-- Fixed height: it does not depend on whether the sessions are shown
-		local full_h = #days * (day_h + Size.line.thin) + total_sessions * session_h
-		local max_h = math.min(12 * day_h, math.floor(screen_height * 0.6))
+		local visible_rows = math.floor(math.min(12 * row_h, screen_height * 0.6) / row_h)
+		local scroll_h = math.min(#days + total_sessions, visible_rows) * row_h
 		local scrollable = ScrollableContainer:new({
 			dimen = Geom:new({
 				w = w_width,
-				h = math.min(full_h, max_h),
+				h = scroll_h,
 			}),
 			show_parent = self,
+			-- a swipe moves exactly what is shown, so it always lands on a row. A drag would scroll freely
+			swipe_full_view = true,
+			ignore_events = { "pan", "pan_release", "hold", "hold_pan", "hold_release" },
 			rows,
 		})
 
