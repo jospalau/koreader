@@ -1828,8 +1828,7 @@ function PageTextInfo:cycleCustomBgPicture()
     local current = mode or (custombg:getCurrentDocBg() and "image") or nil
     local picture_off = self:isCustomBgPictureOff(custombg)
     if picture_off then current = nil end
-    local had_frame = self.settings:isTrue("cover_frame")
-    if picture_off and had_frame then current = "frame" end
+    if picture_off and self.settings:isTrue("cover_frame") then current = "frame" end
     self.settings:saveSetting("cover_frame", false) -- set again below if the frame is the next step
 
     -- applyBackground / setBottomMode repaint by themselves; mute it so there is one repaint at the end
@@ -1892,20 +1891,17 @@ function PageTextInfo:cycleCustomBgPicture()
     else
         UIManager:setDirty(self.view.dialog, "ui")
     end
-    -- A flashing refresh when the frame appears or goes away, so no ghost of the cover is left
-    if had_frame or self.settings:isTrue("cover_frame") then
-        UIManager:setDirty(self.view.dialog, "full")
-    end
+    self:syncCoverFrameRefresh()
     return true
 end
 
 -- ===== Cover frame: the cover of the book as background, cut out as a frame around the text =====
--- The cover fills the whole screen (not deformed, what does not fit is cut) and only the part that falls on the
--- page margins is painted, so the text is never covered: wider margins = wider frame. Painted only with the top
--- bar "hidden", before the corner mark and the light / margins indicator (see installTopBarHiddenPaint).
+-- The cover is stretched to the whole screen (so its real edges are the ones shown) and only the part that falls on
+-- the page margins is painted, so the text is never covered: wider margins = wider frame. Painted only with the top
+-- bar "hidden", together with the page (see installCoverFramePaint).
 PageTextInfo.cover_frame_gap = 3 -- white space between the frame and the text (dp)
 
--- The cover already scaled to fill the screen, or nil. Kept until the book or the screen size changes
+-- The cover already stretched to the screen size, or nil. Kept until the book or the screen size changes
 function PageTextInfo:getCoverFrameImage()
     local doc = self.ui and self.ui.document
     if not doc then return nil end
@@ -1919,11 +1915,7 @@ function PageTextInfo:getCoverFrameImage()
     local ok, err = pcall(function()
         local cover = require("apps/filemanager/filemanagerbookinfo"):getCoverImage(doc)
         if not cover then return end
-        local w, h = cover:getWidth(), cover:getHeight()
-        local scale = math.max(sw / w, sh / h)
-        local nw, nh = math.max(sw, math.ceil(w * scale)), math.max(sh, math.ceil(h * scale))
-        c.bb = require("ui/renderimage"):scaleBlitBuffer(cover, nw, nh, true)
-        c.ox, c.oy = math.floor((nw - sw) / 2), math.floor((nh - sh) / 2)
+        c.bb = require("ui/renderimage"):scaleBlitBuffer(cover, sw, sh, true)
     end)
     if not ok then logger.warn("pagetextinfo: cover frame image failed:", err) end
     return c.bb and c or nil
@@ -1971,6 +1963,58 @@ function PageTextInfo:paintIndicatorHalo(topbar, bb, x, y)
     if not ok then logger.warn("pagetextinfo: indicator outline failed:", err) end
 end
 
+function PageTextInfo:isCoverFrameShowing()
+    local ui = self.ui
+    if not (ui and ui.document and ui.rolling and self.settings:isTrue("cover_frame")) then return false end
+    if ui.bookends and ui.bookends.enabled then return false end
+    if ui.custombg and not self:isCustomBgPictureOff(ui.custombg) then return false end
+    return self:getTopBarMode() == "hidden"
+end
+
+-- Same refresh as with a custombg background: while the frame is showing, custombg also turns the page turn refresh
+-- into a non flashing one (its "No-flash page turns" option; the periodic full refresh is kept). Without this the
+-- cover flickered on every page, as custombg only does it for its own pictures. Wrapped on this custombg instance only
+function PageTextInfo:syncCoverFrameRefresh()
+    local custombg = self.ui and self.ui.custombg
+    if not (custombg and custombg._wantsNoFlash and custombg._syncNoFlash and custombg.isNoFlashEnabled) then return end
+    if not rawget(custombg, "_pti_cover_noflash") then
+        custombg._pti_cover_noflash = true
+        local orig = custombg._wantsNoFlash
+        local pti = self
+        custombg._wantsNoFlash = function(cb, ...)
+            if orig(cb, ...) then return true end
+            return cb:isNoFlashEnabled() and pti:isCoverFrameShowing()
+        end
+    end
+    local ok, err = pcall(custombg._syncNoFlash, custombg)
+    if not ok then logger.warn("pagetextinfo: cover frame refresh setup failed:", err) end
+end
+
+-- The frame is painted as part of the page, like a background: right after the text of the page is drawn and before
+-- everything else (highlights, dogear, footer, top bar marks). Wrapped on this ReaderView instance only
+function PageTextInfo:installCoverFramePaint()
+    local view = self.view
+    if not view or rawget(view, "_pti_cover_frame") then return end
+    view._pti_cover_frame = true
+    local pti = self
+    for __, name in ipairs({ "drawPageView", "drawScrollView" }) do
+        local orig = view[name]
+        if orig then
+            view[name] = function(v, bb, x, y, ...)
+                orig(v, bb, x, y, ...)
+                pti._cover_framed = false
+                if pti:getTopBarMode() ~= "hidden" then return end
+                local ok, framed = pcall(pti.paintCoverFrame, pti, bb, x, y)
+                if ok then
+                    pti._cover_framed = framed
+                else
+                    logger.warn("pagetextinfo: cover frame failed:", framed)
+                end
+            end
+        end
+    end
+end
+
 -- Returns true if something was painted
 function PageTextInfo:paintCoverFrame(bb, x, y)
     if not (self.ui and self.ui.rolling and self.settings:isTrue("cover_frame")) then return false end
@@ -1998,7 +2042,7 @@ function PageTextInfo:paintCoverFrame(bb, x, y)
 
     local function piece(px, py, w, h)
         if w <= 0 or h <= 0 then return end
-        bb:blitFrom(img.bb, x + px, y + py, img.ox + px, img.oy + py, w, h)
+        bb:blitFrom(img.bb, x + px, y + py, px, py, w, h)
         if Screen.night_mode then bb:invertRect(x + px, y + py, w, h) end -- the cover keeps its colors
     end
     piece(0, 0, sw, top)
@@ -2029,7 +2073,7 @@ function PageTextInfo:onBottomCenterTap(ges)
         -- no custombg plugin: the tap just switches the cover frame on / off
         self.settings:saveSetting("cover_frame", not self.settings:isTrue("cover_frame"))
         self.settings:flush()
-        UIManager:setDirty(self.view.dialog, "full")
+        UIManager:setDirty(self.view.dialog, "ui")
     end
     return true
 end
@@ -2080,6 +2124,8 @@ end
 -- daily time left bottom left, chapter pages left and the corner mark). In the hidden mode that function
 -- paints only the corner mark (vocabulary highlight / double tap off). Wrapped on this topbar instance only, so topbar.lua is not changed.
 function PageTextInfo:installTopBarHiddenPaint()
+    self:installCoverFramePaint()
+    self:syncCoverFrameRefresh()
     local topbar = self.view and self.view.topbar
     if not topbar or topbar._pagetextinfo_hidden_paint then return end
     local pti = self
@@ -2089,11 +2135,7 @@ function PageTextInfo:installTopBarHiddenPaint()
     -- In the hidden mode only the corner mark is painted (striped triangle: vocabulary highlight, solid triangle:
     -- double tap off, nothing: normal), at the same place as the first block of TopBar:paintToDisabled.
     local function paintCornerMark(tb, bb, x, y)
-        local ok_frame, framed = pcall(pti.paintCoverFrame, pti, bb, x, y)
-        if not ok_frame then
-            logger.warn("pagetextinfo: cover frame failed:", framed)
-            framed = false
-        end
+        local framed = pti._cover_framed -- set when the page was drawn (installCoverFramePaint)
         if framed then pti:paintIndicatorHalo(tb, bb, x, y) end
         local c = tb.ignore_corners_widget_container
         if not (c and c[1]) then return end
@@ -2145,6 +2187,7 @@ end
 -- puts it back if it was on ("picture_before_topbar" setting). Returns true if the picture changed.
 function PageTextInfo:topBarModeChanged(old_mode, new_mode)
     if old_mode == new_mode then return false end
+    self:syncCoverFrameRefresh()
     if old_mode == "hidden" then return self:hidePictureFor("picture_before_topbar") end
     if new_mode == "hidden" then return self:restorePictureFor("picture_before_topbar") end
     return false

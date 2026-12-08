@@ -1107,6 +1107,24 @@ local function pickFunText(reason, is_reload)
 	return list[math.random(#list)]
 end
 
+-- The phrase in a box of height row_h, centred by what is SEEN. The height of a TextWidget comes from the ascender and
+-- descender the font declares, which differ a lot between book fonts, so centring that box left the text high or low
+-- with some of them. Here the real shape of a capital letter is centred (descenders hang below, as in a normal line).
+local function centeredText(text_widget, row_h)
+	local size = text_widget:getSize()
+	local baseline = text_widget:getBaseline() -- also sets text_widget.face, so before getGlyph
+	local ok, y = pcall(function()
+		local glyph = require("ui/rendertext"):getGlyph(text_widget.face, string.byte("H"), text_widget.bold)
+		return math.floor((row_h - glyph.bb:getHeight()) / 2 + 0.5) + glyph.t - baseline
+	end)
+	text_widget.overlap_offset = { 0, ok and y or math.floor((row_h - size.h) / 2) }
+	return OverlapGroup:new({
+		dimen = Geom:new({ w = size.w, h = row_h }),
+		allow_mirroring = false,
+		text_widget,
+	})
+end
+
 -- Rounded "pill" at the bottom of the cover: icon + a playful opening/closing phrase.
 local function makeStatusLabelWidget(reason, screen_w, screen_h, filepath, options)
 	local text_widget = TextWidget:new({
@@ -1116,14 +1134,15 @@ local function makeStatusLabelWidget(reason, screen_w, screen_h, filepath, optio
 		fgcolor = Blitbuffer.COLOR_BLACK,
 	})
 
-	local content = text_widget
+	local content = centeredText(text_widget, text_widget:getSize().h)
+	local has_icon = false
 	local icon_path = shouldShowStatusIcon() and getIconPath(reason) or nil
 	if icon_path then
 		local ok, group = pcall(function()
 			local icon_size = Screen:scaleBySize(36)
 			local text_size = text_widget:getSize()
 			-- Both the icon and the text sit in boxes of the same height with their content
-			-- centred vertically, so they always line up with each other and with the pill.
+			-- centred vertically (the text with centeredText), so they line up with each other.
 			local row_h = math.max(icon_size, text_size.h)
 			return HorizontalGroup:new({
 				align = "center",
@@ -1138,14 +1157,12 @@ local function makeStatusLabelWidget(reason, screen_w, screen_h, filepath, optio
 					}),
 				}),
 				HorizontalSpan:new({ width = Screen:scaleBySize(10) }),
-				CenterContainer:new({
-					dimen = Geom:new({ w = text_size.w, h = row_h }),
-					text_widget,
-				}),
+				centeredText(text_widget, row_h),
 			})
 		end)
 		if ok and group then
 			content = group
+			has_icon = true
 		else
 			warn("failed to build label icon", group)
 		end
@@ -1157,8 +1174,9 @@ local function makeStatusLabelWidget(reason, screen_w, screen_h, filepath, optio
 		bordersize = Screen:scaleBySize(2),
 		radius = Screen:scaleBySize(26),
 		padding = Screen:scaleBySize(8),
-		padding_left = Screen:scaleBySize(16),
-		padding_right = Screen:scaleBySize(20),
+		-- without icon both sides are equal, so the text is in the middle
+		padding_left = Screen:scaleBySize(has_icon and 16 or 18),
+		padding_right = Screen:scaleBySize(has_icon and 20 or 18),
 		margin = 0,
 		content,
 	})
