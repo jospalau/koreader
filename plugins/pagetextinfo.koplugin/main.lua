@@ -1558,6 +1558,20 @@ local SessionBanner = WidgetContainer:extend{
 -- Same face lookup as the big texts (font of the document, else the fallback font)
 SessionBanner.getFace = SessionOverlay.getFace
 
+-- y at which to paint a TextWidget so that what is SEEN is centred in a height h, whatever the font. The widget's own
+-- height comes from the ascender and descender the font declares, which differ a lot from one font to another, so
+-- centring that box leaves the letters high or low. Here the real shape of a digit is centred (every text of the
+-- banner and of the cover card has digits; descenders like p or y hang below, as in a normal line).
+local function centeredTextY(widget, h)
+    local baseline = widget:getBaseline() -- also sets widget.face, so call it first
+    local ok, y = pcall(function()
+        local glyph = require("ui/rendertext"):getGlyph(widget.face, string.byte("0"))
+        return math.floor((h - glyph.bb:getHeight()) / 2 + 0.5) + glyph.t - baseline
+    end)
+    if ok then return y end
+    return math.floor((h - widget:getSize().h) / 2)
+end
+
 function SessionBanner:init()
     local cfg = PageTextInfo.banner_cfg
     local sw, sh = Screen:getWidth(), Screen:getHeight()
@@ -1591,7 +1605,7 @@ function SessionBanner:init()
         self.widgets[i] = w
         self.positions[i] = {
             x = (i - 1) * col_w + math.floor((col_w - sz.w) / 2),
-            y = math.floor((bh - border - sz.h) / 2),
+            y = centeredTextY(w, bh - border),
         }
     end
     self.color = color
@@ -3044,6 +3058,12 @@ require("highlight_translate_vocabulary_words")(PageTextInfo)
 require("session_book_map")(PageTextInfo)
 require("library_session_map")(PageTextInfo)
 require("gesture_times")(PageTextInfo)
+require("reading-stats")(PageTextInfo)
+require("dogear-custom")(PageTextInfo)
+require("typography_popup")(PageTextInfo)
+require("book_info_popup")(PageTextInfo)
+require("book_styles_popup")(PageTextInfo)
+require("track-reading-location")(PageTextInfo)
 -- require("bench_window")(PageTextInfo)
 -- require("probe_open")(PageTextInfo)
 
@@ -6503,21 +6523,28 @@ function PageTextInfo:showCoverCardPopup()
         size = size - 1
     end
 
+    local line_widget = TextWidget:new{
+        text = page_text,
+        face = SessionOverlay.getFace(face_source, size),
+        fgcolor = color,
+        padding = 0,
+        max_width = max_text_w,
+    }
+    line_widget.overlap_offset = {
+        math.floor((box_w - line_widget:getSize().w) / 2),
+        centeredTextY(line_widget, line_h),
+    }
+
     local box = FrameContainer:new{
         background = Blitbuffer.COLOR_WHITE,
         color = Blitbuffer.COLOR_BLACK,
         bordersize = cfg.line,
         margin = 0,
         padding = 0,
-        CenterContainer:new{
+        OverlapGroup:new{
             dimen = Geom:new{ w = box_w, h = line_h },
-            TextWidget:new{
-                text = page_text,
-                face = SessionOverlay.getFace(face_source, size),
-                fgcolor = color,
-                padding = 0,
-                max_width = max_text_w,
-            },
+            allow_mirroring = false, -- the offset above already centres it
+            line_widget,
         },
     }
 

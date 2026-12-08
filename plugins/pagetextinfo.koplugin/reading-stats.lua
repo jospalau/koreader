@@ -1,5 +1,6 @@
-local logger = require("logger")
-logger.info("Applying reading hours patch")
+-- Module of the pagetextinfo plugin, loaded from main.lua at top level (the plugin folder is only in package.path while
+-- the plugin loads):
+--     require("reading-stats")(PageTextInfo)
 -- Daily totals come from wpm_stat_data (stored sessions, sum of duration) instead of page_stat
 
 local Blitbuffer = require("ffi/blitbuffer")
@@ -17,7 +18,7 @@ local IconWidget = require("ui/widget/iconwidget")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local LeftContainer = require("ui/widget/container/leftcontainer")
-local ProgressWidget = require("ui/widget/progresswidget")
+local LineWidget = require("ui/widget/linewidget")
 local ReaderUI = require("apps/reader/readerui")
 local RightContainer = require("ui/widget/container/rightcontainer")
 local Screen = Device.screen
@@ -27,7 +28,53 @@ local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
+local Widget = require("ui/widget/widget")
+local Size = require("ui/size")
 local _ = require("gettext")
+-- shared with top_reading_sessions.lua; asked for now, while the plugin folder is in package.path
+local ok_common, Common = pcall(require, "reading_common")
+if not ok_common or type(Common) ~= "table" then Common = {} end
+
+-- Same look as the "Longest Reading Sessions" window. reading_common.lua gives the grays, the face and the spacing,
+-- with a fallback without it.
+local function getLook()
+	return {
+		text = Blitbuffer.COLOR_BLACK,
+		muted = Common.COLOR_MUTED or Blitbuffer.COLOR_GRAY_4,
+		accent = Common.COLOR_ACCENT or Blitbuffer.COLOR_BLACK,
+		bar = Common.COLOR_BAR or Blitbuffer.COLOR_GRAY_9,
+		track = Common.COLOR_TRACK or Blitbuffer.COLOR_GRAY_E,
+		face = Common.getFace or function(size) return Font:getFace("cfont", size) end,
+		space = Common.SPACE or {
+			xs = Screen:scaleBySize(2), s = Screen:scaleBySize(3), m = Screen:scaleBySize(5),
+			l = Screen:scaleBySize(8), xl = Screen:scaleBySize(10),
+		},
+		roundedRect = Common.roundedRect or function(bb, x, y, w, h, color, radius)
+			bb:paintRoundedRect(x, y, w, h, color, radius)
+		end,
+	}
+end
+
+-- A rounded progress track: a light pill with a darker one filling `ratio` of it.
+local ProgressTrack = Widget:extend({ width = 0, height = 0, ratio = 0 })
+
+function ProgressTrack:init()
+	self.dimen = Geom:new({ w = self.width, h = self.height })
+end
+
+function ProgressTrack:getSize()
+	return self.dimen
+end
+
+function ProgressTrack:paintTo(bb, x, y)
+	self.dimen.x, self.dimen.y = x, y
+	local radius = math.floor(self.height / 2)
+	self.look.roundedRect(bb, x, y, self.width, self.height, self.look.track, radius)
+	if self.ratio > 0 then
+		local w = math.max(self.height, math.floor(self.width * math.min(self.ratio, 1)))
+		self.look.roundedRect(bb, x, y, w, self.height, self.color, radius)
+	end
+end
 
 local ReadingHoursWindow = InputContainer:extend({
 	modal = true,
@@ -39,37 +86,63 @@ function ReadingHoursWindow:init()
 	self.show_sessions = G_reader_settings:readSetting("reading_hours_show_sessions") or false
 	local screen_width = Screen:getWidth()
 	local screen_height = Screen:getHeight()
-	local w_width = math.floor(screen_width * 0.7)
+	local w_width = math.floor(screen_width * 0.85)
 	if screen_width > screen_height then
 		w_width = math.floor(w_width * screen_height / screen_width)
 	end
 
-	local w_font = {
-		face = "cfont",
-		size = { big = 22, med = 18, small = 15 },
-		color = {
-			black = Blitbuffer.COLOR_BLACK,
-			gray = Blitbuffer.COLOR_GRAY_4,
-		},
-	}
-
-	local w_padding = {
-		internal = Screen:scaleBySize(10),
-		external = Screen:scaleBySize(10),
-	}
+	local look = getLook()
+	local SPACE = look.space
+	local FONT_BIG, FONT_TITLE, FONT_TEXT, FONT_SUMMARY, FONT_CAPTION, FONT_MIN = 24, 20, 15, 14, 13, 9
+	local padding_external = Screen:scaleBySize(14)
 
 	local function vertical_spacing(h)
-		h = h or 1
-		return VerticalSpan:new({ width = math.floor(w_padding.internal * h) })
+		return VerticalSpan:new({ width = math.floor(SPACE.xl * (h or 1)) })
 	end
 
-	local function textt(txt, size, color)
+	local function text(txt, size, color, bold, max_width)
 		return TextWidget:new({
 			text = txt,
-			face = Font:getFace(w_font.face, size),
-			fgcolor = color or w_font.color.black,
-			padding = Screen:scaleBySize(2),
+			face = look.face(size),
+			fgcolor = color or look.text,
+			bold = bold,
+			max_width = max_width,
 		})
+	end
+
+	local function textWidth(txt, size, bold)
+		local widget = text(txt, size, nil, bold)
+		local w = widget:getSize().w
+		widget:free()
+		return w
+	end
+
+	local function textHeight(size)
+		local widget = text("0", size)
+		local h = widget:getSize().h
+		widget:free()
+		return h
+	end
+
+	-- Equal columns, each a value (bold) over its caption (muted), as the figures of the Today view
+	local function buildColumns(width, cols)
+		local col_w = math.floor(width / #cols)
+		local avail = col_w - SPACE.m
+		local size = FONT_BIG
+		for _i, c in ipairs(cols) do
+			while size > FONT_MIN and textWidth(c[1], size, true) > avail do size = size - 1 end
+		end
+		local row = HorizontalGroup:new({ align = "top" })
+		for _i, c in ipairs(cols) do
+			local vg = VerticalGroup:new({
+				align = "center",
+				text(c[1], size, look.text, true, avail),
+				VerticalSpan:new({ width = SPACE.xs }),
+				text(c[2], FONT_SUMMARY, look.muted, false, avail),
+			})
+			table.insert(row, CenterContainer:new({ dimen = Geom:new({ w = col_w, h = vg:getSize().h }), vg }))
+		end
+		return row
 	end
 
 	local function secsToTimestring(secs)
@@ -235,217 +308,177 @@ function ReadingHoursWindow:init()
 
 		local scrollbar_width = ScrollableContainer:getScrollbarWidth()
 		local content_width = w_width - scrollbar_width
-		local bar_max_width = content_width - Screen:scaleBySize(140)
-		local rows = VerticalGroup:new({})
-		local session_rows = 0
+		local gap = SPACE.xl
+		local day_h = math.max(Screen:scaleBySize(34), textHeight(FONT_TEXT) + SPACE.m)
+		local session_h = math.max(Screen:scaleBySize(22), textHeight(FONT_CAPTION) + SPACE.s)
 
-		for _, entry in ipairs(required_dates) do
-			local date_str = entry[1]
-			local seconds = entry[2]
-
+		local today = os.date("%Y-%m-%d")
+		local days, date_w, dur_w = {}, 0, 0
+		local total_seconds, days_read = 0, 0
+		for _i, entry in ipairs(required_dates) do
+			local date_str, seconds = entry[1], entry[2]
 			local timestamp = os.time({
 				year = tonumber(date_str:sub(1, 4)),
 				month = tonumber(date_str:sub(6, 7)),
 				day = tonumber(date_str:sub(9, 10)),
-				hour = 0,
-				min = 0,
-				sec = 0,
+				hour = 12,
 			})
-			local date_label = os.date("%b %d", timestamp)
-			local time_str = seconds == 0 and "---" or secsToTimestring(seconds)
+			local day = {
+				date = date_str,
+				seconds = seconds,
+				label = os.date("%b %d", timestamp),
+				time = seconds == 0 and "---" or secsToTimestring(seconds),
+			}
+			days[#days + 1] = day
+			date_w = math.max(date_w, textWidth(day.label, FONT_TEXT, true))
+			dur_w = math.max(dur_w, textWidth(day.time, FONT_TEXT, true))
+			total_seconds = total_seconds + seconds
+			if seconds > 0 then days_read = days_read + 1 end
+		end
+		local track_w = content_width - date_w - dur_w - 2 * gap
 
-			local date_widget = textt(date_label, w_font.size.small, w_font.color.black)
-			local time_widget = textt(time_str, w_font.size.small, w_font.color.black)
+		-- columns of the sessions of a day: time range | duration | book
+		local range_w = textWidth("00:00 - 00:00", FONT_CAPTION)
+		local sdur_w = textWidth("23h 59m", FONT_CAPTION)
+		local title_w = content_width - range_w - sdur_w - 2 * gap
 
-			local bar = ProgressWidget:new({
-				width = bar_max_width,
-				height = Screen:scaleBySize(10),
-				percentage = seconds / max_seconds,
-				ticks = nil,
-				last = nil,
-				margin_h = 0,
-				margin_v = 0,
-				radius = Screen:scaleBySize(3),
-				bordersize = 0,
-				bgcolor = Blitbuffer.COLOR_WHITE,
-				fillcolor = Blitbuffer.COLOR_BLACK,
-			})
+		local function cell(Container, w, h, widget)
+			return Container:new({ dimen = Geom:new({ w = w, h = h }), widget })
+		end
 
-			local row = HorizontalGroup:new({
+		local rows = VerticalGroup:new({ align = "left" })
+		for i, day in ipairs(days) do
+			local is_today = (day.date == today)
+			if i > 1 then
+				table.insert(rows, LineWidget:new({
+					background = look.track,
+					dimen = Geom:new({ w = content_width, h = Size.line.thin }),
+				}))
+			end
+			table.insert(rows, HorizontalGroup:new({
 				align = "center",
-				LeftContainer:new({
-					dimen = Geom:new({ w = Screen:scaleBySize(60), h = Screen:scaleBySize(20) }),
-					date_widget,
+				cell(LeftContainer, date_w, day_h,
+					text(day.label, FONT_TEXT, is_today and look.text or look.muted, true)),
+				HorizontalSpan:new({ width = gap }),
+				ProgressTrack:new({
+					look = look,
+					width = track_w,
+					height = Screen:scaleBySize(12),
+					ratio = day.seconds / max_seconds,
+					color = is_today and look.accent or look.bar,
 				}),
-				HorizontalSpan:new({ width = Screen:scaleBySize(10) }),
-				bar,
-				HorizontalSpan:new({ width = Screen:scaleBySize(10) }),
-				LeftContainer:new({
-					dimen = Geom:new({ w = Screen:scaleBySize(50), h = Screen:scaleBySize(20) }),
-					time_widget,
-				}),
-			})
+				HorizontalSpan:new({ width = gap }),
+				cell(RightContainer, dur_w, day_h,
+					text(day.time, FONT_TEXT, day.seconds > 0 and look.text or look.muted, true)),
+			}))
 
-			table.insert(rows, row)
-			table.insert(rows, vertical_spacing(0.5))
-
-			-- Tabulated sessions of the day: time range | duration | book
 			if self.show_sessions then
-				local indent = Screen:scaleBySize(70)
-				local clock_w = Screen:scaleBySize(45)
-				local dash_w = Screen:scaleBySize(28)
-				local time_w = clock_w * 2 + dash_w
-				local dur_w = Screen:scaleBySize(60)
-				local gap = Screen:scaleBySize(10)
-				local title_w = content_width - indent - time_w - dur_w - gap
-				local function cell(txt, w, align)
-					local Container = align == "right" and RightContainer or align == "center" and CenterContainer or LeftContainer
-					return Container:new({
-						dimen = Geom:new({ w = w, h = Screen:scaleBySize(20) }),
-						TextWidget:new({
-							text = txt,
-							face = Font:getFace(w_font.face, w_font.size.small),
-							fgcolor = w_font.color.gray,
-							max_width = w,
-							padding = Screen:scaleBySize(2),
-						}),
-					})
-				end
-				for _i, s in ipairs(sessions_by_date[date_str] or {}) do
+				local sessions = sessions_by_date[day.date] or {}
+				for _j, s in ipairs(sessions) do
+					local range = os.date("%H:%M", s.start) .. " - " .. os.date("%H:%M", s.start + s.dur)
 					local srow = HorizontalGroup:new({
 						align = "center",
-						HorizontalSpan:new({ width = indent }),
-						cell(os.date("%H:%M", s.start), clock_w, "right"),
-						cell("-", dash_w, "center"),
-						cell(os.date("%H:%M", s.start + s.dur), clock_w),
-						cell(secsToTimestring(s.dur), dur_w, "right"),
+						cell(LeftContainer, range_w, session_h, text(range, FONT_CAPTION, look.muted)),
+						HorizontalSpan:new({ width = gap }),
+						cell(RightContainer, sdur_w, session_h,
+							text(secsToTimestring(s.dur), FONT_CAPTION, look.text, false, sdur_w)),
 					})
 					if title_w > Screen:scaleBySize(30) then
 						table.insert(srow, HorizontalSpan:new({ width = gap }))
-						table.insert(srow, cell(s.title, title_w))
+						table.insert(srow, cell(LeftContainer, title_w, session_h,
+							text(s.title, FONT_CAPTION, look.muted, false, title_w)))
 					end
 					table.insert(rows, srow)
-					table.insert(rows, vertical_spacing(0.5))
-					session_rows = session_rows + 1
 				end
+				if #sessions > 0 then table.insert(rows, VerticalSpan:new({ width = SPACE.m })) end
 			end
 		end
 
+		local datetime = require("datetime")
+		local ui = require("apps/reader/readerui").instance
+		local user_duration_format = "modern"
+
+		local read_book = "0:00"
+		local session_time = "0:00"
+		local wpm = 0
+
+		local topbar = ui.view and ui.view.topbar
+		if topbar then
+			local session_secs = os.time() - topbar.start_session_time
+			local total_secs = topbar.initial_total_time_book + session_secs
+
+			local percentage_read = ui.view.footer.pageno / ui.view.footer.pages
+			local Math = require("optmath")
+			local words_read = Math.round(topbar.total_words * percentage_read)
+			wpm = math.floor(words_read / (total_secs / 60))
+			session_time = session_secs > 86400
+				and math.floor(session_secs / 60 / 60 / 24 * 100) / 100 .. "d"
+				or datetime.secondsToClockDuration(user_duration_format, session_secs, false)
+
+			read_book = total_secs > 86400
+				and math.floor(total_secs / 60 / 60 / 24 * 100) / 100 .. "d"
+				or datetime.secondsToClockDuration(user_duration_format, total_secs, false)
+		end
+
+		-- header: the title of the book, and the two buttons on the right
 		local icon_size = Screen:scaleBySize(30)
-		local icon1 = IconWidget:new({
-			icon = "calendar",
-			width = icon_size,
-			height = icon_size,
-		})
-		local icon2 = IconWidget:new({
-			icon = "reading",
-			width = icon_size,
-			height = icon_size,
-		})
-
-		local toggle_button = IconWidget:new({
-			icon = "appbar.contrast",
-			width = icon_size,
-			height = icon_size,
-			rotation_angle = self.show_all_days and 180 or 0,
-		})
-
-		local sessions_button = IconWidget:new({
-			icon = "appbar.menu",
-			width = icon_size,
-			height = icon_size,
-			alpha = true,
-		})
-
-		local center_icons = HorizontalGroup:new({
-			icon1,
-			HorizontalSpan:new({ width = Screen:scaleBySize(5) }),
-			icon2,
-		})
-        local datetime = require("datetime")
-        local ui = require("apps/reader/readerui").instance
-        local user_duration_format = "modern"
-
-        local read_book = "0:00"
-        local session_time = "0:00"
-        local wpm = 0
-
-        local topbar = ui.view and ui.view.topbar
-        if topbar then
-            local session_secs = os.time() - topbar.start_session_time
-            local total_secs = topbar.initial_total_time_book + session_secs
-
-            local percentage_read = ui.view.footer.pageno / ui.view.footer.pages
-            local Math = require("optmath")
-            local words_read = Math.round(topbar.total_words * percentage_read)
-            wpm = math.floor(words_read / (total_secs / 60))
-            session_time = session_secs > 86400
-            and math.floor(session_secs / 60 / 60 / 24 * 100) / 100 .. "d"
-            or datetime.secondsToClockDuration(user_duration_format, session_secs, false)
-
-            read_book = total_secs > 86400
-            and math.floor(total_secs / 60 / 60 / 24 * 100) / 100 .. "d"
-            or datetime.secondsToClockDuration(user_duration_format, total_secs, false)
-        end
-
-        local title_text = TextWidget:new{
-            text = (ui.view.topbar and ui.view.topbar.title) or (ui.document and ui.document.file and ui.document.file:match("([^/]+)$")) or "",
-            face = Font:getFace("cfont", 18),
-            bold = true,
-        }
-        local icons_width = center_icons:getSize().w
-		local toggle_width = toggle_button:getSize().w
-		-- local total_content = icons_width + toggle_width
-		-- local left_spacer = (content_width - total_content) / 2
-
-		local total_content = title_text:getSize().w
-		local left_spacer = content_width - total_content - sessions_button:getSize().w - Screen:scaleBySize(8)
+		local function button(icon, args)
+			args = args or {}
+			args.icon, args.width, args.height = icon, icon_size, icon_size
+			-- the frame remembers where it was painted: it is the tap area
+			return FrameContainer:new({
+				bordersize = 0,
+				margin = 0,
+				padding = SPACE.m,
+				IconWidget:new(args),
+			})
+		end
+		self.sessions_button = button("appbar.menu", { alpha = true })
+		self.toggle_button = button("appbar.contrast", { rotation_angle = self.show_all_days and 180 or 0 })
+		local buttons = HorizontalGroup:new({ self.sessions_button, self.toggle_button })
+		local buttons_size = buttons:getSize()
+		local title_max_w = w_width - buttons_size.w - gap
+		local book_title = (topbar and topbar.title)
+			or (ui.document and ui.document.file and ui.document.file:match("([^/]+)$")) or ""
 		local title = HorizontalGroup:new({
-            title_text,
-			-- HorizontalSpan:new({ width = left_spacer - title_text:getSize().w + center_icons:getSize().w / 2}),
-			-- center_icons,
-			HorizontalSpan:new({ width = math.max(0, left_spacer) }),
-			sessions_button,
-			HorizontalSpan:new({ width = Screen:scaleBySize(8) }),
-			toggle_button,
+			align = "center",
+			cell(LeftContainer, w_width - buttons_size.w, buttons_size.h,
+				text(book_title, FONT_TITLE, look.text, true, title_max_w)),
+			buttons,
 		})
 
-		local row_height = Screen:scaleBySize(20) + math.floor(w_padding.internal * 0.5)
-		-- Altura fija: no depende de si las sesiones estan visibles
-		local num_items = #required_dates + total_sessions
-		local max_items = 12
-		local scrollable_height = math.min(num_items, max_items) * row_height
+		local info = buildColumns(w_width, {
+			{ datetime.secondsToHour(os.time(), G_reader_settings:isTrue("twelve_hour_clock")), _("Time") },
+			{ session_time, _("Session") },
+			{ read_book, _("This book") },
+			{ tostring(wpm), _("wpm") },
+		})
 
+		-- Fixed height: it does not depend on whether the sessions are shown
+		local full_h = #days * (day_h + Size.line.thin) + total_sessions * session_h
+		local max_h = math.min(12 * day_h, math.floor(screen_height * 0.6))
 		local scrollable = ScrollableContainer:new({
 			dimen = Geom:new({
 				w = w_width,
-				h = scrollable_height,
+				h = math.min(full_h, max_h),
 			}),
 			show_parent = self,
 			rows,
 		})
 
-        local info = HorizontalGroup:new({
-            align = "center",
-            LeftContainer:new({
-                dimen = Geom:new({ w = scrollable:getSize().w, h = Screen:scaleBySize(20) }),
-                TextWidget:new{
-                    text = datetime.secondsToHour(os.time(), G_reader_settings:isTrue("twelve_hour_clock"))
-                    .. " - " .. session_time
-                    .. " - " .. read_book
-                    .. " - " .. wpm .. "wpm",
-                    face = Font:getFace("cfont", 16),
-                    bold = false,
-                },
-                -- HorizontalSpan:new({ width = scrollable:getSize().w }),
-            }),
-        })
+		local summary = text(string.format("%s %s  \xC2\xB7  %d %s  \xC2\xB7  %s",
+			_("Total"), secsToTimestring(total_seconds), days_read, days_read == 1 and _("day read") or _("days read"),
+			_("last 30 days")), FONT_SUMMARY, look.muted, false, w_width)
 
 		return VerticalGroup:new({
+			align = "left",
 			title,
-            info,
-			vertical_spacing(),
+			vertical_spacing(1.2),
+			info,
+			vertical_spacing(1.2),
 			scrollable,
+			vertical_spacing(0.8),
+			summary,
 		})
 	end
 
@@ -466,9 +499,9 @@ function ReadingHoursWindow:init()
 	end
 
 	local frame = FrameContainer:new({
-		radius = Screen:scaleBySize(22),
+		radius = Screen:scaleBySize(28),
 		bordersize = Screen:scaleBySize(2),
-		padding = w_padding.external,
+		padding = padding_external,
 		background = Blitbuffer.COLOR_WHITE,
 		content,
 	})
@@ -483,23 +516,6 @@ function ReadingHoursWindow:init()
 		y = 0,
 		w = screen_width,
 		h = screen_height,
-	})
-
-	local frame_dimen = frame:getSize()
-	local toggle_size = Screen:scaleBySize(30)
-	local toggle_padding = w_padding.external
-	self.toggle_area = Geom:new({
-		x = (screen_width - frame_dimen.w) / 2 + frame_dimen.w - toggle_size - toggle_padding,
-		y = (screen_height - frame_dimen.h) / 2 + toggle_padding,
-		w = toggle_size + toggle_padding,
-		h = toggle_size + toggle_padding,
-	})
-	local sessions_gap = Screen:scaleBySize(8)
-	self.sessions_area = Geom:new({
-		x = self.toggle_area.x - toggle_size - sessions_gap,
-		y = self.toggle_area.y,
-		w = toggle_size + sessions_gap,
-		h = self.toggle_area.h,
 	})
 
 	if Device:hasDPad() then
@@ -550,9 +566,13 @@ function ReadingHoursWindow:onToggleSessions()
 end
 
 function ReadingHoursWindow:onTapClose(arg, ges_ev)
-	if ges_ev and ges_ev.pos and self.toggle_area:contains(ges_ev.pos) then
+	local pos = ges_ev and ges_ev.pos
+	local function on(button)
+		return pos and button and button.dimen and button.dimen:contains(pos)
+	end
+	if on(self.toggle_button) then
 		self:onToggle()
-	elseif ges_ev and ges_ev.pos and self.sessions_area and self.sessions_area:contains(ges_ev.pos) then
+	elseif on(self.sessions_button) then
 		self:onToggleSessions()
 	else
 		self:onClose()
@@ -560,26 +580,27 @@ function ReadingHoursWindow:onTapClose(arg, ges_ev)
 	return true
 end
 
-Dispatcher:registerAction("show_reading_hours_daily", {
-	category = "none",
-	event = "ShowReadingHoursDaily",
-	title = _("Reading times stats"),
-	general = true,
-})
+return function(PageTextInfo)
+	Dispatcher:registerAction("show_reading_hours_daily", {
+		category = "none",
+		event = "ShowReadingHoursDaily",
+		title = _("Reading times stats"),
+		general = true,
+	})
 
-function ReaderUI:onShowReadingHoursDaily()
-    local util = require("util")
-    local is_pdf = self.document and util.getFileNameSuffix(self.document.file) == "pdf"
-    if is_pdf then return end
-	-- Start of the session in progress, taken BEFORE insertDB() (it puts start_current_period back to "now")
-	local topbar = self.view and self.view.topbar
-	local live_start = (topbar and topbar.start_session_time)
-		or (self.statistics and tonumber(self.statistics.start_current_period))
-	if self.statistics then
-		self.statistics:insertDB()
+	function PageTextInfo:onShowReadingHoursDaily()
+	    local util = require("util")
+	    local is_pdf = self.ui.document and util.getFileNameSuffix(self.ui.document.file) == "pdf"
+	    if is_pdf then return true end
+		-- Start of the session in progress, taken BEFORE insertDB() (it puts start_current_period back to "now")
+		local topbar = self.ui.view and self.ui.view.topbar
+		local live_start = (topbar and topbar.start_session_time)
+			or (self.ui.statistics and tonumber(self.ui.statistics.start_current_period))
+		if self.ui.statistics then
+			self.ui.statistics:insertDB()
+		end
+		local widget = ReadingHoursWindow:new({ live_start = live_start })
+		UIManager:show(widget, "ui", widget.dimen)
+		return true
 	end
-	local widget = ReadingHoursWindow:new({ live_start = live_start })
-	UIManager:show(widget, "ui", widget.dimen)
 end
-
-logger.info("Reading hours patch applied")

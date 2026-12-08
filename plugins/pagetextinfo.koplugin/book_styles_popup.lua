@@ -26,7 +26,10 @@ Output:
   Not in stylesheet
   .foo, .bar
 
-Action: GetStyles
+Action: GetStyles (EPUB only)
+
+Module of the pagetextinfo plugin. Loaded from main.lua at top level:
+    require("book_styles_popup")(PageTextInfo)
 ]]--
 
 local Device     = require("device")
@@ -312,14 +315,6 @@ end
 
 -- ── Registration ──────────────────────────────────────────────────────────────
 
-Dispatcher:registerAction("get_styles", {
-    category  = "none",
-    event     = "GetStyles",
-    title     = "Get book styles",
-    general   = true,
-    separator = true,
-})
-
 local function showMessage(text)
     UIManager:show(InfoMessage:new{
         text  = text,
@@ -328,16 +323,21 @@ local function showMessage(text)
     })
 end
 
-local ReaderUI = require("apps/reader/readerui")
-local _orig    = ReaderUI.registerKeyEvents
+return function(PageTextInfo)
+    Dispatcher:registerAction("get_styles", {
+        category  = "none",
+        event     = "GetStyles",
+        title     = "Get book styles",
+        general   = true,
+        separator = true,
+    })
 
-ReaderUI.registerKeyEvents = function(self)
-    if _orig then _orig(self) end
-    if not self.document then return end
-    if util.getFileNameSuffix(self.document.file) ~= "epub" then return end
+    function PageTextInfo:onGetStyles()
+        local ui = self.ui
+        if not (ui and ui.document) then return end
+        if util.getFileNameSuffix(ui.document.file) ~= "epub" then return end
 
-    self.onGetStyles = function(this)
-        local text = buildText(this)
+        local text = buildText(ui)
         if not text then
             showMessage("Could not retrieve styles")
             return true

@@ -1,4 +1,5 @@
--- Custom dogear patch
+-- Custom dogear, module of the pagetextinfo plugin. Loaded from main.lua at top level:
+--     require("dogear-custom")(PageTextInfo)
 --
 -- 1) Replaces the stock dogear icon with your own image (dogear-custom.png / .svg), drawn SCALE times bigger.
 -- 2) Makes sure the dogear is painted ON TOP of everything else the ReaderView draws (Bookends, other view modules),
@@ -61,153 +62,168 @@ local function findIcon()
     end
 end
 
--- ===== Custom icon =====
-if not ReaderDogear._custom_dogear_patched then
-    ReaderDogear._custom_dogear_patched = true
+return function()
+    -- ===== Custom icon =====
+    if not ReaderDogear._custom_dogear_patched then
+        ReaderDogear._custom_dogear_patched = true
 
-    local orig_setupDogear = ReaderDogear.setupDogear
-    ReaderDogear.setupDogear = function(self, new_dogear_size)
-        local base_size = new_dogear_size or self.dogear_max_size
-        -- Already built for this stock size: nothing to do.
-        -- (Without this, every margin / layout event rebuilt the icon from scratch.)
-        -- Only while the widgets are really there: the Dogear manager plugin clears dogear_size and frees the icon
-        -- before calling setupDogear (applyDogearToLive, at every book opening). Returning then left dogear_size and
-        -- icon nil, and the next updateDogearOffset (switching to scroll mode) crashed on the nil size.
-        if self._custom_base_size == base_size and self._custom_icon_active and self.dogear_size and self.icon then
-            return
-        end
-        self._custom_base_size, self._custom_icon_active = nil, nil
-
-        orig_setupDogear(self, new_dogear_size)
-
-        local icon_path = findIcon()
-        if not icon_path or not self.icon or not self.vgroup then
-            return   -- stock icon stays
-        end
-
-        local scaled_size = math.max(8, math.ceil(base_size * SCALE * getSizePct() / 100))
-        local ok, err = pcall(function()
-            -- Build the new widget first: if it fails, the stock icon is left untouched
-            local new_icon = ImageWidget:new{
-                file = icon_path,
-                width = scaled_size,
-                height = scaled_size,
-                alpha = true,
-                is_icon = true,
-                rotation_angle = BD.mirroredUILayout() and 90 or 0,   -- same mirroring as the stock icon
-            }
-            self.icon:free()
-            self.icon = new_icon
-            self.dogear_size = scaled_size
-            self.vgroup[2] = new_icon
-            self.vgroup:resetLayout()
-            if self[1] and self[1].dimen then
-                self[1].dimen.w = Screen:getWidth()
-                self[1].dimen.h = (self.dogear_y_offset or 0) + scaled_size
+        local orig_setupDogear = ReaderDogear.setupDogear
+        ReaderDogear.setupDogear = function(self, new_dogear_size)
+            local base_size = new_dogear_size or self.dogear_max_size
+            -- Already built for this stock size: nothing to do.
+            -- (Without this, every margin / layout event rebuilt the icon from scratch.)
+            -- Only while the widgets are really there: the Dogear manager plugin clears dogear_size and frees the icon
+            -- before calling setupDogear (applyDogearToLive, at every book opening). Returning then left dogear_size and
+            -- icon nil, and the next updateDogearOffset (switching to scroll mode) crashed on the nil size.
+            if self._custom_base_size == base_size and self._custom_icon_active and self.dogear_size and self.icon then
+                return
             end
-        end)
-        if ok then
-            self._custom_base_size = base_size
-            self._custom_icon_active = true
-        else
-            logger.warn("custom dogear: could not load", icon_path, err)
+            self._custom_base_size, self._custom_icon_active = nil, nil
+
+            orig_setupDogear(self, new_dogear_size)
+
+            local icon_path = findIcon()
+            if not icon_path or not self.icon or not self.vgroup then
+                return   -- stock icon stays
+            end
+
+            local scaled_size = math.max(8, math.ceil(base_size * SCALE * getSizePct() / 100))
+            local ok, err = pcall(function()
+                -- Build the new widget first: if it fails, the stock icon is left untouched
+                local new_icon = ImageWidget:new{
+                    file = icon_path,
+                    width = scaled_size,
+                    height = scaled_size,
+                    alpha = true,
+                    is_icon = true,
+                    rotation_angle = BD.mirroredUILayout() and 90 or 0,   -- same mirroring as the stock icon
+                }
+                self.icon:free()
+                self.icon = new_icon
+                self.dogear_size = scaled_size
+                self.vgroup[2] = new_icon
+                self.vgroup:resetLayout()
+                if self[1] and self[1].dimen then
+                    self[1].dimen.w = Screen:getWidth()
+                    self[1].dimen.h = (self.dogear_y_offset or 0) + scaled_size
+                end
+            end)
+            if ok then
+                self._custom_base_size = base_size
+                self._custom_icon_active = true
+            else
+                logger.warn("custom dogear: could not load", icon_path, err)
+            end
         end
     end
-end
 
--- Rebuild the dogear with the currently selected icon (called by the Page text info menu after a new icon is picked).
-function ReaderDogear:reloadCustomIcon()
-    local base = self._custom_base_size or self.dogear_size or self.dogear_max_size
-    self._custom_base_size, self._custom_icon_active = nil, nil
-    self.dogear_size = nil                  -- makes the original setupDogear rebuild the widgets
-    self:setupDogear(base)
-end
-
--- ===== Safety net =====
--- KOReader asks the dogear for its refresh region when a bookmark is toggled (ReaderBookmark:onToggleBookmark ->
--- ReaderDogear:getRefreshRegion), and the stock code simply does `return self.icon.dimen`: if `icon` is ever nil that
--- takes the whole reader down ("attempt to index field 'icon' (a nil value)"). Instead of crashing, rebuild the icon
--- (and log it) and, if even that fails, fall back to the container's own area.
-if not ReaderDogear._custom_dogear_region_patched then
-    ReaderDogear._custom_dogear_region_patched = true
-
-    local orig_getRefreshRegion = ReaderDogear.getRefreshRegion
-    ReaderDogear.getRefreshRegion = function(self)
-        if self.icon then
-            return orig_getRefreshRegion(self)
-        end
-        logger.warn("custom dogear: icon was nil in getRefreshRegion, rebuilding it")
+    -- Rebuild the dogear with the currently selected icon (called by the Page text info menu after a new icon is picked).
+    function ReaderDogear:reloadCustomIcon()
+        local base = self._custom_base_size or self.dogear_size or self.dogear_max_size
         self._custom_base_size, self._custom_icon_active = nil, nil
-        self.dogear_size = nil                       -- forces setupDogear to rebuild
-        pcall(self.setupDogear, self)
-        if self.icon then
-            return self.icon.dimen
-        end
-        return self[1] and self[1].dimen
+        self.dogear_size = nil                  -- makes the original setupDogear rebuild the widgets
+        self:setupDogear(base)
     end
-end
 
--- ===== Always on top =====
-if not ReaderView._custom_dogear_top_patched then
-    ReaderView._custom_dogear_top_patched = true
+    -- ===== Safety net =====
+    -- KOReader asks the dogear for its refresh region when a bookmark is toggled (ReaderBookmark:onToggleBookmark ->
+    -- ReaderDogear:getRefreshRegion), and the stock code simply does `return self.icon.dimen`: if `icon` is ever nil that
+    -- takes the whole reader down ("attempt to index field 'icon' (a nil value)"). Instead of crashing, rebuild the icon
+    -- (and log it) and, if even that fails, fall back to the container's own area.
+    if not ReaderDogear._custom_dogear_region_patched then
+        ReaderDogear._custom_dogear_region_patched = true
 
-    local orig_paintTo = ReaderView.paintTo
-    ReaderView.paintTo = function(self, bb, x, y)
-        local dogear = self.dogear
-        -- ReaderView:paintTo() calls itself again when a partial rerendering (typesetting change) moved the page:
-        -- the outer call already muted the dogear and paints it at the end, so the inner one only paints the page
-        if not dogear or self._custom_dogear_painting then
-            return orig_paintTo(self, bb, x, y)
-        end
-        -- Skip the early stock paint WITHOUT touching dogear_visible: other view modules (e.g. the top bar moves its
-        -- corner mark to the bottom-right while a bookmark dogear is showing) read that flag while they paint.
-        -- So the dogear widget's own paintTo is muted for the duration of the original paint instead.
-        -- It is muted always, not only when visible: after a typesetting change the bookmark state of the new page is
-        -- only known WHILE the page is drawn (ReaderRolling:handlePartialRerendering() sends PageUpdate from inside
-        -- this paint), so whether to paint the dogear is decided after the original paint, with the final state.
-        local real_paintTo = dogear.paintTo
-        local own_paintTo = rawget(dogear, "paintTo")
-        dogear.paintTo = function() end
-        self._custom_dogear_painting = true
-        local ok, err = pcall(orig_paintTo, self, bb, x, y)
-        self._custom_dogear_painting = nil
-        dogear.paintTo = own_paintTo         -- nil removes the override again
-        local visible = self.dogear_visible and true or false
-        if visible then
-            pcall(real_paintTo, dogear, bb, x, y)   -- on top of everything
-        end
-        rawset(dogear, "_painted_visible", visible)  -- what is on screen now (see "Stale dogear" below)
-        if not ok then
-            error(err, 0)                    -- keep the original behaviour for real errors
+        local orig_getRefreshRegion = ReaderDogear.getRefreshRegion
+        ReaderDogear.getRefreshRegion = function(self)
+            if self.icon then
+                return orig_getRefreshRegion(self)
+            end
+            logger.warn("custom dogear: icon was nil in getRefreshRegion, rebuilding it")
+            self._custom_base_size, self._custom_icon_active = nil, nil
+            self.dogear_size = nil                       -- forces setupDogear to rebuild
+            pcall(self.setupDogear, self)
+            if self.icon then
+                return self.icon.dimen
+            end
+            return self[1] and self[1].dimen
         end
     end
-end
 
--- ===== Stale dogear =====
--- The bookmark state of the page is updated on PageUpdate/PosUpdate, which can come AFTER the page has been painted
--- (after a typesetting change the page is repainted while dogear_visible still says the old page had a bookmark). If
--- then only a strip of the top is refreshed (top bar, page text info), half of the old dogear stays on screen.
--- So when the visibility changes from what was last painted, the whole dogear corner is repainted.
-if not ReaderDogear._custom_dogear_visibility_patched then
-    ReaderDogear._custom_dogear_visibility_patched = true
-    local Geom = require("ui/geometry")
+    -- ===== Always on top =====
+    if not ReaderView._custom_dogear_top_patched then
+        ReaderView._custom_dogear_top_patched = true
+
+        local orig_paintTo = ReaderView.paintTo
+        ReaderView.paintTo = function(self, bb, x, y)
+            local dogear = self.dogear
+            -- ReaderView:paintTo() calls itself again when a partial rerendering (typesetting change) moved the page:
+            -- the outer call already muted the dogear and paints it at the end, so the inner one only paints the page
+            if not dogear or self._custom_dogear_painting then
+                return orig_paintTo(self, bb, x, y)
+            end
+            -- Skip the early stock paint WITHOUT touching dogear_visible: other view modules (e.g. the top bar moves its
+            -- corner mark to the bottom-right while a bookmark dogear is showing) read that flag while they paint.
+            -- So the dogear widget's own paintTo is muted for the duration of the original paint instead.
+            -- It is muted always, not only when visible: after a typesetting change the bookmark state of the new page is
+            -- only known WHILE the page is drawn (ReaderRolling:handlePartialRerendering() sends PageUpdate from inside
+            -- this paint), so whether to paint the dogear is decided after the original paint, with the final state.
+            local real_paintTo = dogear.paintTo
+            local own_paintTo = rawget(dogear, "paintTo")
+            dogear.paintTo = function() end
+            self._custom_dogear_painting = true
+            local ok, err = pcall(orig_paintTo, self, bb, x, y)
+            self._custom_dogear_painting = nil
+            dogear.paintTo = own_paintTo         -- nil removes the override again
+            local visible = self.dogear_visible and true or false
+            if visible then
+                pcall(real_paintTo, dogear, bb, x, y)   -- on top of everything
+            end
+            rawset(dogear, "_painted_visible", visible)  -- what is on screen now (see "Stale dogear" below)
+            if not ok then
+                error(err, 0)                    -- keep the original behaviour for real errors
+            end
+        end
+    end
+
+    -- ===== Stale dogear =====
+    -- The bookmark state of the page is updated on PageUpdate/PosUpdate, which can come AFTER the page has been painted
+    -- (after a typesetting change the page is repainted while dogear_visible still says the old page had a bookmark). If
+    -- then only a strip of the top is refreshed (top bar, page text info), half of the old dogear stays on screen.
+    -- So when the visibility changes from what was last painted, the whole dogear corner is repainted.
+    if not ReaderDogear._custom_dogear_visibility_patched then
+        ReaderDogear._custom_dogear_visibility_patched = true
+        local Geom = require("ui/geometry")
+        local UIManager = require("ui/uimanager")
+
+        local orig_onSetDogearVisibility = ReaderDogear.onSetDogearVisibility
+        ReaderDogear.onSetDogearVisibility = function(self, visible)
+            local ret = orig_onSetDogearVisibility(self, visible)
+            local painted = rawget(self, "_painted_visible")
+            -- (not while the page is being painted: the paint itself then decides with the new state)
+            if painted ~= nil and painted ~= (visible and true or false) and self.view and self.view.dialog
+                    and not self.view._custom_dogear_painting then
+                local size = self.dogear_size or 0
+                local h = (self.dogear_y_offset or 0) + size
+                if size > 0 then
+                    local w = Screen:getWidth()
+                    local region = Geom:new{ x = BD.mirroredUILayout() and 0 or (w - size), y = 0, w = size, h = h }
+                    UIManager:setDirty(self.view.dialog, function() return "ui", region end)
+                end
+            end
+            return ret
+        end
+    end
+
+    -- ===== Book already being opened =====
+    -- A user patch runs before any book exists; a plugin can be loaded for the first time while ReaderUI is being built,
+    -- when the dogear is already there with the stock icon. Once the book is open, it is rebuilt with the custom one.
     local UIManager = require("ui/uimanager")
-
-    local orig_onSetDogearVisibility = ReaderDogear.onSetDogearVisibility
-    ReaderDogear.onSetDogearVisibility = function(self, visible)
-        local ret = orig_onSetDogearVisibility(self, visible)
-        local painted = rawget(self, "_painted_visible")
-        -- (not while the page is being painted: the paint itself then decides with the new state)
-        if painted ~= nil and painted ~= (visible and true or false) and self.view and self.view.dialog
-                and not self.view._custom_dogear_painting then
-            local size = self.dogear_size or 0
-            local h = (self.dogear_y_offset or 0) + size
-            if size > 0 then
-                local w = Screen:getWidth()
-                local region = Geom:new{ x = BD.mirroredUILayout() and 0 or (w - size), y = 0, w = size, h = h }
-                UIManager:setDirty(self.view.dialog, function() return "ui", region end)
-            end
-        end
-        return ret
-    end
+    UIManager:nextTick(function()
+        local ui = require("apps/reader/readerui").instance
+        local view = ui and ui.view
+        local dogear = view and view.dogear
+        if not dogear or dogear._custom_icon_active then return end
+        dogear:reloadCustomIcon()
+        if view.dogear_visible then UIManager:setDirty(view.dialog, "ui") end
+    end)
 end

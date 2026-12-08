@@ -1,3 +1,6 @@
+-- Module of the pagetextinfo plugin. Loaded from main.lua at top level:
+--     require("typography_popup")(PageTextInfo)
+
 --[[
 Typography Info Popup (table layout)
 Replaces the plain InfoMessage from onGetTextPage with a structured popup.
@@ -1589,31 +1592,34 @@ function TextInfoPopup:onTapClose(arg, ges)
 end
 
 -- ── Registration ──────────────────────────────────────────────────────────────
+-- The events reach the plugin, so the handlers are methods of PageTextInfo (the reader is self.ui).
+-- In a PDF they do nothing and the event goes on, as before.
 
-Dispatcher:registerAction("get_text_page", {
-    category  = "none",
-    event     = "GetTextPage",
-    title     = "Get text page",
-    general   = true,
-    separator = true,
-})
+return function(PageTextInfo)
+    Dispatcher:registerAction("get_text_page", {
+        category  = "none",
+        event     = "GetTextPage",
+        title     = "Get text page",
+        general   = true,
+        separator = true,
+    })
 
-local ReaderUI = require("apps/reader/readerui")
-local _orig    = ReaderUI.registerKeyEvents
+    local function isPdf(ui)
+        return ui.document and require("util").getFileNameSuffix(ui.document.file) == "pdf"
+    end
 
-ReaderUI.registerKeyEvents = function(self)
-    if _orig then _orig(self) end
-    local is_pdf = self.document and util.getFileNameSuffix(self.document.file) == "pdf"
-    if is_pdf then return end
-    self.onGetTextPage = function(this)
+    function PageTextInfo:onGetTextPage()
+        if isPdf(self.ui) then return end
         resetReadingDistance()
-        UIManager:show(TextInfoPopup:new{ ui = this })
+        UIManager:show(TextInfoPopup:new{ ui = self.ui })
         return true
     end
+
     -- Opens the REFERENCE popup directly (same one as tapping X-HEIGHT)
-    self.onShowTypographyReference = function(this)
+    function PageTextInfo:onShowTypographyReference()
+        if isPdf(self.ui) then return end
         resetReadingDistance()
-        UIManager:show(ReferencePopup:new{ data = gatherData(this), ui = this })
+        UIManager:show(ReferencePopup:new{ data = gatherData(self.ui), ui = self.ui })
         return true
     end
 end

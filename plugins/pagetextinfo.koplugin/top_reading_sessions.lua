@@ -470,7 +470,7 @@ end
 -- on the left (left) and how tall a row is; this builds the rows from that.
 -- (A view with its own `build` function, like the heatmap, does not use it.)
 
-local function buildRows(view, w_width)
+local function buildRows(view, w_width, win)
     local scrollbar_width = ScrollableContainer:getScrollbarWidth()
     local padding = SPACE.xl * 2
     local time_widget_width = Screen:scaleBySize(90)
@@ -479,22 +479,29 @@ local function buildRows(view, w_width)
     local bar_indent = view.bar_indent or 0  -- the bar lines up with the text, not with a rank number
 
     -- `sql` can be a function, for queries that depend on the current date
-    local sql = type(view.sql) == "function" and view.sql() or view.sql
+    local sql = type(view.sql) == "function" and view.sql(win) or view.sql
     local items, err = queryAll(sql, view.map)
     if not items then return nil, err end
+    -- an item that goes above the ones of the query (the session in progress)
+    local pinned = view.pinned and view.pinned(win)
+    if pinned then table.insert(items, 1, pinned) end
     if #items == 0 then return nil, type(view.empty) == "function" and view.empty() or view.empty end
 
+    -- what the bars show: the duration, unless the view says another thing
+    local function measure(item)
+        return view.measure and view.measure(item, win) or item.duration or 0
+    end
     local longest = 0
     for _i, item in ipairs(items) do
-        longest = math.max(longest, item.duration or 0)
+        longest = math.max(longest, measure(item))
     end
 
-    local ctx = { max_width = bar_max_width }
+    local ctx = { max_width = bar_max_width, win = win }
     local row_height = view.row_height
     local rows = VerticalGroup:new{}
 
     for i, item in ipairs(items) do
-        local ratio = longest > 0 and (item.duration or 0) / longest or 0
+        local ratio = longest > 0 and measure(item) / longest or 0
         local left = VerticalGroup:new{
             align = "left",
             view.left(item, ctx),
@@ -1488,6 +1495,13 @@ local function loadSummaryData()
     return out
 end
 
+-- Cleans a top bar text: drops its leading bullet, [b] tags and the object
+-- replacement character.
+local function cleanTopBarText(s)
+    s = tostring(s or ""):gsub("^%s*\xE2\x8B\x85%s*", ""):gsub("%[/?b%]", ""):gsub("\xEF\xBF\xBC", "")
+    return (s:match("^%s*(.-)%s*$"))
+end
+
 -- Time of the current session and on the open book (nil outside the reader)
 local function getSessionInfo()
     local ui = getReaderUI()
@@ -1511,6 +1525,27 @@ local function getSessionInfo()
         saved = rows and rows[1] or 0
     end
     return session, session + saved
+end
+
+-- The session in progress by the clock (now minus its start, as the "Session" figure of the summary), or nil outside
+-- the reader. (a field, not a local: the file is at Lua's limit of 200 top-level locals)
+function ShowLongestSessionsWindow.currentSession()
+    local seconds = getSessionInfo()
+    if not seconds then return nil end
+    local ui = getReaderUI()
+    local topbar = ui.view and ui.view.topbar
+    local title = cleanTopBarText(topbar and topbar.title)
+    if title == "" then
+        local props = ui.doc_props or {}
+        title = props.display_title or props.title or _("Unknown")
+    end
+    return {
+        current = true,
+        title = title,
+        duration = seconds,
+        start_time = os.time() - seconds,
+        book = ui.statistics and tonumber(ui.statistics.id_curr_book),
+    }
 end
 
 -- The session in progress, read from the statistics plugin BEFORE insertDB() (the same snapshot as the sessions
@@ -1887,13 +1922,6 @@ local function formatPages(v)
     v = tonumber(v) or 0
     if v == math.floor(v) then return string.format("%d", v) end
     return string.format("%.1f", v)
-end
-
--- Cleans a top bar text: drops its leading bullet, [b] tags and the object
--- replacement character.
-local function cleanTopBarText(s)
-    s = tostring(s or ""):gsub("^%s*\xE2\x8B\x85%s*", ""):gsub("%[/?b%]", ""):gsub("\xEF\xBF\xBC", "")
-    return (s:match("^%s*(.-)%s*$"))
 end
 
 -- ── Exact sessions: summary and list for the explain window ──────────────────
@@ -3933,39 +3961,6 @@ local VIEWS = {
         left = textLabel("label"),
     },
     {
-        title = _("Longest Reading Sessions"),
-        empty = _("No session data found"),
-        row_height = ROW_HEIGHT_TALL,
-        sql = [[
-            SELECT book.title, wpm_stat_data.duration, wpm_stat_data.start_time
-            FROM wpm_stat_data
-            INNER JOIN book ON wpm_stat_data.id_book = book.id
-            WHERE wpm_stat_data.start_time > 0
-            ORDER BY wpm_stat_data.duration DESC
-            LIMIT 200;
-        ]],
-        map = function(row)
-            return { title = row[1] or _("Unknown"), duration = tonumber(row[2]), start_time = tonumber(row[3]) }
-        end,
-        -- two lines: the book's title and the date
-        left = function(item, ctx)
-            return VerticalGroup:new{
-                align = "left",
-                TextWidget:new{
-                    text = item.title,
-                    face = getFace(FONT_TEXT),
-                    max_width = ctx.max_width,
-                    ellipsis = true,
-                },
-                TextWidget:new{
-                    text = formatDateTime(item.start_time),
-                    face = getFace(FONT_CAPTION),
-                    fgcolor = COLOR_MUTED,
-                },
-            }
-        end,
-    },
-    {
         title = _("Time per Device"),
         empty = _("No device data found"),
         row_height = ROW_HEIGHT_NORMAL,
@@ -4168,6 +4163,109 @@ local VIEWS = {
             }
         end,
     },
+    {
+        -- a two-finger swipe up or down changes the order (win.session_sort, see onMonthSwipe)
+        session_sorts = { "duration", "recent", "pages" },
+        title = _("Longest Reading Sessions"),
+        short_title = _("Longest Sessions"),  -- when the title and the order do not fit together
+        -- the order in use, next to the title
+        subtitle = function(win)
+            local sort = win and win.session_sort
+            if sort == "recent" then return _("newest first") end
+            if sort == "pages" then return _("biggest book first") end
+            return _("longest first")
+        end,
+        measure = function(item, win)
+            if win and win.session_sort == "pages" then return item.pages or 0 end
+        end,
+        empty = _("No session data found"),
+        row_height = ROW_HEIGHT_TALL,
+        -- the session in progress, always the first row
+        pinned = function()
+            local cur = ShowLongestSessionsWindow.currentSession()
+            -- size of the book: its stable pages, or its screens when it has none
+            if cur then
+                local ui = getReaderUI()
+                pcall(function()
+                    if ui.pagemap:wantsPageLabels() then cur.pages = tonumber((ui.pagemap:getLastPageLabel(true))) end
+                end)
+                if not cur.pages then pcall(function() cur.pages = ui.document:getPageCount() end) end
+            end
+            return cur
+        end,
+        sql = function(win)
+            -- size of each book: the stable total saved with its most recent session that has one, else the screens
+            -- of the book table
+            local size, join = "COALESCE(s.screens, 0)", ""
+            for _i, name in ipairs(queryAll("PRAGMA table_info(wpm_stat_data)",
+                    function(row) return tostring(row[2]) end) or {}) do
+                if name == "ref_total" then
+                    size = "COALESCE(r.ref_total, s.screens, 0)"
+                    -- SQLite takes ref_total from the row of the MAX(start_time)
+                    join = [[
+                        LEFT JOIN (SELECT id_book, ref_total, MAX(start_time) FROM wpm_stat_data
+                                   WHERE ref_total > 0 GROUP BY id_book) r ON r.id_book = s.id_book ]]
+                end
+            end
+            -- always the same sessions (the 200 longest): the order only changes how they are listed
+            local orders = {
+                duration = "duration DESC",
+                recent = "start_time DESC",
+                pages = "pages DESC, title, duration DESC",  -- biggest books first
+            }
+            -- opening the window saves the session in progress: its row is left out, so it is not listed twice
+            local skip = ""
+            local cur = ShowLongestSessionsWindow.currentSession()
+            if cur and cur.book then
+                skip = string.format(
+                    "AND NOT (wpm_stat_data.id_book = %d AND wpm_stat_data.start_time + wpm_stat_data.duration > %d)",
+                    cur.book, cur.start_time)
+            end
+            return [[
+                SELECT s.title, s.duration AS duration, s.start_time AS start_time, ]] .. size .. [[ AS pages
+                FROM (
+                    SELECT book.title AS title, book.pages AS screens, wpm_stat_data.id_book AS id_book,
+                           wpm_stat_data.duration AS duration, wpm_stat_data.start_time AS start_time
+                    FROM wpm_stat_data
+                    INNER JOIN book ON wpm_stat_data.id_book = book.id
+                    WHERE wpm_stat_data.start_time > 0 ]] .. skip .. [[
+
+                    ORDER BY wpm_stat_data.duration DESC
+                    LIMIT 200
+                ) s ]] .. join .. [[
+
+                ORDER BY ]] .. orders[win and win.session_sort or "duration"]
+        end,
+        map = function(row)
+            return { title = row[1] or _("Unknown"), duration = tonumber(row[2]), start_time = tonumber(row[3]),
+                pages = tonumber(row[4]) or 0 }
+        end,
+        -- two lines: the book's title and the date
+        left = function(item, ctx)
+            local date = formatDateTime(item.start_time)
+            if item.current then date = _("Current session") .. TITLE_SEPARATOR .. date end
+            if ctx.win and ctx.win.session_sort == "pages" then
+                date = date .. TITLE_SEPARATOR .. string.format(_("%s-page book"), formatPages(item.pages))
+            end
+            return VerticalGroup:new{
+                align = "left",
+                TextWidget:new{
+                    text = item.title,
+                    face = getFace(FONT_TEXT),
+                    bold = item.current,
+                    max_width = ctx.max_width,
+                    ellipsis = true,
+                },
+                TextWidget:new{
+                    text = date,
+                    face = getFace(FONT_CAPTION),
+                    bold = item.current,
+                    fgcolor = item.current and COLOR_TEXT or COLOR_MUTED,
+                    max_width = ctx.max_width,
+                },
+            }
+        end,
+    },
 }
 
 -- ── Main window ──────────────────────────────────────────────────────────────
@@ -4205,7 +4303,7 @@ function ShowLongestSessionsWindow:_buildUI()
         if not widgets then return fail(err) end
         body = widgets
     else
-        local rows, num_items, row_height, items = buildRows(view_def, w_width)
+        local rows, num_items, row_height, items = buildRows(view_def, w_width, self)
         -- on failure the second value is the message
         if not rows then return fail(num_items) end
 
@@ -4244,6 +4342,21 @@ function ShowLongestSessionsWindow:_buildUI()
         face = getFace(FONT_CAPTION),
         fgcolor = COLOR_MUTED,
     }
+    -- a view can say something more after its title, smaller and on the same baseline
+    if view_def.subtitle then
+        local subtitle = TextWidget:new{
+            text = view_def.subtitle(self), face = getFace(FONT_CAPTION), fgcolor = COLOR_MUTED,
+        }
+        local avail = w_width - counter_w - 2 * SPACE.xl - subtitle:getSize().w
+        if title_widget:getSize().w > avail then
+            title_widget:free()
+            title_widget = TextWidget:new{
+                text = view_def.short_title or title_text, face = getFace(FONT_TITLE), bold = true,
+                fgcolor = COLOR_TEXT, max_width = avail, ellipsis = true,
+            }
+        end
+        title_widget = ShowLongestSessionsWindow.baselineRow(title_widget, subtitle)
+    end
     local title_h = title_widget:getSize().h
     local title_row = HorizontalGroup:new{
         align = "center",
@@ -4623,9 +4736,22 @@ function ShowLongestSessionsWindow:replaceWith(fields)
 end
 
 -- Two-finger swipe left / right: in the Month view, previous / next month (not past the current month);
--- in the Today view (a day or its hours), previous / next day (not past today)
+-- in the Today view (a day or its hours), previous / next day (not past today).
+-- Two-finger swipe up / down in the sessions list: next / previous order (by duration, most recent first, biggest book)
 function ShowLongestSessionsWindow:onMonthSwipe(arg, ges)
     self.ignore_hold = nil
+    local sorts = VIEWS[self.current_view].session_sorts
+    if sorts then
+        local move = ges and ((ges.direction == "north" and 1) or (ges.direction == "south" and -1))
+        if move then
+            local current = 1
+            for i, name in ipairs(sorts) do
+                if name == self.session_sort then current = i end
+            end
+            self:replaceWith{ current_view = self.current_view, session_sort = sorts[(current - 1 + move) % #sorts + 1] }
+        end
+        return true
+    end
     local build = VIEWS[self.current_view].build
     if build ~= buildMonthView and build ~= buildTodayView then return false end
     local BD = require("ui/bidi")

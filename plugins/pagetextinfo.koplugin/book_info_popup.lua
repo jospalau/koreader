@@ -1,3 +1,6 @@
+-- Module of the pagetextinfo plugin. Loaded from main.lua at top level:
+--     require("book_info_popup")(PageTextInfo)
+
 --[[
 Book Info Popup (table layout)
 Structured popup replacing onShowTextProperties plain TextViewer.
@@ -503,25 +506,25 @@ function BookInfoPopup:onCloseWidget()
 end
 
 -- ── Registration ──────────────────────────────────────────────────────────────
+-- The events reach the plugin, so the handlers are methods of PageTextInfo (the reader is self.ui).
+-- In a PDF they do nothing and the event goes on, as before.
 
-Dispatcher:registerAction("text_properties", {
-    category  = "none",
-    event     = "ShowTextProperties",
-    title     = "Show text properties",
-    general   = true,
-    separator = true,
-})
+return function(PageTextInfo)
+    Dispatcher:registerAction("text_properties", {
+        category  = "none",
+        event     = "ShowTextProperties",
+        title     = "Show text properties",
+        general   = true,
+        separator = true,
+    })
 
-local ReaderUI = require("apps/reader/readerui")
-local _orig    = ReaderUI.registerKeyEvents
+    local function isPdf(ui)
+        return ui.document and require("util").getFileNameSuffix(ui.document.file) == "pdf"
+    end
 
-ReaderUI.registerKeyEvents = function(self)
-    if _orig then _orig(self) end
-    local util = require("util")
-    local is_pdf = self.document and util.getFileNameSuffix(self.document.file) == "pdf"
-    if is_pdf then return end
-    self.onShowTextProperties = function(this)
-        UIManager:show(BookInfoPopup:new{ ui = this })
+    function PageTextInfo:onShowTextProperties()
+        if isPdf(self.ui) then return end
+        UIManager:show(BookInfoPopup:new{ ui = self.ui })
         return true
     end
 end

@@ -1,7 +1,11 @@
 --[[
     Track Reading Location v1.1.0
 
-    This patch remembers the last "confirmed" reading position (the furthest page
+    Module of the pagetextinfo plugin. Loaded from main.lua at top level, after
+    PageTextInfo:_closeLocationBubble is defined (next to the other requires):
+        require("track-reading-location")(PageTextInfo)
+
+    This module remembers the last "confirmed" reading position (the furthest page
     you've actually read) for the book you're currently reading.
 
     If you page backward more than one page - one page at a time or in a single
@@ -56,7 +60,7 @@
     The reference page is saved per book, so a pending prompt will still be there
     if you close the book and reopen it later.
 
-    This patch works for both paginated documents (PDF, CBZ, DjVu...) and
+    It works for both paginated documents (PDF, CBZ, DjVu...) and
     reflowable documents (EPUB, FB2...).
 --]]
 
@@ -84,8 +88,6 @@ local _ = require("gettext")
 local T = require("ffi/util").template
 
 local Screen = Device.screen
-
-logger.dbg("ReadingLocationTracker Patch: Loading...")
 
 local SETTING_SHOW_BUTTON = "readingloc_show_floating_button"
 -- Independent display toggles for the floating button's content (all
@@ -1018,303 +1020,326 @@ end
      Hooks
 ----------------------------------------------------------------------- ]]
 
--- Paint the overlay as part of the normal page compositing (same spot
--- ReaderView paints its dogear/footer/page-flip overlays), so it never
--- becomes a separate top-level window that could swallow input.
-local orig_view_paintTo = ReaderView.paintTo
-ReaderView.paintTo = function(self, bb, x, y)
-    orig_view_paintTo(self, bb, x, y)
-    local ui = self.ui
-    if ui and ui._rlt_overlay then
-        ui._rlt_overlay:paintTo(bb, x, y)
-    end
-end
-
-local function hookPageUpdate(module_name)
-    local ok, Module = pcall(require, module_name)
-    if not ok or not Module then
-        logger.warn("ReadingLocationTracker: could not load", module_name)
-        return
-    end
-
-    local orig_onPageUpdate = Module.onPageUpdate
-    Module.onPageUpdate = function(self, new_page_no, ...)
-        orig_onPageUpdate(self, new_page_no, ...)
-        local ok_update, err = pcall(ReadingLocationTracker.onPageUpdate, self, new_page_no)
-        if not ok_update then
-            logger.warn("ReadingLocationTracker: onPageUpdate error:", err)
+local function installHooks()
+    -- Paint the overlay as part of the normal page compositing (same spot
+    -- ReaderView paints its dogear/footer/page-flip overlays), so it never
+    -- becomes a separate top-level window that could swallow input.
+    local orig_view_paintTo = ReaderView.paintTo
+    ReaderView.paintTo = function(self, bb, x, y)
+        orig_view_paintTo(self, bb, x, y)
+        local ui = self.ui
+        if ui and ui._rlt_overlay then
+            ui._rlt_overlay:paintTo(bb, x, y)
         end
     end
-end
 
-hookPageUpdate("apps/reader/modules/readerpaging")
-hookPageUpdate("apps/reader/modules/readerrolling")
-
-local orig_saveSettings = ReaderUI.saveSettings
-ReaderUI.saveSettings = function(self, ...)
-    if self._rlt_anchor then
-        pcall(ReadingLocationTracker.creditCurrentPage, self)   -- the page being read when the book is closed
-        local ok, err = pcall(function()
-            self.doc_settings:saveSetting("readingloc_anchor", ReadingLocationTracker.syncAnchor(self))
-            self.doc_settings:saveSetting("readingloc_anchor_xp", self._rlt_anchor_xp)
-        end)
-        if not ok then
-            logger.warn("ReadingLocationTracker: saveSettings error:", err)
+    local function hookPageUpdate(module_name)
+        local ok, Module = pcall(require, module_name)
+        if not ok or not Module then
+            logger.warn("ReadingLocationTracker: could not load", module_name)
+            return
         end
-    end
-    return orig_saveSettings(self, ...)
-end
 
--- Menu: "Go to furthest reading location" (tap = jump, hold = settings submenu with
--- the button-visibility toggle and its display checkboxes), right below
--- ReaderLink's own "Go forward to next location".
-local orig_link_addToMainMenu = ReaderLink.addToMainMenu
-ReaderLink.addToMainMenu = function(self, menu_items)
-    orig_link_addToMainMenu(self, menu_items)
-
-    local ui = self.ui
-    menu_items.go_to_furthest_reading_location = {
-        text = _("Go to furthest reading location (hold for settings)"),
-        callback = function()
-            ReadingLocationTracker.goToFurthestReadingLocation(ui)
-        end,
-        -- Tapping this item must run the jump directly, so the settings
-        -- can't be a normal `sub_item_table` (TouchMenu always opens that
-        -- on tap instead of running `callback`). Holding manually replicates
-        -- what TouchMenu:onMenuSelect does for a `sub_item_table` entry, so
-        -- it opens exactly like a native submenu (back navigation included).
-        hold_callback = function(touchmenu_instance, item)
-            local overlay = ui._rlt_overlay
-            -- Force the button to show while previewing these settings -
-            -- even if you're already at the furthest reading location, where it
-            -- wouldn't normally appear - so changes are visible right away
-            -- without needing an actual pending "go back" prompt to look at.
-            if overlay then
-                overlay.anchor = ui._rlt_current_page or overlay.anchor
-                overlay.side = overlay.side or "bottom_right"
-                overlay.visible = ReadingLocationTracker.isFloatingButtonEnabled()
-                -- Also show the mirrored docking, so both corners can be
-                -- compared while adjusting these settings.
-                overlay.preview_both_sides = true
-                refreshFloatingButtonPreview(ui, true)
+        local orig_onPageUpdate = Module.onPageUpdate
+        Module.onPageUpdate = function(self, new_page_no, ...)
+            orig_onPageUpdate(self, new_page_no, ...)
+            local ok_update, err = pcall(ReadingLocationTracker.onPageUpdate, self, new_page_no)
+            if not ok_update then
+                logger.warn("ReadingLocationTracker: onPageUpdate error:", err)
             end
+        end
+    end
 
-            -- However you leave this settings screen - going back up, or
-            -- closing the whole menu outright - stop forcing the preview
-            -- and let the button go back to reflecting the real page state,
-            -- as if these settings had never been touched.
-            local orig_backToUpperMenu = touchmenu_instance.backToUpperMenu
-            local orig_closeMenu = touchmenu_instance.closeMenu
-            local function exitPreview()
-                touchmenu_instance.backToUpperMenu = orig_backToUpperMenu
-                touchmenu_instance.closeMenu = orig_closeMenu
+    hookPageUpdate("apps/reader/modules/readerpaging")
+    hookPageUpdate("apps/reader/modules/readerrolling")
+
+    local orig_saveSettings = ReaderUI.saveSettings
+    ReaderUI.saveSettings = function(self, ...)
+        if self._rlt_anchor then
+            pcall(ReadingLocationTracker.creditCurrentPage, self)   -- the page being read when the book is closed
+            local ok, err = pcall(function()
+                self.doc_settings:saveSetting("readingloc_anchor", ReadingLocationTracker.syncAnchor(self))
+                self.doc_settings:saveSetting("readingloc_anchor_xp", self._rlt_anchor_xp)
+            end)
+            if not ok then
+                logger.warn("ReadingLocationTracker: saveSettings error:", err)
+            end
+        end
+        return orig_saveSettings(self, ...)
+    end
+
+    -- Menu: "Go to furthest reading location" (tap = jump, hold = settings submenu with
+    -- the button-visibility toggle and its display checkboxes), right below
+    -- ReaderLink's own "Go forward to next location".
+    local orig_link_addToMainMenu = ReaderLink.addToMainMenu
+    ReaderLink.addToMainMenu = function(self, menu_items)
+        orig_link_addToMainMenu(self, menu_items)
+
+        local ui = self.ui
+        menu_items.go_to_furthest_reading_location = {
+            text = _("Go to furthest reading location (hold for settings)"),
+            callback = function()
+                ReadingLocationTracker.goToFurthestReadingLocation(ui)
+            end,
+            -- Tapping this item must run the jump directly, so the settings
+            -- can't be a normal `sub_item_table` (TouchMenu always opens that
+            -- on tap instead of running `callback`). Holding manually replicates
+            -- what TouchMenu:onMenuSelect does for a `sub_item_table` entry, so
+            -- it opens exactly like a native submenu (back navigation included).
+            hold_callback = function(touchmenu_instance, item)
+                local overlay = ui._rlt_overlay
+                -- Force the button to show while previewing these settings -
+                -- even if you're already at the furthest reading location, where it
+                -- wouldn't normally appear - so changes are visible right away
+                -- without needing an actual pending "go back" prompt to look at.
                 if overlay then
-                    overlay.preview_both_sides = false
+                    overlay.anchor = ui._rlt_current_page or overlay.anchor
+                    overlay.side = overlay.side or "bottom_right"
+                    overlay.visible = ReadingLocationTracker.isFloatingButtonEnabled()
+                    -- Also show the mirrored docking, so both corners can be
+                    -- compared while adjusting these settings.
+                    overlay.preview_both_sides = true
+                    refreshFloatingButtonPreview(ui, true)
                 end
-                ReadingLocationTracker.refreshOverlayVisibility(ui)
-                refreshFloatingButtonPreview(ui, true)
-            end
-            touchmenu_instance.backToUpperMenu = function(self, ...)
-                exitPreview()
-                return orig_backToUpperMenu(self, ...)
-            end
-            touchmenu_instance.closeMenu = function(self, ...)
-                exitPreview()
-                return orig_closeMenu(self, ...)
-            end
 
-            local sub_item_table = {
-                {
-                    text = _("Show button on screen"),
-                    checked_func = function()
-                        return ReadingLocationTracker.isFloatingButtonEnabled()
-                    end,
-                    callback = function()
-                        local enabled = not ReadingLocationTracker.isFloatingButtonEnabled()
-                        ReadingLocationTracker.setFloatingButtonEnabled(enabled)
-                        -- Directly tied to this setting while previewing, so
-                        -- it appears/disappears the moment you toggle it.
-                        if ui._rlt_overlay then
-                            ui._rlt_overlay.visible = enabled
-                        end
-                        refreshFloatingButtonPreview(ui, true)
-                    end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Mode: %1"), ReadingLocationTracker.isPercentageModeEnabled()
-                            and _("Percentage") or _("Page number"))
-                    end,
-                    -- No checked_func on this item (it's a cycling text
-                    -- toggle, not a checkbox), so TouchMenu:onMenuSelect
-                    -- would otherwise close the menu on tap - and, since it
-                    -- also skips the auto-updateItems() it does for checked/
-                    -- checked_func items, the text_func label needs a manual
-                    -- refresh here too, or it'd keep showing the old mode.
-                    keep_menu_open = true,
-                    callback = function(touchmenu_instance)
-                        ReadingLocationTracker.setPercentageModeEnabled(not ReadingLocationTracker.isPercentageModeEnabled())
-                        refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
-                        if touchmenu_instance then
-                            touchmenu_instance:updateItems()
-                        end
-                    end,
-                },
-                {
-                    text = _("Show full text"),
-                    checked_func = function()
-                        return ReadingLocationTracker.isFullTextEnabled()
-                    end,
-                    callback = function()
-                        ReadingLocationTracker.setFullTextEnabled(not ReadingLocationTracker.isFullTextEnabled())
-                        refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
-                    end,
-                },
-                {
-                    text = _("Show location/page number"),
-                    -- "Go back to page"/"Go back to" doesn't make sense
-                    -- without a value next to it, so this is forced on (and
-                    -- locked) while "Show full text" is on - see
-                    -- isPageNumberEnabled().
-                    enabled_func = function()
-                        return not ReadingLocationTracker.isFullTextEnabled()
-                    end,
-                    checked_func = function()
-                        return ReadingLocationTracker.isPageNumberEnabled()
-                    end,
-                    callback = function()
-                        ReadingLocationTracker.setPageNumberEnabled(not ReadingLocationTracker.isPageNumberEnabled())
-                        refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
-                    end,
-                },
-                {
-                    text_func = function()
-                        return _("Show dismiss button") .. (ReadingLocationTracker.isDismissButtonEnabled() and "" or " (hold to dismiss)")
-                    end,
-                    checked_func = function()
-                        return ReadingLocationTracker.isDismissButtonEnabled()
-                    end,
-                    callback = function()
-                        ReadingLocationTracker.setDismissButtonEnabled(not ReadingLocationTracker.isDismissButtonEnabled())
-                        refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
-                    end,
-                },
-                {
-                    text = _("Show shadow"),
-                    checked_func = function()
-                        return ReadingLocationTracker.isShadowEnabled()
-                    end,
-                    callback = function()
-                        ReadingLocationTracker.setShadowEnabled(not ReadingLocationTracker.isShadowEnabled())
-                        refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
-                    end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Bottom offset: %1"), ReadingLocationTracker.getBottomOffset())
-                    end,
-                    keep_menu_open = true,
-                    callback = function(touchmenu_instance)
-                        showOffsetSpinWidget(ui, touchmenu_instance,
-                            _("Bottom offset"),
-                            _("Extra distance the button is docked away from the bottom edge of the screen. Applies to both corners."),
-                            ReadingLocationTracker.getBottomOffset,
-                            ReadingLocationTracker.setBottomOffset)
-                    end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Side offset: %1"), ReadingLocationTracker.getSideOffset())
-                    end,
-                    keep_menu_open = true,
-                    callback = function(touchmenu_instance)
-                        showOffsetSpinWidget(ui, touchmenu_instance,
-                            _("Side offset"),
-                            _("Extra distance the button is docked away from the left/right edge of the screen, whichever corner it's currently in. Applies to both corners."),
-                            ReadingLocationTracker.getSideOffset,
-                            ReadingLocationTracker.setSideOffset)
-                    end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Button radius: %1"), ReadingLocationTracker.getButtonRadius())
-                    end,
-                    keep_menu_open = true,
-                    callback = function(touchmenu_instance)
-                        showOffsetSpinWidget(ui, touchmenu_instance,
-                            _("Button radius"),
-                            _("Corner roundness of the button, from 0 (square) up to fully rounded (pill/circle)."),
-                            ReadingLocationTracker.getButtonRadius,
-                            ReadingLocationTracker.setButtonRadius,
-                            { value_max = BUTTON_RADIUS_DEFAULT, default_value = BUTTON_RADIUS_DEFAULT })
-                    end,
-                },
-            }
-            table.insert(touchmenu_instance.item_table_stack, touchmenu_instance.item_table)
-            item.menu_item_id = item.menu_item_id or tostring(item)
-            touchmenu_instance.parent_id = item.menu_item_id
-            touchmenu_instance.item_table = sub_item_table
-            touchmenu_instance:updateItems(1)
-        end,
-    }
+                -- However you leave this settings screen - going back up, or
+                -- closing the whole menu outright - stop forcing the preview
+                -- and let the button go back to reflecting the real page state,
+                -- as if these settings had never been touched.
+                local orig_backToUpperMenu = touchmenu_instance.backToUpperMenu
+                local orig_closeMenu = touchmenu_instance.closeMenu
+                local function exitPreview()
+                    touchmenu_instance.backToUpperMenu = orig_backToUpperMenu
+                    touchmenu_instance.closeMenu = orig_closeMenu
+                    if overlay then
+                        overlay.preview_both_sides = false
+                    end
+                    ReadingLocationTracker.refreshOverlayVisibility(ui)
+                    refreshFloatingButtonPreview(ui, true)
+                end
+                touchmenu_instance.backToUpperMenu = function(self, ...)
+                    exitPreview()
+                    return orig_backToUpperMenu(self, ...)
+                end
+                touchmenu_instance.closeMenu = function(self, ...)
+                    exitPreview()
+                    return orig_closeMenu(self, ...)
+                end
 
-    menu_items.set_current_page_as_reading_location = {
-        text = _("Set current page as reading location"),
-        enabled_func = function()
-            return not ReadingLocationTracker.isAtReadingLocation(ui)
-        end,
-        callback = function()
-            ReadingLocationTracker.setCurrentPageAsReadingLocation(ui)
-        end,
-    }
-end
+                local sub_item_table = {
+                    {
+                        text = _("Show button on screen"),
+                        checked_func = function()
+                            return ReadingLocationTracker.isFloatingButtonEnabled()
+                        end,
+                        callback = function()
+                            local enabled = not ReadingLocationTracker.isFloatingButtonEnabled()
+                            ReadingLocationTracker.setFloatingButtonEnabled(enabled)
+                            -- Directly tied to this setting while previewing, so
+                            -- it appears/disappears the moment you toggle it.
+                            if ui._rlt_overlay then
+                                ui._rlt_overlay.visible = enabled
+                            end
+                            refreshFloatingButtonPreview(ui, true)
+                        end,
+                    },
+                    {
+                        text_func = function()
+                            return T(_("Mode: %1"), ReadingLocationTracker.isPercentageModeEnabled()
+                                and _("Percentage") or _("Page number"))
+                        end,
+                        -- No checked_func on this item (it's a cycling text
+                        -- toggle, not a checkbox), so TouchMenu:onMenuSelect
+                        -- would otherwise close the menu on tap - and, since it
+                        -- also skips the auto-updateItems() it does for checked/
+                        -- checked_func items, the text_func label needs a manual
+                        -- refresh here too, or it'd keep showing the old mode.
+                        keep_menu_open = true,
+                        callback = function(touchmenu_instance)
+                            ReadingLocationTracker.setPercentageModeEnabled(not ReadingLocationTracker.isPercentageModeEnabled())
+                            refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
+                            if touchmenu_instance then
+                                touchmenu_instance:updateItems()
+                            end
+                        end,
+                    },
+                    {
+                        text = _("Show full text"),
+                        checked_func = function()
+                            return ReadingLocationTracker.isFullTextEnabled()
+                        end,
+                        callback = function()
+                            ReadingLocationTracker.setFullTextEnabled(not ReadingLocationTracker.isFullTextEnabled())
+                            refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
+                        end,
+                    },
+                    {
+                        text = _("Show location/page number"),
+                        -- "Go back to page"/"Go back to" doesn't make sense
+                        -- without a value next to it, so this is forced on (and
+                        -- locked) while "Show full text" is on - see
+                        -- isPageNumberEnabled().
+                        enabled_func = function()
+                            return not ReadingLocationTracker.isFullTextEnabled()
+                        end,
+                        checked_func = function()
+                            return ReadingLocationTracker.isPageNumberEnabled()
+                        end,
+                        callback = function()
+                            ReadingLocationTracker.setPageNumberEnabled(not ReadingLocationTracker.isPageNumberEnabled())
+                            refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
+                        end,
+                    },
+                    {
+                        text_func = function()
+                            return _("Show dismiss button") .. (ReadingLocationTracker.isDismissButtonEnabled() and "" or " (hold to dismiss)")
+                        end,
+                        checked_func = function()
+                            return ReadingLocationTracker.isDismissButtonEnabled()
+                        end,
+                        callback = function()
+                            ReadingLocationTracker.setDismissButtonEnabled(not ReadingLocationTracker.isDismissButtonEnabled())
+                            refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
+                        end,
+                    },
+                    {
+                        text = _("Show shadow"),
+                        checked_func = function()
+                            return ReadingLocationTracker.isShadowEnabled()
+                        end,
+                        callback = function()
+                            ReadingLocationTracker.setShadowEnabled(not ReadingLocationTracker.isShadowEnabled())
+                            refreshFloatingButtonPreview(ui, ui._rlt_overlay and ui._rlt_overlay.visible)
+                        end,
+                    },
+                    {
+                        text_func = function()
+                            return T(_("Bottom offset: %1"), ReadingLocationTracker.getBottomOffset())
+                        end,
+                        keep_menu_open = true,
+                        callback = function(touchmenu_instance)
+                            showOffsetSpinWidget(ui, touchmenu_instance,
+                                _("Bottom offset"),
+                                _("Extra distance the button is docked away from the bottom edge of the screen. Applies to both corners."),
+                                ReadingLocationTracker.getBottomOffset,
+                                ReadingLocationTracker.setBottomOffset)
+                        end,
+                    },
+                    {
+                        text_func = function()
+                            return T(_("Side offset: %1"), ReadingLocationTracker.getSideOffset())
+                        end,
+                        keep_menu_open = true,
+                        callback = function(touchmenu_instance)
+                            showOffsetSpinWidget(ui, touchmenu_instance,
+                                _("Side offset"),
+                                _("Extra distance the button is docked away from the left/right edge of the screen, whichever corner it's currently in. Applies to both corners."),
+                                ReadingLocationTracker.getSideOffset,
+                                ReadingLocationTracker.setSideOffset)
+                        end,
+                    },
+                    {
+                        text_func = function()
+                            return T(_("Button radius: %1"), ReadingLocationTracker.getButtonRadius())
+                        end,
+                        keep_menu_open = true,
+                        callback = function(touchmenu_instance)
+                            showOffsetSpinWidget(ui, touchmenu_instance,
+                                _("Button radius"),
+                                _("Corner roundness of the button, from 0 (square) up to fully rounded (pill/circle)."),
+                                ReadingLocationTracker.getButtonRadius,
+                                ReadingLocationTracker.setButtonRadius,
+                                { value_max = BUTTON_RADIUS_DEFAULT, default_value = BUTTON_RADIUS_DEFAULT })
+                        end,
+                    },
+                }
+                table.insert(touchmenu_instance.item_table_stack, touchmenu_instance.item_table)
+                item.menu_item_id = item.menu_item_id or tostring(item)
+                touchmenu_instance.parent_id = item.menu_item_id
+                touchmenu_instance.item_table = sub_item_table
+                touchmenu_instance:updateItems(1)
+            end,
+        }
 
--- Place the new items right after "go_to_next_location" in the reader's
--- Navigation submenu, in order: "go to furthest reading location", then
--- "set current page as reading location".
-local ok_order, reader_menu_order = pcall(require, "ui/elements/reader_menu_order")
-if ok_order and reader_menu_order and reader_menu_order.navi then
-    local navi = reader_menu_order.navi
-    local insert_at = #navi + 1
-    for i, key in ipairs(navi) do
-        if key == "go_to_previous_location" then
-            insert_at = i
-            break
-        end
+        menu_items.set_current_page_as_reading_location = {
+            text = _("Set current page as reading location"),
+            enabled_func = function()
+                return not ReadingLocationTracker.isAtReadingLocation(ui)
+            end,
+            callback = function()
+                ReadingLocationTracker.setCurrentPageAsReadingLocation(ui)
+            end,
+        }
     end
 
-    table.insert(navi, insert_at, "go_to_furthest_reading_location")
-    table.insert(navi, insert_at + 1, "set_current_page_as_reading_location")
+    -- Place the new items right after "go_to_next_location" in the reader's
+    -- Navigation submenu, in order: "go to furthest reading location", then
+    -- "set current page as reading location".
+    local ok_order, reader_menu_order = pcall(require, "ui/elements/reader_menu_order")
+    if ok_order and reader_menu_order and reader_menu_order.navi then
+        local navi = reader_menu_order.navi
+        local insert_at = #navi + 1
+        for i, key in ipairs(navi) do
+            if key == "go_to_previous_location" then
+                insert_at = i
+                break
+            end
+        end
+
+        table.insert(navi, insert_at, "go_to_furthest_reading_location")
+        table.insert(navi, insert_at + 1, "set_current_page_as_reading_location")
+    end
+
+    -- Register as a dispatchable action so it can be bound to a gesture, a
+    -- profile, or a physical button via KOReader's gesture manager.
+    Dispatcher:registerAction("go_to_furthest_reading_location", {
+        category = "none",
+        event = "GoToFurthestReadingLocation",
+        title = _("Go to furthest reading location"),
+        reader = true,
+    })
+
+    ReaderUI.onGoToFurthestReadingLocation = function(self)
+        ReadingLocationTracker.goToFurthestReadingLocation(self)
+        return true
+    end
+
+    -- Register as a second, standalone dispatchable action - not tied to any
+    -- menu entry - so the current page can be accepted as the new reference
+    -- point directly from a gesture, profile, or physical button, without first
+    -- needing an active "go back" prompt to dismiss.
+    Dispatcher:registerAction("set_current_page_as_reading_location", {
+        category = "none",
+        event = "SetCurrentPageAsReadingLocation",
+        title = _("Set current page as reading location"),
+        reader = true,
+    })
+
+    ReaderUI.onSetCurrentPageAsReadingLocation = function(self)
+        ReadingLocationTracker.setCurrentPageAsReadingLocation(self)
+        return true
+    end
 end
 
--- Register as a dispatchable action so it can be bound to a gesture, a
--- profile, or a physical button via KOReader's gesture manager.
-Dispatcher:registerAction("go_to_furthest_reading_location", {
-    category = "none",
-    event = "GoToFurthestReadingLocation",
-    title = _("Go to furthest reading location"),
-    reader = true,
-})
+local hooks_installed = false
 
-ReaderUI.onGoToFurthestReadingLocation = function(self)
-    ReadingLocationTracker.goToFurthestReadingLocation(self)
-    return true
+return function(PageTextInfo)
+    -- The classes are patched only once, even if the plugin is loaded again
+    if not hooks_installed then
+        hooks_installed = true
+        installHooks()
+    end
+
+    -- Replaces the function of the same name in main.lua (used by its north/east swipes): same behaviour, but
+    -- going through the tracker so the saved position (xpointer in reflowable books) is updated too
+    function PageTextInfo:_closeLocationBubble(go_to_page)
+        local overlay = self.ui and self.ui._rlt_overlay
+        if not (overlay and overlay.visible) then return false end
+        if go_to_page then
+            ReadingLocationTracker.onGoBack(self.ui)
+        else
+            ReadingLocationTracker.onCancel(self.ui)
+        end
+        return true
+    end
 end
-
--- Register as a second, standalone dispatchable action - not tied to any
--- menu entry - so the current page can be accepted as the new reference
--- point directly from a gesture, profile, or physical button, without first
--- needing an active "go back" prompt to dismiss.
-Dispatcher:registerAction("set_current_page_as_reading_location", {
-    category = "none",
-    event = "SetCurrentPageAsReadingLocation",
-    title = _("Set current page as reading location"),
-    reader = true,
-})
-
-ReaderUI.onSetCurrentPageAsReadingLocation = function(self)
-    ReadingLocationTracker.setCurrentPageAsReadingLocation(self)
-    return true
-end
-
-logger.dbg("ReadingLocationTracker Patch: Loaded")
