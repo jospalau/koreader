@@ -1901,12 +1901,25 @@ end
 -- bar "hidden", together with the page (see installCoverFramePaint).
 PageTextInfo.cover_frame_gap = 3 -- white space between the frame and the text (dp)
 
--- The cover already stretched to the screen size, or nil. Kept until the book or the screen size changes
+-- Same test as custombg for its pictures: a gray screen, or a color one with "Color rendering" off.
+-- false when it cannot be known
+local function isGrayscaleScreen()
+    local ok, color = pcall(function()
+        if type(Screen.isColorEnabled) == "function" then return Screen:isColorEnabled() end
+        if type(Screen.isColorScreen) == "function" then return Screen:isColorScreen() end
+        if type(Device.hasColorScreen) == "function" then return Device:hasColorScreen() end
+    end)
+    return ok and color == false
+end
+
+-- The cover already stretched to the screen size (in gray on a black and white screen), or nil.
+-- Kept until the book, the screen size or the color rendering changes
 function PageTextInfo:getCoverFrameImage()
     local doc = self.ui and self.ui.document
     if not doc then return nil end
     local sw, sh = Screen:getWidth(), Screen:getHeight()
-    local key = tostring(doc.file) .. "|" .. sw .. "x" .. sh
+    local gray = isGrayscaleScreen()
+    local key = tostring(doc.file) .. "|" .. sw .. "x" .. sh .. (gray and "|gray" or "")
     local c = self._cover_frame
     if c and c.key == key then return c.bb and c or nil end
     self:freeCoverFrame()
@@ -1916,6 +1929,13 @@ function PageTextInfo:getCoverFrameImage()
         local cover = require("apps/filemanager/filemanagerbookinfo"):getCoverImage(doc)
         if not cover then return end
         c.bb = require("ui/renderimage"):scaleBlitBuffer(cover, sw, sh, true)
+        if gray and c.bb then
+            local g = Blitbuffer.new(sw, sh, Blitbuffer.TYPE_BB8)
+            g:fill(Blitbuffer.COLOR_WHITE) -- transparent parts of the cover stay white
+            g:blitFrom(c.bb, 0, 0, 0, 0, sw, sh)
+            c.bb:free()
+            c.bb = g
+        end
     end)
     if not ok then logger.warn("pagetextinfo: cover frame image failed:", err) end
     return c.bb and c or nil
@@ -2042,8 +2062,8 @@ function PageTextInfo:paintCoverFrame(bb, x, y)
 
     local function piece(px, py, w, h)
         if w <= 0 or h <= 0 then return end
+        -- Night mode: nothing to do, the screen shows its negative, like the text and the custombg pictures
         bb:blitFrom(img.bb, x + px, y + py, px, py, w, h)
-        if Screen.night_mode then bb:invertRect(x + px, y + py, w, h) end -- the cover keeps its colors
     end
     piece(0, 0, sw, top)
     piece(0, end_y - bottom, sw, bottom)
