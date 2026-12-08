@@ -4581,43 +4581,6 @@ This is to be active only if the option flash buttons and menu items or the opti
                     end,
                 },
                 {
-                    text_func = function()
-                        local choice = self.settings:readSetting("bottom_color") or "auto"
-                        local names = { auto = _("auto"), always = _("always"), never = _("never") }
-                        return T(_("Bottom picture in color: %1"), names[choice] or names.auto)
-                    end,
-                    help_text = _([[Show the bottom picture (bookshelf hero / cover text of custombg) in color. Auto: only when the screen is a color one with color rendering on. Always / never: forced. Needs a custombg that supports it.]]),
-                    keep_menu_open = true,
-                    sub_item_table = (function()
-                        local items = {}
-                        local choices = {
-                            { "auto", _("Auto (color on a color screen)") },
-                            { "always", _("Always color") },
-                            { "never", _("Never (grays)") },
-                        }
-                        for _i, c in ipairs(choices) do
-                            table.insert(items, {
-                                text = c[2],
-                                radio = true,
-                                checked_func = function()
-                                    return (self.settings:readSetting("bottom_color") or "auto") == c[1]
-                                end,
-                                callback = function(touchmenu_instance)
-                                    self.settings:saveSetting("bottom_color", c[1])
-                                    self.settings:flush()
-                                    -- picture made again with the new choice (it also asks for the repaint)
-                                    local custombg = self.ui and self.ui.custombg
-                                    local mode = custombg and custombg.getBottomMode and custombg:getBottomMode()
-                                    if mode then pcall(self.buildBottomHero, self, mode) end
-                                    if touchmenu_instance then touchmenu_instance:updateItems() end
-                                    return true
-                                end,
-                            })
-                        end
-                        return items
-                    end)(),
-                },
-                {
                     text = _("Show page turn time"),
                     checked_func = function() return G_reader_settings:isTrue("show_page_turn_time") end,
                     help_text = _([[Show a notification with the time (in ms) it took to turn the page. The time is also always written to the log.]]),
@@ -6403,18 +6366,12 @@ local function paintHeroCorners(bb, w, h)
     bb:paintRect(w - len, h - th, len, th, c)   bb:paintRect(w - th, h - len, th, len, c)
 end
 
--- Color of the bottom picture (hero / cover text). Setting "bottom_color" of pagetextinfo.lua:
---   "auto" (default): color when the screen is a color one with color rendering on (Kaleido, Gallery...)
---   "always": color whatever the screen says (for a device that does not report its color screen well)
---   "never": grays only, as before
+-- Color of the bottom picture (hero / cover text): like the other pictures, in color only on a color screen with
+-- color rendering on.
 -- Needs a custombg that paints the colors: it must set custombg.supportsBottomColor = true and use the 4th argument
 -- of setBottomImage (the RGB32 copy). With an older custombg this is false and nothing changes.
 function PageTextInfo:wantBottomColor(custombg)
-    if not (custombg and custombg.supportsBottomColor) then return false end
-    local choice = self.settings and self.settings:readSetting("bottom_color") or "auto"
-    if choice == "never" then return false end
-    if choice == "always" then return true end
-    return PageTextInfo.screenHasColor()
+    return custombg and custombg.supportsBottomColor and PageTextInfo.screenHasColor() or false
 end
 
 -- Builds the hero picture with the current progress and hands it to the custombg plugin
