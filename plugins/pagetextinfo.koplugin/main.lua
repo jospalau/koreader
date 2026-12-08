@@ -1913,13 +1913,15 @@ local function isGrayscaleScreen()
 end
 
 -- The cover already stretched to the screen size (in gray on a black and white screen), or nil.
--- Kept until the book, the screen size or the color rendering changes
+-- Kept until the book, the screen size, the color rendering or the contrast changes
 function PageTextInfo:getCoverFrameImage()
     local doc = self.ui and self.ui.document
     if not doc then return nil end
     local sw, sh = Screen:getWidth(), Screen:getHeight()
     local gray = isGrayscaleScreen()
-    local key = tostring(doc.file) .. "|" .. sw .. "x" .. sh .. (gray and "|gray" or "")
+    local custombg = self.ui.custombg
+    local contrast = custombg and custombg.getContrast and custombg:getContrast() or 0
+    local key = tostring(doc.file) .. "|" .. sw .. "x" .. sh .. (gray and "|gray" or "") .. "|" .. contrast
     local c = self._cover_frame
     if c and c.key == key then return c.bb and c or nil end
     self:freeCoverFrame()
@@ -1936,6 +1938,8 @@ function PageTextInfo:getCoverFrameImage()
             c.bb:free()
             c.bb = g
         end
+        -- "Picture contrast" of the custombg menu, like the other pictures
+        if contrast ~= 0 and c.bb then custombg:adjustContrast(c.bb) end
     end)
     if not ok then logger.warn("pagetextinfo: cover frame image failed:", err) end
     return c.bb and c or nil

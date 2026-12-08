@@ -238,20 +238,117 @@ local function toGrayscaleBB(bb)
     return bb
 end
 
+-- ======================================================================
+-- Contrast of the pictures (background, bottom hero / cover text and the cover frame of pagetextinfo), as Bookshelf
+-- does it for its wallpaper: every gray moves away from (> 0) or towards (< 0) the middle gray of the picture.
+-- -100..100, 0 = the picture as it is (default). Values are the day mode ones: night mode shows their negative.
+-- ======================================================================
+CustomBg.CONTRAST_KEY = "custombg_contrast"
+
+function CustomBg:getContrast()
+    local v = tonumber(CFG:readSetting(CustomBg.CONTRAST_KEY)) or 0
+    return math.max(-100, math.min(100, v))
+end
+
+local function pixels(bb)
+    local t = bb:getType()
+    local bpp = (t == Blitbuffer.TYPE_BB8 and 1) or (t == Blitbuffer.TYPE_BB8A and 2)
+        or (t == Blitbuffer.TYPE_BBRGB24 and 3) or (t == Blitbuffer.TYPE_BBRGB32 and 4) or nil
+    if not bpp then return nil end
+    return require("ffi").cast("uint8_t*", bb.data), bpp, bb:getWidth(), bb:getHeight(), tonumber(bb.stride)
+end
+
+local function luma(p, i, bpp)
+    if bpp <= 2 then return p[i] end
+    return math.floor((p[i] * 77 + p[i + 1] * 150 + p[i + 2] * 29) / 256)
+end
+
+-- Median gray of a sample of the picture. `inverted`: the buffer is a mask (255 = black)
+local function medianGray(bb, inverted)
+    local p, bpp, w, h, stride = pixels(bb)
+    if not p then return nil end
+    local hist, n = {}, 0
+    for i = 0, 255 do hist[i] = 0 end
+    local step = math.max(1, math.floor(math.sqrt(w * h / 20000)))
+    for y = 0, h - 1, step do
+        for x = 0, w - 1, step do
+            local v = luma(p, y * stride + x * bpp, bpp)
+            if inverted then v = 255 - v end
+            hist[v] = hist[v] + 1
+            n = n + 1
+        end
+    end
+    local acc = 0
+    for i = 0, 255 do
+        acc = acc + hist[i]
+        if acc >= n / 2 then return i end
+    end
+    return 255
+end
+
+-- Changes bb in place (alpha is left alone). opts, all optional:
+--   pivot:      the gray that stays as it is (default: the median of bb)
+--   keep_white: pure white stays white (transparent pictures: what is not drawn must not turn gray)
+--   inverted:   bb is a mask (255 = black)
+-- Colors are only moved in brightness, so the hue does not change.
+function CustomBg:adjustContrast(bb, opts)
+    local contrast = self:getContrast()
+    if contrast == 0 or not bb then return false end
+    opts = opts or {}
+    local p, bpp, w, h, stride = pixels(bb)
+    if not p then return false end
+    local pivot = opts.pivot or medianGray(bb, opts.inverted)
+    local k = 1 + contrast / 100
+    local lut = require("ffi").new("int16_t[256]")
+    for i = 0, 255 do
+        local v = math.floor(math.max(0, math.min(255, pivot + (i - pivot) * k)) + 0.5)
+        if opts.keep_white and i == 255 then v = 255 end
+        lut[i] = v
+    end
+    local inverted = opts.inverted
+    for y = 0, h - 1 do
+        for x = 0, w - 1 do
+            local i = y * stride + x * bpp
+            if bpp <= 2 then
+                if inverted then p[i] = 255 - lut[255 - p[i]] else p[i] = lut[p[i]] end
+            else
+                local v = luma(p, i, bpp)
+                local d = lut[v] - v
+                if d ~= 0 then
+                    for c = i, i + 2 do p[c] = math.max(0, math.min(255, p[c] + d)) end
+                end
+            end
+        end
+    end
+    return true
+end
+
+-- Applies a new value to whatever is on screen
+function CustomBg:setContrast(value)
+    CFG:saveSetting(CustomBg.CONTRAST_KEY, value ~= 0 and value or nil)
+    pcall(function() CFG:flush() end)
+    -- same steps as when the color rendering changes: background and bottom picture are made again
+    -- (the cover frame of pagetextinfo notices the new value by itself when the page is repainted)
+    self:_onColorRenderingChanged()
+end
+
 -- Cache file tag: grayscale caches get their own name, so old RGB caches are never reused (and vice versa)
 local function bgCacheTag()
     return isGrayscaleScreen() and "g8_" or ""
 end
 
-local function getScaledPath(source_path)
+-- adjusted: with the contrast applied (what is shown). Without it, the picture as it is (what is analysed)
+local function getScaledPath(source_path, adjusted)
     if not source_path or source_path == "" then return nil end
+    local contrast = adjusted and CustomBg:getContrast() or 0
+    local tag = contrast ~= 0 and string.format("c%d_", contrast) or ""
     local screen_w = Device.screen:getWidth()
     local screen_h = Device.screen:getHeight()
     -- Fix: the original implementation used gsub("[^%w%.%-]","_"), which replaced every multi-byte character (e.g. Chinese) with "_",
     -- so images with different names got the same cache filename, hit the same cache and showed each other's picture.
     -- Now the full path is hashed, so each source file gets a unique cache entry (also distinguished by screen resolution).
     local cache_name = hashString(source_path .. srcStamp(source_path))
-    local cache_path = getCacheDir() .. string.format("%s%dx%d_%s.png", bgCacheTag(), screen_w, screen_h, cache_name)
+    local cache_path = getCacheDir() .. string.format("%s%s%dx%d_%s.png", tag, bgCacheTag(), screen_w, screen_h, cache_name)
     do
         local cattr = lfs.attributes(cache_path)
         if cattr and cattr.mode == "file" and (cattr.size or 0) > 1024 then
@@ -271,6 +368,7 @@ local function getScaledPath(source_path)
         src_bb:free()
         if not final_bb then return nil end
         if isGrayscaleScreen() then final_bb = toGrayscaleBB(final_bb) end
+        if contrast ~= 0 then CustomBg:adjustContrast(final_bb) end
         if final_bb:writeToFile(cache_path, "png", 75) then
             final_bb:free()
             return cache_path
@@ -297,7 +395,9 @@ local function getRotatedScaledPath(source_path)
     if not source_path or source_path == "" then return nil end
     local screen_w = Device.screen:getWidth()
     local screen_h = Device.screen:getHeight()
-    local cache_path = getCacheDir() .. string.format("rot90_%s%dx%d_%s.png",
+    local contrast = CustomBg:getContrast()
+    local cache_path = getCacheDir() .. string.format("rot90_%s%s%dx%d_%s.png",
+        contrast ~= 0 and string.format("c%d_", contrast) or "",
         bgCacheTag(), screen_w, screen_h, hashString(source_path .. srcStamp(source_path)))
     do
         local cattr = lfs.attributes(cache_path)
@@ -318,6 +418,7 @@ local function getRotatedScaledPath(source_path)
         src_bb:free()
         if not base_bb then return nil end
         if isGrayscaleScreen() then base_bb = toGrayscaleBB(base_bb) end
+        if contrast ~= 0 then CustomBg:adjustContrast(base_bb) end
         local rot_bb = nil
         if type(base_bb.rotatedCopy) == "function" then
             rot_bb = base_bb:rotatedCopy(90)
@@ -342,7 +443,7 @@ function CustomBg:getBgScaledPath(source_path)
     if doc and doc._is_rotated_by_plugin then
         return getRotatedScaledPath(source_path)
     end
-    return getScaledPath(source_path)
+    return getScaledPath(source_path, true)
 end
 
 -- ======================================================================
@@ -675,6 +776,9 @@ function CustomBg:_setOverlay(source_path)
     self._overlay_color = overlayIsColor()
     -- A "-night" image is made as the picture to be SHOWN at night (already negative): it is painted as it is, not negated again
     self._overlay_night_file = false
+    for _, pc in ipairs(pieces) do
+        self:adjustContrast(pc.bb, { pivot = 255 })
+    end
     -- (colour pieces keep their RGB and are multiplied per channel while painting, see _paintOverlay)
     for _, pc in ipairs((multiply and not self._overlay_color) and pieces or {}) do
         local pb = pc.bb
@@ -2625,6 +2729,17 @@ function CustomBg:onRedrawCurrentView() self:invalidateLineCache() end
 -- It is freed together with bb. Without it (or on a gray screen) the mask is used as always.
 function CustomBg:setBottomImage(bb, margin, as_mask, color_bb)
     self:clearBottomImage()
+    if self:getContrast() ~= 0 then
+        -- the same fixed gray for the two copies; white stays transparent
+        local ok, err = pcall(function()
+            -- bb:invert() only sets a flag: then the stored values are still the grays as painted
+            local inverted = as_mask and bb:getInverse() == 0
+            local pivot = color_bb and medianGray(color_bb) or medianGray(bb, inverted)
+            self:adjustContrast(bb, { pivot = pivot, keep_white = true, inverted = inverted })
+            self:adjustContrast(color_bb, { pivot = pivot, keep_white = true })
+        end)
+        if not ok then logger.warn("CustomBg: contrast of the bottom picture failed: " .. tostring(err)) end
+    end
     self._bottom_image = bb
     self._bottom_color_image = color_bb
     self._bottom_margin = margin or 0
@@ -4517,17 +4632,7 @@ function CustomBg:addToMainMenu(menu_items)
                     local sub = {}
                     local bg_path = getBackgroundsFolder()
                     local scene = self:getSceneMode()
-                    local scene_text = scene == SCENE_DAY and _("Day") or _("Night")
                     local current_bg_name = self:getCurrentDocBg() or _("No background")
-                    table.insert(sub, {
-                        text = _("Current mode: ") .. scene_text,
-                        keep_menu_open = true,
-                        callback = function()
-                            UIManager:show(InfoMessage:new{
-                                text = _("The background mode automatically follows the system night mode.\nWhen you toggle night mode, the background switches to the matching day/night background."),
-                            })
-                        end,
-                    })
                     table.insert(sub, {
                         text = _("Refresh image list"),
                         callback = function() self:refreshImageCache() end,
@@ -4786,6 +4891,32 @@ function CustomBg:addToMainMenu(menu_items)
                                         return table.concat(out, "\n")
                                     end)(),
                                 }, "\n"),
+                            })
+                        end,
+                    })
+
+                    -- Contrast of every kind of picture
+                    table.insert(sub, {
+                        text_func = function()
+                            return _("Picture contrast") .. ": " .. self:getContrast() .. "%"
+                        end,
+                        help_text = _("Contrast of the background, the bookshelf hero, the cover text and the cover frame. 0% shows each picture as it is; negative values make it softer, positive ones stronger."),
+                        keep_menu_open = true,
+                        separator = true,
+                        callback = function(touchmenu_instance)
+                            UIManager:show(require("ui/widget/spinwidget"):new{
+                                title_text = _("Picture contrast (%)"),
+                                value = self:getContrast(),
+                                value_min = -100,
+                                value_max = 100,
+                                value_step = 5,
+                                value_hold_step = 20,
+                                default_value = 0,
+                                ok_text = _("Apply"),
+                                callback = function(spin)
+                                    self:setContrast(spin.value)
+                                    if touchmenu_instance then touchmenu_instance:updateItems() end
+                                end,
                             })
                         end,
                     })
