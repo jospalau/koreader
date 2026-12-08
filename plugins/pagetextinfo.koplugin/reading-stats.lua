@@ -370,7 +370,7 @@ function ReadingHoursWindow:init()
 				ProgressTrack:new({
 					look = look,
 					width = track_w,
-					height = Screen:scaleBySize(10),
+					height = Screen:scaleBySize(Screen:isColorEnabled() and 10 or 6),
 					ratio = day.seconds / max_seconds,
 					color = (not Screen:isColorEnabled() and Blitbuffer.COLOR_BLACK)
 						or (is_today and look.accent or look.bar),
@@ -569,11 +569,14 @@ function ReadingHoursWindow:onShow()
 	return true
 end
 
--- Refresh only the area of the window, with "ui" (it never flashes). Without this, closing leaves the repaint with no refresh asked, and UIManager does a "partial" one of the whole screen, which every few times is a full flash
+-- Refresh only the area of the window. A real close in black and white flashes it once ("flashui") to clear ghosting.
+-- Without this, closing leaves the repaint with no refresh asked, and UIManager does a "partial" one of the whole screen, which every few times is a full flash
 function ReadingHoursWindow:onCloseWidget()
 	local region = self[1] and self[1][1] and self[1][1].dimen
+	-- no flash when it is reopened after a tap, nor on colour screens
+	local mode = (self.reopening or Screen:isColorEnabled()) and "ui" or "flashui"
 	UIManager:setDirty(nil, function()
-		return "ui", region
+		return mode, region
 	end)
 end
 
@@ -585,6 +588,7 @@ end
 function ReadingHoursWindow:onToggle()
 	local new_state = not self.show_all_days
 	G_reader_settings:saveSetting("reading_hours_show_all_days", new_state)
+	self.reopening = true
 	UIManager:close(self)
 	UIManager:show(ReadingHoursWindow:new({ live_start = self.live_start, expanded = self.expanded }), "ui")
 end
@@ -609,6 +613,7 @@ function ReadingHoursWindow:onToggleDay(date)
 		end
 	end
 	self.expanded[date] = opening
+	self.reopening = true
 	UIManager:close(self)
 	UIManager:show(ReadingHoursWindow:new({
 		live_start = self.live_start, expanded = self.expanded, scroll_y = scroll_y,
@@ -617,6 +622,7 @@ end
 
 function ReadingHoursWindow:onToggleSessions()
 	G_reader_settings:saveSetting("reading_hours_show_sessions", not self.show_sessions)
+	self.reopening = true
 	UIManager:close(self)
 	UIManager:show(ReadingHoursWindow:new({ live_start = self.live_start }), "ui")
 end
