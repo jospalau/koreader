@@ -1089,7 +1089,9 @@ function PageTextInfo:drawXPointerSavedHighlightNotes(bb, x, y)
         for _, box in ipairs(entry.boxes) do
             if box.h ~= 0 then last_box = box end
         end
-        if last_box then
+        local panel = self._panel_rect
+            and self.settings:isTrue("highlight_all_words_vocabulary_builder_and_notes") and self._panel_rect
+        if last_box and not (panel and last_box.y + last_box.h > panel.y and last_box.y < panel.y + panel.h) then
             paintNoteMark(bb, last_box)
         end
     end
@@ -1322,6 +1324,65 @@ local function paintGloss(bb, box, gloss, face, layout, faux_bold)
 end
 
 -- ─────────────────────────────────────────────────────────────────────────────
+
+-- "Interlinear" style, the alternative to the dotted underline + chip (setting "vocabulary_style"):
+-- a thin bracket under the word and the translation in italics between the lines, without box.
+-- The layout of the book is not changed: the translation is fitted between its lines.
+local SETTING_VOCAB_STYLE = "vocabulary_style"   -- nil / "chip" or "interlinear"
+local INTERLINEAR_SCALE = 0.50                   -- gloss size relative to a line at 100%
+local INTERLINEAR_SHIFT = 0                      -- moves the gloss down (> 0) or up (< 0), in pixels
+local INTERLINEAR_TICK  = Screen:scaleBySize(4)  -- height of the two ends of the bracket
+local INTERLINEAR_LINE  = Screen:scaleBySize(1)  -- thickness of the bracket
+local INTERLINEAR_HALO  = Screen:scaleBySize(1)  -- white outline around the letters
+
+-- └──────┘ under the word; `y` is the horizontal line
+local function paintBracket(bb, x, y, w)
+    local t, tick = INTERLINEAR_LINE, INTERLINEAR_TICK
+    bb:paintRect(x, y, w, t, Blitbuffer.COLOR_BLACK)
+    bb:paintRect(x, y - tick, t, tick, Blitbuffer.COLOR_BLACK)
+    bb:paintRect(x + w - t, y - tick, t, tick, Blitbuffer.COLOR_BLACK)
+end
+
+-- crengine's word box is the whole line box, with half of the extra spacing above the text
+-- and half below. Returns the height of the text at 100% and the extra spacing.
+local function lineMetrics(box_h, spacing)
+    local natural = box_h * 100 / math.max(100, spacing or 100)
+    return natural, box_h - natural
+end
+
+-- Gloss size in pixels (a little smaller when the lines are very tight)
+local function interlinearPixelSize(box_h, spacing)
+    local natural, lead = lineMetrics(box_h, spacing)
+    return math.min(natural * INTERLINEAR_SCALE, natural * 0.44 + lead * 0.5)
+end
+
+-- Translation centered in the gap above the word
+local function paintInterlinear(bb, box, gloss, face, layout, spacing)
+    if not layout.text_w then
+        layout.text_w = RenderText:sizeUtf8Text(0, Screen:getWidth(), face, gloss, true, false).x
+        local h, a = face.ftsize:getHeightAndAscender()
+        layout.height, layout.ascender = math.ceil(h), math.ceil(a)
+    end
+    local r = INTERLINEAR_HALO
+    local margin = r + Screen:scaleBySize(1)
+    local x = box.x + math.floor((box.w - layout.text_w) / 2)
+    x = math.max(margin, math.min(x, Screen:getWidth() - layout.text_w - margin))
+    -- The middle of its letters goes to the middle of the space between the two lines, which
+    -- is just below the top of the line box, whatever the line spacing
+    local natural = lineMetrics(box.h, spacing)
+    local size = face.size or layout.height * 0.74
+    local baseline = math.floor(box.y + natural * 0.03 + size * 0.33 + 0.5) + INTERLINEAR_SHIFT
+    if baseline - layout.ascender < 0 then return end
+    for dx = -1, 1 do
+        for dy = -1, 1 do
+            if dx ~= 0 or dy ~= 0 then
+                RenderText:renderUtf8Text(bb, x + dx * r, baseline + dy * r,
+                    face, gloss, true, false, Blitbuffer.COLOR_WHITE)
+            end
+        end
+    end
+    RenderText:renderUtf8Text(bb, x, baseline, face, gloss, true, false, Blitbuffer.COLOR_BLACK)
+end
 
 -- Tap on a gloss chip: a centered window with the full dictionary translation.
 
@@ -1581,6 +1642,29 @@ local function getGlossFace(self, font_name, size)
     self._gloss_face = face
     self._gloss_faux_bold = faux_bold
     return face, faux_bold
+end
+
+-- Face of the interlinear gloss: the italic of the book font; without it, its regular file;
+-- and as a last resort the italic of the interface.
+local function getInterlinearFace(self, font_name, size)
+    local ckey = tostring(font_name) .. ":" .. tostring(size)
+    if self._interlinear_face_key == ckey and self._interlinear_face then
+        return self._interlinear_face
+    end
+    local paths = {}
+    if type(font_name) == "string" and font_name ~= "" then
+        paths[#paths + 1] = familyFontFiles(font_name).italic
+        paths[#paths + 1] = fontPathForFamily(font_name)
+    end
+    paths[#paths + 1] = "NotoSans-Italic.ttf"
+    local face
+    for _, path in ipairs(paths) do
+        local ok, f = pcall(Font.getFace, Font, path, size)
+        if ok and f and f.ftsize then face = f; break end
+    end
+    face = face or Font:getFace("cfont", size)
+    self._interlinear_face_key, self._interlinear_face = ckey, face
+    return face
 end
 
 local TranslationPanel
@@ -2242,6 +2326,7 @@ local function applyDictionariesChange(self)
     self.translations = {}
     self._translations_loaded = false   -- the file on disk is only used if it matches the new dictionaries
     self._tr_cache = {}
+    self._long_cache = {}
     self._draw_cache = nil
     pcall(function()
         local doc = self.ui and self.ui.document
@@ -2512,9 +2597,35 @@ end
 
 installDefaultDictionaryPanel()
 
+-- A tap on the panel: "×" hides it, a row opens the full translation of its word. Taps on the
+-- rest of the card do nothing (they must not reach what is under it).
+local function tapOnPanel(self, ges)
+    local rect = self._panel_rect
+    if not (rect and ges and ges.pos) then return false end
+    if not self.settings:isTrue("highlight_all_words_vocabulary_builder_and_notes") then return false end
+    local x, y = ges.pos.x, ges.pos.y
+    if x < rect.x or x > rect.x + rect.w or y < rect.y or y > rect.y + rect.h then return false end
+    local corner = Screen:scaleBySize(40)
+    if x > rect.x + rect.w - corner and y < rect.y + corner then
+        self._draw_cache.panel_hidden = true
+        self._panel_rect = nil
+        require("ui/uimanager"):setDirty("all", "ui")
+        return true
+    end
+    for _, row in ipairs(self._draw_cache.panel_rows) do
+        if y >= rect.y + row.top and y <= rect.y + row.top + row.height then
+            -- the full translation opens on the other half of the screen
+            self:showFullTranslation(row.entry.text, rect.y, followingParticles(self, row.entry))
+            break
+        end
+    end
+    return true
+end
+
 -- Tap handler: opens the full translation if the tap lands on an underlined word.
 -- Returns false otherwise, so the tap goes on to the rest of the reader (turning page...).
 function PageTextInfo:onTapVocabularyWord(ges)
+    if tapOnPanel(self, ges) then return true end
     -- The taps on a note (a double tap shows the note). It goes first because it must also
     -- work on pages without vocabulary words, and because the word of a note may be in the
     -- vocabulary too.
@@ -2682,7 +2793,8 @@ function PageTextInfo:registerWordTap()
                 id = "pagetextinfo_vocabulary_word_tap",
                 ges = "tap",
                 screen_zone = { ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 },
-                overrides = { "tap_link", "readerhighlight_tap", "tap_forward", "tap_backward" },
+                overrides = { "tap_link", "readerhighlight_tap", "tap_forward", "tap_backward",
+                    "readermenu_tap", "readermenu_ext_tap" },
                 handler = function(ges) return self:onTapVocabularyWord(ges) end,
             },
             {
@@ -2741,8 +2853,268 @@ function PageTextInfo:registerWordTap()
     end)
 end
 
+-- "Panel" style (setting "vocabulary_style" = "panel"): a small number next to each word and a
+-- numbered glossary with longer translations. The layout of the book is not changed: the panel
+-- floats over the page, at the top, or at the bottom when that hides fewer of the marked words.
+-- The "×" hides it until the page changes.
+local PANEL_FRACTION  = 0.17   -- maximum height, as a part of the screen
+local PANEL_FONT_SIZE = 13
+local PANEL_MAX_LINES = 1      -- per word, as far as there is room
+local PANEL_LONG_CHARS = 160   -- how much translation is collected for each word
+
+local function panelMaxHeight()
+    return math.floor(Screen:getHeight() * PANEL_FRACTION)
+end
+
+-- Longer than the inline gloss: the same first line plus the next ones that look like translations
+local function longTranslation(self, word)
+    self._long_cache = self._long_cache or {}
+    local key = word:lower()
+    if self._long_cache[key] then return self._long_cache[key] end
+
+    local dictionary = self.ui.dictionary
+    local results = sdcvLookup(dictionary, key, getDictionaries(), true)
+    if #results == 0 then results = sdcvLookup(dictionary, key, nil, true) end
+    results = sortByPreferredDictionary(preferExactEntries(results, key))
+
+    local text = ""
+    for _, result in ipairs(results) do
+        local first = result.definition and extractDefinition(result.definition)
+        if first and first ~= "" then
+            local parts, seen, length = { first }, { [first:lower()] = true }, #first
+            for line in fullDefinitionText(result.definition):gmatch("[^\n]+") do
+                if length >= PANEL_LONG_CHARS then break end
+                local l = line:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^%d+[%.%)]%s*", "")
+                local label = l:match("^(%a+)%.%s*")
+                if label and GRAMMAR_LABELS[label:lower()] then l = l:gsub("^%a+%.%s*", "") end
+                local low = l:lower()
+                if #l > 2 and #l <= 80 and low ~= key and not seen[low] and not l:match("^[/%[]")
+                    and (l:find("[,;]") or l:find("\195[\161\169\173\179\186\177]"))
+                    and not first:lower():find(low, 1, true) then
+                    seen[low] = true
+                    parts[#parts + 1] = l
+                    length = length + #l
+                end
+            end
+            text = table.concat(parts, "; ")
+            break
+        end
+    end
+    if text == "" then text = getTranslation(self, word) or "" end
+    self._long_cache[key] = text
+    return text
+end
+
+-- The words of the page in reading order, each one once, with their number
+local function numberVocabularyEntries(entries)
+    local ordered = {}
+    for i, entry in ipairs(entries) do
+        local box
+        for _, b in ipairs(entry.boxes or entry.fallback or {}) do
+            if b.h ~= 0 then box = b; break end
+        end
+        if box and entry.text then
+            ordered[#ordered + 1] = { entry = entry, box = box, i = i }
+        end
+    end
+    table.sort(ordered, function(a, b)
+        if a.box.y ~= b.box.y then return a.box.y < b.box.y end
+        if a.box.x ~= b.box.x then return a.box.x < b.box.x end
+        return a.i < b.i
+    end)
+    local numbers, words = {}, {}
+    for _, o in ipairs(ordered) do
+        local key = o.entry.text:lower()
+        if not numbers[key] then
+            words[#words + 1] = { text = o.entry.text, entry = o.entry }
+            numbers[key] = #words
+        end
+        o.entry.number = numbers[key]
+    end
+    return words
+end
+
+-- Small bold superscript number after the word
+local function paintWordNumber(bb, box, number, face)
+    local text = tostring(number)
+    local h, ascender = face.ftsize:getHeightAndAscender()
+    local width = RenderText:sizeUtf8Text(0, Screen:getWidth(), face, text, true, true).x
+    local r = Screen:scaleBySize(1)
+    local x = math.min(box.x + box.w, Screen:getWidth() - width - r)
+    local baseline = math.floor(box.y + math.ceil(ascender) * 0.95)
+    for dx = -1, 1 do
+        for dy = -1, 1 do
+            if dx ~= 0 or dy ~= 0 then
+                RenderText:renderUtf8Text(bb, x + dx * r, baseline + dy * r, face, text, true, true,
+                    Blitbuffer.COLOR_WHITE)
+            end
+        end
+    end
+    RenderText:renderUtf8Text(bb, x, baseline, face, text, true, true, Blitbuffer.COLOR_BLACK)
+end
+
+-- The card with the glossary. Returns the widget and the rows ({ widget_top, height, entry }),
+-- relative to the top of the card, so a tap on a row can open the full translation.
+local function buildVocabularyPanel(self, words)
+    local CenterContainer = require("ui/widget/container/centercontainer")
+    local HorizontalGroup = require("ui/widget/horizontalgroup")
+    local HorizontalSpan = require("ui/widget/horizontalspan")
+    local LineWidget = require("ui/widget/linewidget")
+    local TextBoxWidget = require("ui/widget/textboxwidget")
+    local VerticalGroup = require("ui/widget/verticalgroup")
+    local VerticalSpan = require("ui/widget/verticalspan")
+
+    local margin, pad = Screen:scaleBySize(6), Screen:scaleBySize(5)
+    local border = Screen:scaleBySize(2)
+    local gap = Screen:scaleBySize(8)
+    local row_space = Screen:scaleBySize(1)
+    local badge = Screen:scaleBySize(15)
+    local inner_w = Screen:getWidth() - 2 * (margin + pad + border)
+    local word_w = math.floor(inner_w * 0.27)
+    local text_w = inner_w - badge - word_w - 2 * gap - badge   -- the last one: room for "×"
+    local max_h = panelMaxHeight() - 2 * (pad + border)
+    local face = documentFace(PANEL_FONT_SIZE) or Font:getFace("cfont", PANEL_FONT_SIZE)
+    local number_face = Font:getFace("cfont", 9)
+
+    -- Lines that every translation needs
+    local texts, need = {}, {}
+    local line_h
+    for i, word in ipairs(words) do
+        texts[i] = longTranslation(self, word.text)
+        local probe = TextBoxWidget:new{ text = texts[i], face = face, width = text_w }
+        line_h = probe.line_height_px
+        need[i] = math.min(PANEL_MAX_LINES, math.max(1, math.floor(probe:getSize().h / line_h + 0.5)))
+        probe:free()
+    end
+
+    local function rowHeight(lines) return math.max(badge, lines * line_h) end
+    local separator = 2 * row_space + Size.line.thin
+
+    -- First every word that fits gets one line (leaving room for "+N more" if some do not)
+    local shown, lines, used = 0, {}, 0
+    for i = 1, #words do
+        local extra = (i > 1 and separator or 0) + rowHeight(1)
+        if used + extra + (i < #words and badge or 0) > max_h then break end
+        shown, lines[i], used = i, 1, used + extra
+    end
+    -- then the room left is shared out, one line at a time, among those that need more
+    for n = 2, PANEL_MAX_LINES do
+        for i = 1, shown do
+            local extra = rowHeight(n) - rowHeight(n - 1)
+            if need[i] >= n and used + extra <= max_h then
+                lines[i], used = n, used + extra
+            end
+        end
+    end
+
+    local group = VerticalGroup:new{ align = "left" }
+    local rows, top = {}, 0
+    for i = 1, shown do
+        local word = words[i]
+        local text
+        if need[i] > lines[i] or lines[i] == PANEL_MAX_LINES then
+            text = TextBoxWidget:new{ text = texts[i], face = face, width = text_w,
+                height = lines[i] * line_h, height_adjust = true, height_overflow_show_ellipsis = true }
+        else
+            text = TextBoxWidget:new{ text = texts[i], face = face, width = text_w }
+        end
+        if i > 1 then
+            group[#group + 1] = VerticalSpan:new{ width = row_space }
+            group[#group + 1] = LineWidget:new{ background = Blitbuffer.COLOR_LIGHT_GRAY,
+                dimen = Geom:new{ w = inner_w, h = Size.line.thin } }
+            group[#group + 1] = VerticalSpan:new{ width = row_space }
+            top = top + separator
+        end
+        local row_h = math.max(badge, text:getSize().h)
+        group[#group + 1] = HorizontalGroup:new{
+            align = "top",
+            FrameContainer:new{
+                background = Blitbuffer.COLOR_BLACK, bordersize = 0, padding = 0, margin = 0,
+                radius = math.floor(badge / 2),
+                CenterContainer:new{
+                    dimen = Geom:new{ w = badge, h = badge },
+                    TextWidget:new{ text = tostring(i), face = number_face, bold = true,
+                        fgcolor = Blitbuffer.COLOR_WHITE },
+                },
+            },
+            HorizontalSpan:new{ width = gap },
+            left_container:new{
+                dimen = Geom:new{ w = word_w, h = badge },
+                TextWidget:new{ text = word.text:lower(), face = face, bold = true, max_width = word_w },
+            },
+            HorizontalSpan:new{ width = gap },
+            text,
+        }
+        rows[#rows + 1] = { top = top, height = row_h, entry = word.entry }
+        top = top + row_h
+    end
+    if shown < #words then
+        group[#group + 1] = TextWidget:new{
+            text = string.format("+%d more", #words - shown),
+            face = Font:getFace("cfont", 11),
+            fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+        }
+    end
+    local card = FrameContainer:new{
+        background = Blitbuffer.COLOR_WHITE,
+        bordersize = border,
+        radius = Screen:scaleBySize(8),
+        padding = pad,
+        margin = 0,
+        group,
+    }
+    for _, row in ipairs(rows) do row.top = row.top + border + pad end   -- from the card top
+    return card, rows, margin
+end
+
+-- y of the card: top, unless at the bottom it hides fewer marked words
+local function panelPosition(entries, height, margin)
+    local top_y, bottom_y = margin, Screen:getHeight() - height - margin
+    local function hidden(y)
+        local n = 0
+        for _, entry in ipairs(entries) do
+            for _, box in ipairs(entry.boxes or entry.fallback or {}) do
+                if box.h ~= 0 and box.y + box.h > y and box.y < y + height then n = n + 1 end
+            end
+        end
+        return n
+    end
+    return hidden(bottom_y) < hidden(top_y) and bottom_y or top_y
+end
+
+-- Menu entry: how the vocabulary words are marked on the page
+function PageTextInfo:getVocabularyStyleMenuItem()
+    local _ = require("gettext")
+    local function current()
+        local style = self.settings:readSetting(SETTING_VOCAB_STYLE)
+        return (style == "interlinear" or style == "panel") and style or "chip"
+    end
+    local function option(style, text)
+        return {
+            text = text,
+            checked_func = function() return current() == style end,
+            callback = function()
+                self.settings:saveSetting(SETTING_VOCAB_STYLE, style)
+                self.settings:flush()
+                self._draw_cache = nil   -- the text measurements are kept in it
+                require("ui/uimanager"):setDirty("all", "full")
+                return true
+            end,
+        }
+    end
+    return {
+        text = _("Vocabulary words style"),
+        sub_item_table = {
+            option("chip", _("Dotted underline and box")),
+            option("interlinear", _("Interlinear (bracket and italics)")),
+            option("panel", _("Numbers and floating panel")),
+        },
+    }
+end
+
 function PageTextInfo:drawXPointerVocabulary(bb, x, y)
     active_plugin = self
+    self._panel_rect = nil   -- taps: only the panel painted now
     local page_words = self.words[self.ui.view.state.page]
     if not page_words then return end
 
@@ -2752,6 +3124,8 @@ function PageTextInfo:drawXPointerVocabulary(bb, x, y)
     local current_font = self.ui.document:getFontFace():gsub(" ", "")
     local font_size    = self.ui.document.configurable.font_size
     local show_defs    = self.settings:isTrue("show_definitions")
+    local interlinear  = self.settings:readSetting(SETTING_VOCAB_STYLE) == "interlinear"
+    local panel        = show_defs and self.settings:readSetting(SETTING_VOCAB_STYLE) == "panel"
 
     -- Gloss font: the font of the book, larger and bold so it stands out
     -- pt -> px of the book text, then -> getFace units
@@ -2760,7 +3134,8 @@ function PageTextInfo:drawXPointerVocabulary(bb, x, y)
         book_px * GLOSS_SCALE / Screen:scaleBySize(1),
         VOCAB_MIN_TRANSLATION_SIZE)
     local translation_face, translation_faux_bold
-    if show_defs then
+    local spacing = self.ui.document.configurable.line_spacing
+    if show_defs and not interlinear and not panel then
         translation_face, translation_faux_bold =
             getGlossFace(self, self.ui.document:getFontFace(), translation_size)
     end
@@ -2816,6 +3191,7 @@ function PageTextInfo:drawXPointerVocabulary(bb, x, y)
                 end
             end
         end
+        if self._draw_cache and self._draw_cache.panel then self._draw_cache.panel:free() end
         self._draw_cache = { key = key, entries = entries, words = self.words }
     end
 
@@ -2823,21 +3199,62 @@ function PageTextInfo:drawXPointerVocabulary(bb, x, y)
     -- Two passes: first all the underlines, then all the glosses, so a gloss is never covered
     -- by the underline of another word (the entries are grouped by word, not in page order).
     for _, entry in ipairs(self._draw_cache.entries) do
-        if entry.fallback then
+        if entry.fallback and not interlinear then
             paintBaselines(bb, entry.fallback, current_font)
         else
-            for _, box in ipairs(entry.boxes) do
+            for _, box in ipairs(entry.boxes or entry.fallback) do
                 if box.h ~= 0 then
-                    -- Dotted underline slightly below the baseline
+                    -- Dotted underline / bracket slightly below the baseline
                     -- FIX: integer y (getBaseline returns a fractional value)
-                    local y_line = math.floor(getBaseline(box, current_font) + Screen:scaleBySize(1))
-                    paintDotted(bb, box.x, y_line, box.w, Size.line.thick)
+                    if interlinear then
+                        -- right under the text, not at the bottom of the (taller) line box
+                        local natural, lead = lineMetrics(box.h, spacing)
+                        local baseline = box.y + lead / 2 + natural * getFontAscenderRatio(current_font)
+                        paintBracket(bb, box.x, math.floor(baseline) + Screen:scaleBySize(3), box.w)
+                    else
+                        local y_line = math.floor(getBaseline(box, current_font) + Screen:scaleBySize(1))
+                        paintDotted(bb, box.x, y_line, box.w, Size.line.thick)
+                    end
                 end
             end
         end
     end
 
-    if show_defs then
+    if panel then
+        local cache = self._draw_cache
+        if not cache.panel_words then
+            cache.panel_words = numberVocabularyEntries(cache.entries)
+        end
+        if #cache.panel_words > 0 then
+            if not cache.panel then
+                cache.panel, cache.panel_rows, cache.panel_margin = buildVocabularyPanel(self, cache.panel_words)
+            end
+            local number_face = Font:getFace("cfont", math.max(VOCAB_MIN_TRANSLATION_SIZE,
+                math.floor(translation_size * 0.65)))
+            for _, entry in ipairs(cache.entries) do
+                local last_box
+                for _, box in ipairs(entry.boxes or entry.fallback or {}) do
+                    if box.h ~= 0 then last_box = box end
+                end
+                if last_box and entry.number then
+                    paintWordNumber(bb, last_box, entry.number, number_face)
+                end
+            end
+            if not cache.panel_hidden then
+                local size = cache.panel:getSize()
+                local x = cache.panel_margin
+                local y = panelPosition(cache.entries, size.h, cache.panel_margin)
+                cache.panel:paintTo(bb, x, y)
+                local face = Font:getFace("cfont", 16)
+                local width = RenderText:sizeUtf8Text(0, Screen:getWidth(), face, "×", true, false).x
+                local _, ascender = face.ftsize:getHeightAndAscender()
+                RenderText:renderUtf8Text(bb, x + size.w - width - Screen:scaleBySize(9),
+                    y + Screen:scaleBySize(4) + math.ceil(ascender), face, "×", true, false,
+                    Blitbuffer.COLOR_BLACK)
+                self._panel_rect = { x = x, y = y, w = size.w, h = size.h }
+            end
+        end
+    elseif show_defs then
         for _, entry in ipairs(self._draw_cache.entries) do
             if not entry.fallback then
                 -- Gloss: only on the first box of the word
@@ -2864,7 +3281,16 @@ function PageTextInfo:drawXPointerVocabulary(bb, x, y)
                     -- FIX: an empty gloss ("" is truthy in Lua) used to paint an empty chip.
                     if gloss and gloss ~= "" then
                         entry.layout = entry.layout or {}
-                        paintGloss(bb, first_box, gloss, translation_face, entry.layout, translation_faux_bold)
+                        if interlinear then
+                            -- the size depends on the room there is between the lines
+                            local size = math.floor(interlinearPixelSize(first_box.h, spacing) * 1000
+                                / Screen:scaleBySize(1000))
+                            local face = getInterlinearFace(self, self.ui.document:getFontFace(),
+                                math.max(VOCAB_MIN_TRANSLATION_SIZE, size))
+                            paintInterlinear(bb, first_box, gloss, face, entry.layout, spacing)
+                        else
+                            paintGloss(bb, first_box, gloss, translation_face, entry.layout, translation_faux_bold)
+                        end
                     end
                 end
             end

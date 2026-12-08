@@ -2213,9 +2213,11 @@ function PageTextInfo:setTopBarMode(mode)
     return true
 end
 
--- on -> minimal -> hidden -> on ...
--- The on/off switching is exactly the original code (quickToggleOnOff by is_enabled);
--- the hidden step is only a flag + repaint on top of "disabled", so it can never block on/off.
+-- North swipe: minimal (page + time left) <-> hidden (nothing). The full top bar is never turned on here;
+-- if it is on (turned on some other way), the swipe goes to minimal.
+-- ROLLBACK to on -> minimal -> hidden -> on: delete the "TWO MODES" block and remove the --[==[ and ]==]
+-- lines around the "THREE MODES" block.
+-- The hidden step is only a flag + repaint on top of "disabled".
 -- The custombg picture is hidden when leaving "hidden" and put back when coming back to it (topBarModeChanged).
 function PageTextInfo:cycleTopBarMode()
     local topbar = self.view and self.view.topbar
@@ -2223,6 +2225,18 @@ function PageTextInfo:cycleTopBarMode()
     pcall(self.installTopBarHiddenPaint, self)
     local old_mode = self:getTopBarMode()
     local hidden = self.settings:isTrue("topbar_hidden")
+
+    -- TWO MODES (current)
+    if old_mode == "on" then
+        self.settings:saveSetting("topbar_hidden", false)
+        self.settings:flush()
+        topbar:quickToggleOnOff(false)
+    else
+        self.settings:saveSetting("topbar_hidden", not hidden)
+        self.settings:flush()
+    end
+
+    --[==[ THREE MODES (original, kept for rollback)
     if topbar.is_enabled == nil or topbar.is_enabled == false then
         if not hidden then
             -- minimal -> hidden: bar stays disabled, just stop painting it
@@ -2240,6 +2254,8 @@ function PageTextInfo:cycleTopBarMode()
         self.settings:flush()
         topbar:quickToggleOnOff(false)
     end
+    ]==]
+
     -- minimal -> hidden does not go through quickToggleOnOff, so the top bar texts (light and margins
     -- indicator) were not computed again. The expected margins also depend on the mode (preset 4 with
     -- "hidden": 15/15), so the indicator is computed again with the new mode before the repaint
@@ -2567,7 +2583,7 @@ function PageTextInfo:onSwipe(arg, ges)
         end
         -- With KOReader's status bar visible the top bar modes are not cycled: the swipe goes on
         if self.view.footer_visible then return false end
-        -- Cycle the three top bar modes: full -> minimal (page + time left) -> hidden -> full ...
+        -- Toggle minimal (page + time left) <-> hidden (nothing), see cycleTopBarMode
         -- The swipe is consumed (it used to go on to the next handlers, which could undo or override it)
         return self:cycleTopBarMode()
     elseif direction == "south" then
@@ -4835,6 +4851,7 @@ This is to be active only if the option flash buttons and menu items or the opti
                                 return true
                             end,
                         },
+                        self:getVocabularyStyleMenuItem(),
                         {
                             text = _("Dictionaries"),
                             sub_item_table_func = function() return self:getDictionariesMenu() end,
