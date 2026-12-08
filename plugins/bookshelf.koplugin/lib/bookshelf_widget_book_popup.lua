@@ -1965,6 +1965,123 @@ function BookshelfWidget:_actionTileGrid(o)
     return grid, rows
 end
 
+-- Pestaña "Order": posición del libro dentro de la cola TBR o MBR (ReadHistory.hist).
+local function queueStatus(filepath)
+    local info = _G.all_files and _G.all_files[filepath]
+    local s = info and info.status
+    if s == "tbr" or s == "mbr" then return s end
+end
+
+function BookshelfWidget:_buildBookOrderTab(book, modal, avail_w, avail_h)
+    local bw = self
+    local HorizontalSpan = require("ui/widget/horizontalspan")
+    local ReadHistory    = require("readhistory")
+    local font_size  = (modal and modal.font_size) or 20
+    local inset      = (modal and modal._side_pad) or Space.px(28)
+    local bar_w      = SnugScroll.widen(Screen:scaleBySize(3))
+    local pad_bottom = Space.px(20)
+    local status     = queueStatus(book.filepath)
+
+    -- El estante se redibuja poco después del último toque (o al cerrar)
+    local function refreshInPlace()
+        if not (modal and modal.rebuildTab) then
+            bw:_rebuild(); UIManager:setDirty(bw, "ui")
+            return
+        end
+        modal:rebuildTab()
+        if not modal._shelf_fire then
+            modal._shelf_fire = function()
+                modal._shelf_owed = false
+                bw:_rebuild(); UIManager:setDirty(bw, "ui")
+            end
+        end
+        modal._shelf_owed = true
+        UIManager:unschedule(modal._shelf_fire)
+        UIManager:scheduleIn(0.4, modal._shelf_fire)
+    end
+
+    -- Entradas del historial con el mismo estado y sus huecos en el historial
+    local function queue()
+        local slots, list, cur = {}, {}, nil
+        for i, e in ipairs(ReadHistory.hist or {}) do
+            if status and queueStatus(e.file) == status then
+                slots[#slots + 1] = i
+                list[#list + 1] = e
+                if e.file == book.filepath then cur = #list end
+            end
+        end
+        return slots, list, cur
+    end
+
+    local function moveTo(target)
+        local slots, list, from = queue()
+        if not from then return end
+        table.insert(list, target, table.remove(list, from))
+        for k, i in ipairs(slots) do ReadHistory.hist[i] = list[k] end
+        ReadHistory:_flush()
+        Repo.invalidateWalkCache()
+        bw._spine_fetch_cache = nil
+        refreshInPlace()
+    end
+
+    local function buildBody(content_w)
+        local vg = VerticalGroup:new{ align = "left" }
+        local focus_tables = {}
+        if not status then return vg, focus_tables end
+        local _slots, list, cur = queue()
+        local can_up   = cur ~= nil and cur > 1
+        local can_down = cur ~= nil and cur < #list
+
+        vg[#vg + 1] = self:_sectionHeadingBar(
+            T(_("%1 order (%2/%3)"), status:upper(), cur or 0, #list), avail_w, font_size, inset)
+
+        local gap   = Space.px(12)
+        local tw    = math.floor((content_w - 2 * inset - 3 * gap) / 4)
+        local pad_v = Space.px(12)
+        local face  = Font:getFace("cfont", font_size)
+        local function tile(text, enabled, cb)
+            local label = TextWidget:new{ text = text, face = face,
+                fgcolor = enabled and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_GRAY }
+            local th = label:getSize().h + 2 * pad_v + 2 * PopupKit.BORDER
+            local frame = PopupKit.card{
+                padding_top = pad_v + PopupKit.BORDER,
+                width = tw, height = th,
+                CenterContainer:new{
+                    dimen = Geom:new{ w = tw, h = label:getSize().h },
+                    label,
+                },
+            }
+            return PopupKit.tapCell(frame, tw, th, cb, enabled)
+        end
+        local top_cell    = tile("▲▲", can_up,   function() moveTo(1) end)
+        local up_cell     = tile("▲",  can_up,   function() moveTo(cur - 1) end)
+        local down_cell   = tile("▼",  can_down, function() moveTo(cur + 1) end)
+        local bottom_cell = tile("▼▼", can_down, function() moveTo(#list) end)
+
+        local row = HorizontalGroup:new{ align = "top",
+            top_cell, HorizontalSpan:new{ width = gap },
+            up_cell, HorizontalSpan:new{ width = gap },
+            down_cell, HorizontalSpan:new{ width = gap },
+            bottom_cell }
+        focus_tables[#focus_tables + 1] = focusRow({ { top_cell, up_cell, down_cell, bottom_cell } })
+        vg[#vg + 1] = FrameContainer:new{ bordersize = 0, margin = 0,
+            padding_left = inset, padding_right = inset, padding_top = 0, padding_bottom = 0, row }
+        return vg, focus_tables
+    end
+
+    local body, focus_tables = buildBody(avail_w)
+    if body:getSize().h + pad_bottom > avail_h then body, focus_tables = buildBody(avail_w - bar_w) end
+    local scroll = SnugScroll:new{
+        dimen = Geom:new{ w = avail_w, h = avail_h },
+        scroll_bar_width = bar_w,
+        show_parent = modal,
+        FrameContainer:new{ bordersize = 0, margin = 0, padding = 0, padding_bottom = pad_bottom, body },
+    }
+    scroll.focus_tables = focus_tables
+    scroll.focus_scroll = scroll
+    return scroll
+end
+
 function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
     local bw = self
     local ScrollableContainer = require("ui/widget/container/scrollablecontainer")
@@ -2889,73 +3006,6 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
             for i = actions_from, #vg do only[#only + 1] = vg[i] end
             for i = actions_focus_from, #focus_tables do only_focus[#only_focus + 1] = focus_tables[i] end
             return only, only_focus
-        end
-
-        -- 3b. TBR reordering (only shown when this book is in the TBR queue).
-        -- Swaps this entry's position with its TBR neighbour in ReadHistory.hist.
-        do
-            local _tbr_status = _G.all_files and _G.all_files[book.filepath]
-                and _G.all_files[book.filepath].status
-            if _tbr_status == "tbr" then
-                local ReadHistory = require("readhistory")
-                local tbr_items = {}
-                for _, entry in ipairs(ReadHistory.hist or {}) do
-                    local s = _G.all_files and _G.all_files[entry.file]
-                        and _G.all_files[entry.file].status
-                    if s == "tbr" then tbr_items[#tbr_items + 1] = entry end
-                end
-                local cur_idx
-                for i, entry in ipairs(tbr_items) do
-                    if entry.file == book.filepath then cur_idx = i; break end
-                end
-
-                local function swapWith(other_idx)
-                    local h = ReadHistory.hist
-                    local ai, bi
-                    for i, e in ipairs(h) do
-                        if e.file == tbr_items[other_idx].file then ai = i end
-                        if e.file == book.filepath then bi = i end
-                    end
-                    if ai and bi then h[ai], h[bi] = h[bi], h[ai] end
-                    ReadHistory.hist = h
-                    ReadHistory:_flush()
-                    Repo.invalidateWalkCache()
-                    bw._spine_fetch_cache = nil
-                    refreshInPlace()
-                end
-
-                local can_up   = cur_idx ~= nil and cur_idx > 1
-                local can_down = cur_idx ~= nil and cur_idx < #tbr_items
-
-                vg[#vg + 1] = heading(T(_("TBR order (%1/%2)"), cur_idx or 0, #tbr_items))
-
-                local w        = content_w - 2 * inset
-                local gap      = Space.px(12)
-                local tw       = math.floor((w - gap) / 2)
-                local pad_v    = Space.px(12)
-                local lface    = Font:getFace("cfont", font_size)
-                local function tile(text, enabled, cb)
-                    local label = TextWidget:new{ text = text, face = lface,
-                        fgcolor = enabled and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_GRAY }
-                    local th = label:getSize().h + 2 * pad_v + 2 * tile_border
-                    local frame = PopupKit.card{
-                        padding_top = pad_v + tile_border,
-                        width = tw, height = th,
-                        CenterContainer:new{
-                            dimen = Geom:new{ w = tw, h = label:getSize().h },
-                            label,
-                        },
-                    }
-                    return tapCell(frame, tw, th, cb, enabled), th
-                end
-                local up_cell = tile(_("Move Up TBR"), can_up, function() swapWith(cur_idx - 1) end)
-                local down_cell = tile(_("Move Down TBR"), can_down, function() swapWith(cur_idx + 1) end)
-
-                local row = HorizontalGroup:new{ align = "top",
-                    up_cell, HorizontalSpan:new{ width = gap }, down_cell }
-                focus_tables[#focus_tables + 1] = focusRow({ { up_cell, down_cell } })
-                vg[#vg + 1] = padded(row, 0, 0)
-            end
         end
 
         -- 4. Publish date, when it did not fit beside the ratings: a row of
@@ -4859,6 +4909,17 @@ function BookshelfWidget:_showBookDetail(book, opts)
     -- the first (default-focus) slot.
     edit_idx = #tabs + 1
     tabs[edit_idx] = edit_tab
+
+    -- Order: solo para libros en la cola TBR o MBR.
+    local order_info = not remote and _G.all_files and _G.all_files[book.filepath]
+    if order_info and (order_info.status == "tbr" or order_info.status == "mbr") then
+        tabs[#tabs + 1] = {
+            id = "order", label = _("Order"),
+            widget_builder = function(avail_w, avail_h, show_parent)
+                return self:_buildBookOrderTab(book, show_parent or modal, avail_w, avail_h)
+            end,
+        }
+    end
 
     -- A source's own actions for one of its books on the device (a MangaDex
     -- download), in a tab of their own beside Edit.

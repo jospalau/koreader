@@ -290,57 +290,57 @@ function FileManagerHistory:onMenuHold(item)
     local right_down = self.ui.history.booklist_menu.display_mode_type == "mosaic" and "Move right" or "Move down"
     local is_being_read = (self.ui.document and self.ui.document.file and self.ui.document.file == file) and true or false
 
+    -- Swaps this book with its neighbour in the list on screen (which may be
+    -- filtered), finding both in the history by file, and saves it.
+    local view = self.item_table
+    local function swapWithNeighbour(step)
+        local other = item.idx and view[item.idx + step]
+        if not other then return end
+        local ReadHistory = require("readhistory")
+        local i, j = ReadHistory:getIndexByFile(file), ReadHistory:getIndexByFile(other.file)
+        if not (i and j) then return end
+        local hist = ReadHistory.hist
+        hist[i], hist[j] = hist[j], hist[i]
+        ReadHistory:_flush()
+        _G.history_status_changed = true
+        self._manager:fetchStatuses(false)
+        self._manager:updateItemTable()
+        -- Keep the dialog open: show it again for the same book, now in its
+        -- new place, turning the page if it moved to another one.
+        for index, moved in ipairs(self.item_table) do
+            if moved.file == file then
+                local page = math.ceil(index / self.perpage)
+                if page ~= self.page then self:onGotoPage(page) end
+                moved.idx = index
+                self:onMenuHold(moved)
+                break
+            end
+        end
+    end
+
+    -- Only TBR and MBR books move, and only among books of their own status.
+    local own_status = BookList.getBookStatus(file)
+    local function canMove(step)
+        if own_status ~= "tbr" and own_status ~= "mbr" then return false end
+        local other = item.idx and view[item.idx + step]
+        return other ~= nil and BookList.getBookStatus(other.file) == own_status
+    end
+
     table.insert(buttons, {
         {
             text = _(left_up),
-            enabled = item.idx and item.idx > 1,
-
+            enabled = canMove(-1),
             callback = function()
-                _G.history_status_changed = true
                 UIManager:close(self.file_dialog)
-                local ReadHistory = require("readhistory")
-                local items = ReadHistory.hist or {}
-                local index = item.idx  -- el índice actual del libro en la vista
-
-                if index and index > 1 then
-                    -- intercambiar con el anterior
-                    local tmp = items[index-1]
-                    items[index-1] = items[index]
-                    items[index] = tmp
-
-                    -- reasignar la tabla
-                    ReadHistory.hist = items
-
-                    -- refrescar vista
-                    self._manager:fetchStatuses(false)
-                    self._manager:updateItemTable()
-                end
+                swapWithNeighbour(-1)
             end,
         },
         {
             text = _(right_down),
-            enabled = item.idx and require("readhistory").hist and item.idx < #require("readhistory").hist and not is_being_read,
+            enabled = canMove(1) and not is_being_read,
             callback = function()
-                _G.history_status_changed = true
                 UIManager:close(self.file_dialog)
-                local ReadHistory = require("readhistory")
-                local items = ReadHistory.hist or {}
-                local index = item.idx  -- índice actual del libro en la vista
-
-                -- solo continuar si no es el último
-                if not index or index >= #items then return end
-
-                -- intercambiar con el siguiente
-                local tmp = items[index+1]
-                items[index+1] = items[index]
-                items[index] = tmp
-
-                -- reasignar la tabla
-                ReadHistory.hist = items
-
-                -- refrescar vista
-                self._manager:fetchStatuses(false)
-                self._manager:updateItemTable()
+                swapWithNeighbour(1)
             end,
         },
     })
@@ -660,6 +660,7 @@ function FileManagerHistory:onShowHistMBR()
         -- item and book cover thumbnail dimensions in Mosaic and Detailed list display modes
         -- must be equal in File manager, History and Collection windows to avoid image scaling
         onMenuSelect = self.onMenuSelect,
+        onMenuHold = self.onMenuHold,
         _manager = self,
     }
 
@@ -695,6 +696,7 @@ function FileManagerHistory:onShowHistTBR()
         -- item and book cover thumbnail dimensions in Mosaic and Detailed list display modes
         -- must be equal in File manager, History and Collection windows to avoid image scaling
         onMenuSelect = self.onMenuSelect,
+        onMenuHold = self.onMenuHold,
         _manager = self,
     }
 
@@ -988,7 +990,8 @@ function FileManagerHistory:sortHistoryByStatus()
     --table.sort(reading, sort_by_file)
     -- No need to sort TBR items, to respect custom order
     --table.sort(tbr, sort_by_file)
-    table.sort(mbr, sort_by_file)
+    -- No need to sort MBR items either, to respect custom order
+    --table.sort(mbr, sort_by_file)
     table.sort(abandoned, sort_by_file)
     table.sort(others, sort_by_file)
 

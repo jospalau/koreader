@@ -9126,6 +9126,12 @@ function BookshelfWidget:_spineCachedFetch(n)
     -- it every turn, which refetched every turn (device log: 10s builds).
     -- Chip edits invalidate explicitly; the TTL bounds everything else.
     local key = tostring(self.chip) .. "|" .. tip_sig
+    -- The two-finger sort is part of the list: without it, a shelf switched
+    -- back to within the TTL showed the list still in the order left behind.
+    local swiped = self._chip_sort
+    if swiped and swiped.chip == self.chip then
+        key = key .. "|s:" .. tostring(swiped.key) .. ":" .. tostring(swiped.reverse)
+    end
     -- The shelf's modules stand in the list (ShelfModules.insertItems): a
     -- move, a resize, an addition is a different list; so is a pinned piece
     -- swapped for another ornament (Swap ornament keeps its id: the old
@@ -22473,12 +22479,13 @@ end
 function BookshelfWidget:_chipSortPriority(tab)
     local o = self._chip_sort
     if not (o and o.chip == self.chip) then return tab.sort_priority end
-    local out = { { key = o.key, reverse = o.reverse } }
+    local out = { { key = o.key, reverse = o.reverse, swipe = true } }
     for _i, lv in ipairs(tab.sort_priority or {}) do out[#out + 1] = lv end
     return out
 end
 
 function BookshelfWidget._sortLabel(o)
+    if o.key == "manual" then return "My order" end
     local names = { words = "Words", pub_date = "Pub. date",
         grvotes = "GR votes", grrating = "GR rating" }
     return (names[o.key] or o.key) .. (o.reverse and " \u{2193}" or " \u{2191}")
@@ -22492,6 +22499,7 @@ function BookshelfWidget:_cycleCalibreSort(step)
     local path = self._drilldown_path or {}
     local tip = path[#path]
     local top_chip = false
+    local is_mbr = false
     if not tip then
         -- Any shelf of books cycles, except tbr (kept in the reader's own
         -- order), recently read / latest added (chronological), folder-grouped
@@ -22514,12 +22522,14 @@ function BookshelfWidget:_cycleCalibreSort(step)
             if type(it) == "table" and it.kind == "folder" then return false end
         end
         top_chip = true
+        is_mbr = id == "mbr" or label == "mbr" or st.mbr and true or false
         tip = { payload = self._chip_sort or {} }
     elseif not (tip.payload and (tip.kind == "tag" or tip.kind == "genre"
             or tip.kind == "author" or tip.kind == "folder")) then
         return false
     end
     local states = {}
+    if is_mbr then states[1] = { key = "manual", reverse = false } end
     for _i, k in ipairs({ "pub_date", "words", "grvotes", "grrating" }) do
         states[#states + 1] = { key = k, reverse = false }
         states[#states + 1] = { key = k, reverse = true }
@@ -22529,13 +22539,16 @@ function BookshelfWidget:_cycleCalibreSort(step)
     for i, st in ipairs(states) do
         if cur and st.key == cur.key and st.reverse == cur.reverse then idx = i break end
     end
+    if idx == 0 and is_mbr then idx = 1 end -- sin orden elegido: "My order"
     if idx == 0 then
         idx = 1
     else
         idx = ((idx - 1 + step) % #states) + 1
     end
     local pick = states[idx]
-    if top_chip then
+    if pick.key == "manual" then
+        self._chip_sort = nil
+    elseif top_chip then
         self._chip_sort = { chip = self.chip, key = pick.key, reverse = pick.reverse }
     else
         tip.payload._sort_override = { key = pick.key, reverse = pick.reverse }

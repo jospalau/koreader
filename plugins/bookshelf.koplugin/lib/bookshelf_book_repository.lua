@@ -10031,7 +10031,10 @@ function Repo.getBySource(source, filter, sort_priority, offset, limit, opts)
         -- There can be books marked as tbr but not in history
         -- if we remove them manually from the history
         -- These will be shown the last ones
-        if filter and filter.statuses and filter.statuses["tbr"] then
+        -- MBR sigue el historial salvo que se haya elegido un orden con el gesto
+        local swiped = sort_priority and sort_priority[1] and sort_priority[1].swipe
+        if filter and filter.statuses and (filter.statuses["tbr"]
+                or (filter.statuses["mbr"] and not swiped)) then
             local rh = getReadHistory()
             local hist_order = {}
             for idx, entry in ipairs(rh.hist) do
