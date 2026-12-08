@@ -148,14 +148,14 @@ local aliases = {
     ["Fantasy"] = { "Magic", "Magical Realism", "Paranormal", "Retellings" },
     ["Dark Fantasy"] = { "Urban Fantasy", "Dark" },
     ["Horror"] = { "Zombies" },
-    ["Thriller"] = { "Mystery", "Crime", "Mystery Thriller", "Detective", "Legal" },
+    ["Thriller"] = { "Mystery", "Crime", "Mystery Thriller", "Detective", "Legal", "Noir" },
     ["Science Fiction"] = { "Time Travel", "Robots", "Aliens", "Cyberpunk", "Speculative Fiction" },
     ["Science Fantasy"] = { "steam punk" },
     ["Dystopia"] = { "Post Apocalyptic" },
-    ["Historical Fantasy"] = { "Historical Fiction", "Alternate History", "Historical", "War", "Classics", "19th Century" },
+    ["Historical Fantasy"] = { "Historical Fiction", "Alternate History", "Historical", "War", "Classics", "19th Century", "Westerns" },
     ["Young Adult"] = { "Teen", "New Adult" },
-    ["Contemporary"] = { "Humor", "Adult", "Novels", "Sports", "Short Stories", "Adventure", "Poetry", "Novella", "Japanese Literature", "Scandinavian Literature", "Drama", "Banned Books", "The United States Of America", "Literature", "Collections", "Subject" },
-    ["Non-Fiction"] = { "Nonfiction", "Autobiography", "History", "Cats", "True Crime", "Technology", "Biology" },
+    ["Contemporary"] = { "Humor", "Adult", "Novels", "Sports", "Short Stories", "Adventure", "Poetry", "Novella", "Japanese Literature", "Scandinavian Literature", "Drama", "Banned Books", "The United States Of America", "Literature", "Collections", "Subject", "Fiction", "American", "Russian Literature", "Cats" },
+    ["Non-Fiction"] = { "Nonfiction", "Autobiography", "History", "True Crime", "Technology", "Biology" },
 }
 for base, names in pairs(aliases) do
     for _, name in ipairs(names) do
