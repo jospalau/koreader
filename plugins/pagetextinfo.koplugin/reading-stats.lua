@@ -55,7 +55,8 @@ local function getLook()
 	}
 end
 
--- A rounded progress track: a light pill with a darker one filling `ratio` of it.
+-- A rounded bar filling `ratio` of its width. On colour screens it has a light track behind it; on black and white
+-- ones there is none, as grays look poor there.
 local ProgressTrack = Widget:extend({ width = 0, height = 0, ratio = 0 })
 
 function ProgressTrack:init()
@@ -69,7 +70,9 @@ end
 function ProgressTrack:paintTo(bb, x, y)
 	self.dimen.x, self.dimen.y = x, y
 	local radius = math.floor(self.height / 2)
-	self.look.roundedRect(bb, x, y, self.width, self.height, self.look.track, radius)
+	if Screen:isColorEnabled() then
+		self.look.roundedRect(bb, x, y, self.width, self.height, self.look.track, radius)
+	end
 	if self.ratio > 0 then
 		local w = math.max(self.height, math.floor(self.width * math.min(self.ratio, 1)))
 		self.look.roundedRect(bb, x, y, w, self.height, self.color, radius)
@@ -84,9 +87,11 @@ local ReadingHoursWindow = InputContainer:extend({
 function ReadingHoursWindow:init()
 	self.show_all_days = G_reader_settings:readSetting("reading_hours_show_all_days") or false
 	self.show_sessions = G_reader_settings:readSetting("reading_hours_show_sessions") or false
+	-- days opened or closed with a tap, by date; the others follow show_sessions
+	self.expanded = self.expanded or {}
 	local screen_width = Screen:getWidth()
 	local screen_height = Screen:getHeight()
-	local w_width = math.floor(screen_width * 0.85)
+	local w_width = math.floor(screen_width * 0.65)
 	if screen_width > screen_height then
 		w_width = math.floor(w_width * screen_height / screen_width)
 	end
@@ -94,7 +99,7 @@ function ReadingHoursWindow:init()
 	local look = getLook()
 	local SPACE = look.space
 	local FONT_BIG, FONT_TITLE, FONT_TEXT, FONT_SUMMARY, FONT_CAPTION, FONT_MIN = 24, 20, 15, 14, 13, 9
-	local padding_external = Screen:scaleBySize(14)
+	local padding_external = Screen:scaleBySize(10)
 
 	local function vertical_spacing(h)
 		return VerticalSpan:new({ width = math.floor(SPACE.xl * (h or 1)) })
@@ -348,7 +353,11 @@ function ReadingHoursWindow:init()
 		end
 
 		local rows = VerticalGroup:new({ align = "left" })
+		-- the day each row belongs to, and the number of sessions of each day, for the taps
+		local row_dates, session_count = {}, {}
 		for i, day in ipairs(days) do
+			row_dates[#row_dates + 1] = day.date
+			session_count[day.date] = #(sessions_by_date[day.date] or {})
 			local is_today = (day.date == today)
 			-- the separator line takes its place inside the row of the day, not between rows
 			local line_h = i > 1 and Size.line.thin or 0
@@ -361,9 +370,10 @@ function ReadingHoursWindow:init()
 				ProgressTrack:new({
 					look = look,
 					width = track_w,
-					height = Screen:scaleBySize(12),
+					height = Screen:scaleBySize(10),
 					ratio = day.seconds / max_seconds,
-					color = is_today and look.accent or look.bar,
+					color = (not Screen:isColorEnabled() and Blitbuffer.COLOR_BLACK)
+						or (is_today and look.accent or look.bar),
 				}),
 				HorizontalSpan:new({ width = gap }),
 				cell(RightContainer, dur_w, day_h,
@@ -382,7 +392,9 @@ function ReadingHoursWindow:init()
 				table.insert(rows, day_row)
 			end
 
-			if self.show_sessions then
+			local open = self.expanded[day.date]
+			if open == nil then open = self.show_sessions end
+			if open then
 				local sessions = sessions_by_date[day.date] or {}
 				for _j, s in ipairs(sessions) do
 					local range = os.date("%H:%M", s.start) .. " - " .. os.date("%H:%M", s.start + s.dur)
@@ -399,6 +411,7 @@ function ReadingHoursWindow:init()
 							text(s.title, FONT_CAPTION, look.muted, false, title_w)))
 					end
 					table.insert(rows, srow)
+					row_dates[#row_dates + 1] = day.date
 				end
 			end
 		end
@@ -478,6 +491,12 @@ function ReadingHoursWindow:init()
 			rows,
 		})
 
+		self.scrollable, self.row_h, self.row_dates, self.session_count = scrollable, row_h, row_dates, session_count
+		if self.scroll_y then
+			local max_y = math.max(0, #row_dates * row_h - scroll_h)
+			scrollable:setScrolledOffset(Geom:new({ x = 0, y = math.min(self.scroll_y, max_y) }))
+		end
+
 		local summary = text(string.format("%s %s  \xC2\xB7  %d %s  \xC2\xB7  %s",
 			_("Total"), secsToTimestring(total_seconds), days_read, days_read == 1 and _("day read") or _("days read"),
 			_("last 30 days")), FONT_SUMMARY, look.muted, false, w_width)
@@ -550,8 +569,7 @@ function ReadingHoursWindow:onShow()
 	return true
 end
 
--- Refresh only the area of the window, with "ui" (it never flashes). Without this, closing leaves the repaint with
--- no refresh asked, and UIManager does a "partial" one of the whole screen, which every few times is a full flash
+-- Refresh only the area of the window, with "ui" (it never flashes). Without this, closing leaves the repaint with no refresh asked, and UIManager does a "partial" one of the whole screen, which every few times is a full flash
 function ReadingHoursWindow:onCloseWidget()
 	local region = self[1] and self[1][1] and self[1][1].dimen
 	UIManager:setDirty(nil, function()
@@ -568,7 +586,33 @@ function ReadingHoursWindow:onToggle()
 	local new_state = not self.show_all_days
 	G_reader_settings:saveSetting("reading_hours_show_all_days", new_state)
 	UIManager:close(self)
-	UIManager:show(ReadingHoursWindow:new({ live_start = self.live_start }), "ui")
+	UIManager:show(ReadingHoursWindow:new({ live_start = self.live_start, expanded = self.expanded }), "ui")
+end
+
+-- Opens or closes the sessions of one day, keeping the list where it was (moved up as needed to show them)
+function ReadingHoursWindow:onToggleDay(date)
+	local count = self.session_count[date] or 0
+	if count == 0 then return end
+	local first, shown = nil, 0
+	for i, d in ipairs(self.row_dates) do
+		if d == date then
+			first = first or i
+			shown = shown + 1
+		end
+	end
+	local opening = shown == 1
+	local scroll_y = self.scrollable:getScrolledOffset().y
+	if opening then
+		local bottom = (first + count) * self.row_h
+		if bottom > scroll_y + self.scrollable.dimen.h then
+			scroll_y = math.min((first - 1) * self.row_h, bottom - self.scrollable.dimen.h)
+		end
+	end
+	self.expanded[date] = opening
+	UIManager:close(self)
+	UIManager:show(ReadingHoursWindow:new({
+		live_start = self.live_start, expanded = self.expanded, scroll_y = scroll_y,
+	}), "ui")
 end
 
 function ReadingHoursWindow:onToggleSessions()
@@ -587,7 +631,18 @@ function ReadingHoursWindow:onTapClose(arg, ges_ev)
 	elseif on(self.sessions_button) then
 		self:onToggleSessions()
 	else
-		self:onClose()
+		-- a tap on a day (or on one of its sessions) opens or closes it; anywhere else closes the window
+		local area = self.scrollable and self.scrollable.dimen
+		local date
+		if pos and area and area:contains(pos) then
+			local y = pos.y - area.y + self.scrollable:getScrolledOffset().y
+			date = self.row_dates[math.floor(y / self.row_h) + 1]
+		end
+		if date then
+			self:onToggleDay(date)
+		else
+			self:onClose()
+		end
 	end
 	return true
 end
