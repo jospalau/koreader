@@ -1816,7 +1816,8 @@ function PageTextInfo:isCustomBgPictureOff(custombg)
 end
 
 -- Cycles the custombg picture on each tap in the bottom center:
---   off -> image (background) -> book title (cover text) -> bookshelf hero -> off ...
+--   off -> image (background) -> book title (cover text) -> bookshelf hero -> cover frame -> off ...
+-- "cover frame" is drawn by this plugin (paintCoverFrame), with the custombg picture switched off.
 -- A type that cannot be made for this book (no cover, no hero, no images) is skipped.
 -- The settings of the background are not a step of the cycle: hold in the bottom center opens them (onBottomCenterHold).
 -- If the picture is changed in another way (menu, double tap), the cycle goes on from what is showing.
@@ -1827,6 +1828,9 @@ function PageTextInfo:cycleCustomBgPicture()
     local current = mode or (custombg:getCurrentDocBg() and "image") or nil
     local picture_off = self:isCustomBgPictureOff(custombg)
     if picture_off then current = nil end
+    local had_frame = self.settings:isTrue("cover_frame")
+    if picture_off and had_frame then current = "frame" end
+    self.settings:saveSetting("cover_frame", false) -- set again below if the frame is the next step
 
     -- applyBackground / setBottomMode repaint by themselves; mute it so there is one repaint at the end
     local own_repaint = rawget(custombg, "toggleRepaint")
@@ -1846,9 +1850,15 @@ function PageTextInfo:cycleCustomBgPicture()
         custombg:setBottomMode(m)
         return custombg:getBottomMode() == m
     end
+    local function showFrame()
+        if not self:canShowCoverFrame() then return false end
+        custombg:setPictureEnabled(false)
+        self.settings:saveSetting("cover_frame", true)
+        return true
+    end
     local function turnOn()
         if picture_off and custombg.setPictureEnabled then custombg:setPictureEnabled(true) end
-        if not showImage() and not showBottom("cover") then showBottom("hero") end
+        if not showImage() and not showBottom("cover") and not showBottom("hero") then showFrame() end
     end
     local function turnOff()
         -- older custombg without setPictureEnabled: back to the image
@@ -1863,15 +1873,18 @@ function PageTextInfo:cycleCustomBgPicture()
         if not current then
             turnOn()                                          -- off -> image
         elseif current == "image" then
-            if not showBottom("cover") and not showBottom("hero") then turnOff() end
+            if not showBottom("cover") and not showBottom("hero") and not showFrame() then turnOff() end
         elseif current == "cover" then
-            if not showBottom("hero") then turnOff() end
-        else -- "hero"
+            if not showBottom("hero") and not showFrame() then turnOff() end
+        elseif current == "hero" then
+            if not showFrame() then turnOff() end
+        else -- "frame"
             turnOff()
         end
     end)
     custombg.toggleRepaint = own_repaint
     self._bg_cycle_stage = nil
+    self.settings:flush()
     if not ok then error(err, 0) end
 
     if custombg.toggleRepaint then
@@ -1879,13 +1892,126 @@ function PageTextInfo:cycleCustomBgPicture()
     else
         UIManager:setDirty(self.view.dialog, "ui")
     end
+    -- A flashing refresh when the frame appears or goes away, so no ghost of the cover is left
+    if had_frame or self.settings:isTrue("cover_frame") then
+        UIManager:setDirty(self.view.dialog, "full")
+    end
+    return true
+end
+
+-- ===== Cover frame: the cover of the book as background, cut out as a frame around the text =====
+-- The cover fills the whole screen (not deformed, what does not fit is cut) and only the part that falls on the
+-- page margins is painted, so the text is never covered: wider margins = wider frame. Painted only with the top
+-- bar "hidden", before the corner mark and the light / margins indicator (see installTopBarHiddenPaint).
+PageTextInfo.cover_frame_gap = 3 -- white space between the frame and the text (dp)
+
+-- The cover already scaled to fill the screen, or nil. Kept until the book or the screen size changes
+function PageTextInfo:getCoverFrameImage()
+    local doc = self.ui and self.ui.document
+    if not doc then return nil end
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local key = tostring(doc.file) .. "|" .. sw .. "x" .. sh
+    local c = self._cover_frame
+    if c and c.key == key then return c.bb and c or nil end
+    self:freeCoverFrame()
+    c = { key = key }
+    self._cover_frame = c
+    local ok, err = pcall(function()
+        local cover = require("apps/filemanager/filemanagerbookinfo"):getCoverImage(doc)
+        if not cover then return end
+        local w, h = cover:getWidth(), cover:getHeight()
+        local scale = math.max(sw / w, sh / h)
+        local nw, nh = math.max(sw, math.ceil(w * scale)), math.max(sh, math.ceil(h * scale))
+        c.bb = require("ui/renderimage"):scaleBlitBuffer(cover, nw, nh, true)
+        c.ox, c.oy = math.floor((nw - sw) / 2), math.floor((nh - sh) / 2)
+    end)
+    if not ok then logger.warn("pagetextinfo: cover frame image failed:", err) end
+    return c.bb and c or nil
+end
+
+function PageTextInfo:freeCoverFrame()
+    local c = self._cover_frame
+    if c and c.bb then c.bb:free() end
+    self._cover_frame = nil
+end
+
+-- Only reflowable books (they have page margins) with a cover
+function PageTextInfo:canShowCoverFrame()
+    if not (self.ui and self.ui.rolling) then return false end
+    local custombg = self.ui.custombg
+    if custombg and not (custombg.isPictureOn and custombg.setPictureEnabled) then return false end
+    return self:getCoverFrameImage() ~= nil
+end
+
+PageTextInfo.cover_frame_halo = 2 -- white outline around the light / margins symbols (dp)
+
+-- White outline that follows the shape of the top bar indicator (any style), so it can be read on the cover without
+-- a white box. The indicator is drawn off screen and every dark pixel of it becomes a small white square; the
+-- indicator itself is painted on top afterwards, as always
+function PageTextInfo:paintIndicatorHalo(topbar, bb, x, y)
+    if not (topbar.paintLightAndMarginIndicator and topbar.getIndicatorWidth) then return end
+    local tmp
+    local ok, err = pcall(function()
+        local left = Device:isAndroid() and topbar.INDICATOR_LEFT_ANDROID or topbar.INDICATOR_LEFT
+        local w = math.ceil(Screen:scaleBySize(left or 6) + topbar:getIndicatorWidth() + Screen:scaleBySize(8))
+        local h = math.ceil(Screen:scaleBySize(50))
+        tmp = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
+        tmp:fill(Blitbuffer.COLOR_WHITE)
+        topbar:paintLightAndMarginIndicator(tmp, 0, 0)
+        local r = math.max(1, math.floor(Screen:scaleBySize(self.cover_frame_halo)))
+        for j = 0, h - 1 do
+            for i = 0, w - 1 do
+                if tmp:getPixel(i, j):getColor8().a < 0xC0 then
+                    bb:paintRect(x + i - r, y + j - r, 2 * r + 1, 2 * r + 1, Blitbuffer.COLOR_WHITE)
+                end
+            end
+        end
+    end)
+    if tmp then tmp:free() end
+    if not ok then logger.warn("pagetextinfo: indicator outline failed:", err) end
+end
+
+-- Returns true if something was painted
+function PageTextInfo:paintCoverFrame(bb, x, y)
+    if not (self.ui and self.ui.rolling and self.settings:isTrue("cover_frame")) then return false end
+    local custombg = self.ui.custombg
+    if custombg and not self:isCustomBgPictureOff(custombg) then
+        -- the custombg picture was switched on in another way (menu, gesture): it replaces the frame
+        self.settings:saveSetting("cover_frame", false)
+        return false
+    end
+    if self.ui.bookends and self.ui.bookends.enabled then return false end
+    local conf = self.ui.document.configurable
+    if not (conf and conf.h_page_margins) then return false end
+    local img = self:getCoverFrameImage()
+    if not img then return false end
+
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local gap = Screen:scaleBySize(self.cover_frame_gap)
+    local function thick(margin) return math.max(0, math.floor(Screen:scaleBySize(margin or 0) - gap)) end
+    local left, right = thick(conf.h_page_margins[1]), thick(conf.h_page_margins[2])
+    local top, bottom = thick(conf.t_page_margin), thick(conf.b_page_margin)
+    -- scroll mode: the text goes up to the top and bottom edges, only the sides are free
+    if self.view.view_mode == "scroll" then top, bottom = 0, 0 end
+    local footer_h = (self.view.footer_visible and self.view.footer:getHeight()) or 0
+    local end_y = sh - footer_h
+
+    local function piece(px, py, w, h)
+        if w <= 0 or h <= 0 then return end
+        bb:blitFrom(img.bb, x + px, y + py, img.ox + px, img.oy + py, w, h)
+        if Screen.night_mode then bb:invertRect(x + px, y + py, w, h) end -- the cover keeps its colors
+    end
+    piece(0, 0, sw, top)
+    piece(0, end_y - bottom, sw, bottom)
+    piece(0, top, left, end_y - bottom - top)
+    piece(sw - right, top, right, end_y - bottom - top)
     return true
 end
 
 -- Tap in the bottom center (the zone bookends uses for its "tap on the bottom bar" action):
 --   bookends on                 -> next bookends preset
 --   top bar "hidden" (or none)  -> custombg picture:
---                                  off -> image -> book title (cover text) -> hero -> off ...
+--                                  off -> image -> book title (cover text) -> hero -> cover frame -> off ...
 --   top bar "on" or "minimal"   -> nothing
 -- The tap is always consumed, so bookends does not act on its own.
 function PageTextInfo:onBottomCenterTap(ges)
@@ -1899,6 +2025,11 @@ function PageTextInfo:onBottomCenterTap(ges)
     if topbar and self:getTopBarMode() ~= "hidden" then return true end
     if self.ui and self.ui.custombg then
         self:cycleCustomBgPicture()
+    elseif self:canShowCoverFrame() then
+        -- no custombg plugin: the tap just switches the cover frame on / off
+        self.settings:saveSetting("cover_frame", not self.settings:isTrue("cover_frame"))
+        self.settings:flush()
+        UIManager:setDirty(self.view.dialog, "full")
     end
     return true
 end
@@ -1958,6 +2089,12 @@ function PageTextInfo:installTopBarHiddenPaint()
     -- In the hidden mode only the corner mark is painted (striped triangle: vocabulary highlight, solid triangle:
     -- double tap off, nothing: normal), at the same place as the first block of TopBar:paintToDisabled.
     local function paintCornerMark(tb, bb, x, y)
+        local ok_frame, framed = pcall(pti.paintCoverFrame, pti, bb, x, y)
+        if not ok_frame then
+            logger.warn("pagetextinfo: cover frame failed:", framed)
+            framed = false
+        end
+        if framed then pti:paintIndicatorHalo(tb, bb, x, y) end
         local c = tb.ignore_corners_widget_container
         if not (c and c[1]) then return end
         local ok, err = pcall(function()
@@ -1968,6 +2105,15 @@ function PageTextInfo:installTopBarHiddenPaint()
                 py = Screen:getHeight() - (tb.MARGIN_BOTTOM or 0)
             else
                 py = y + Screen:scaleBySize(6)
+            end
+            -- white behind the corner mark
+            local size = c[1]:getSize().w
+            if framed and size > 0 then
+                local s = size + Screen:scaleBySize(4)
+                for i = 0, s - 1 do
+                    local row = py < Screen:getHeight() / 2 and i or Screen:getHeight() - 1 - i
+                    bb:paintRect(x + Screen:getWidth() - (s - i), row, s - i, 1, Blitbuffer.COLOR_WHITE)
+                end
             end
             c:paintTo(bb, x + Screen:getWidth() - c[1]:getSize().w - right, py)
         end)
@@ -3594,68 +3740,6 @@ function PageTextInfo:showMonkeyPatches()
     })
 end
 
--- ===== Dogear icon picker =====
--- Returns the sub menu with every dogear-*.png / dogear-*.svg found in <koreader>/settings/dogears (the only folder the
--- custom dogear patch reads the icons from). Picking one stores its file name in G_reader_settings "custom_dogear_icon" and rebuilds the live dogear
--- (the custom dogear patch, 2-custom-dogear.lua, provides ReaderDogear:reloadCustomIcon()).
-function PageTextInfo:getDogearIconMenu()
-    local lfs = require("libs/libkoreader-lfs")
-    local found, seen = {}, {}
-    for __, dir in ipairs({ DataStorage:getSettingsDir() .. "/dogears" }) do
-        local ok, iter, dir_obj = pcall(lfs.dir, dir)
-        if ok and iter then
-            for entry in iter, dir_obj do
-                local lower = entry:lower()
-                if not seen[entry] and (lower:match("^dogear%-.*%.png$") or lower:match("^dogear%-.*%.svg$")) then
-                    seen[entry] = true
-                    table.insert(found, entry)
-                end
-            end
-        end
-    end
-    table.sort(found, function(a, b) return a:lower() < b:lower() end)
-
-    local function current()
-        return G_reader_settings:readSetting("custom_dogear_icon")
-    end
-    local function choose(value, touchmenu_instance)
-        G_reader_settings:saveSetting("custom_dogear_icon", value)
-        G_reader_settings:flush()
-        local dogear = self.ui and self.ui.view and self.ui.view.dogear
-        if dogear and dogear.reloadCustomIcon then
-            pcall(dogear.reloadCustomIcon, dogear)
-        end
-        if touchmenu_instance then touchmenu_instance:updateItems() end
-        UIManager:setDirty("all", "ui")
-    end
-
-    local items = {}
-    for __, name in ipairs(found) do
-        table.insert(items, {
-            text = name,
-            checked_func = function()
-                local sel = current()
-                return sel == name or (sel == nil and name == "dogear-custom.png")
-            end,
-            keep_menu_open = true,
-            callback = function(touchmenu_instance) choose(name, touchmenu_instance) end,
-        })
-    end
-    if #items == 0 then
-        table.insert(items, {
-            text = _("No dogear-*.png found in koreader/settings/dogears"),
-            enabled = false,
-        })
-    end
-    table.insert(items, {
-        text = _("KOReader default dogear"),
-        checked_func = function() return current() == "@stock" end,
-        keep_menu_open = true,
-        callback = function(touchmenu_instance) choose("@stock", touchmenu_instance) end,
-    })
-    return items
-end
-
 -- ===== Note mark icon picker =====
 -- Icon drawn by this plugin over words that have a note (drawXPointerSavedHighlightNotes).
 -- Stored in G_reader_settings "highlight_note_mark_text" / "highlight_note_mark_size".
@@ -4210,16 +4294,7 @@ This is to be active only if the option flash buttons and menu items or the opti
                         return true
                     end,
                 },
-                {
-                    -- Lists every dogear-*.png / .svg found in settings/dogears (rescanned each time the menu opens).
-                    -- The choice is stored in G_reader_settings "custom_dogear_icon" and read by the custom dogear patch.
-                    text_func = function()
-                        local sel = G_reader_settings:readSetting("custom_dogear_icon")
-                        if sel == "@stock" then return _("Dogear icon") .. ": " .. _("KOReader default") end
-                        return _("Dogear icon") .. ": " .. (sel or "dogear-custom.png")
-                    end,
-                    sub_item_table_func = function() return self:getDogearIconMenu() end,
-                },
+                self:getDogearIconMenuItem(), -- icon picker, in dogear-custom.lua
                 {
                     -- 100 % = the size the custom dogear patch uses by default (4x the stock dogear).
                     -- Stored in G_reader_settings "custom_dogear_size_pct", read by the custom dogear patch.
@@ -4760,6 +4835,7 @@ end
 
 
 function PageTextInfo:onCloseDocument()
+    self:freeCoverFrame()
     -- legibility: pending checks of this book
     if self._legibility_check then
         UIManager:unschedule(self._legibility_check)

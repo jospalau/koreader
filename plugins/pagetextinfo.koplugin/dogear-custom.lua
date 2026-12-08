@@ -14,7 +14,7 @@
 --
 -- Where to put the icons: ONLY in <koreader>/settings/dogears/
 --   <koreader>/settings/dogears/dogear-custom.png   (or .svg)  = default icon
---   plus any other dogear-*.png / .svg you want to pick from the Page text info menu.
+--   plus any other dogear-*.png / .svg you want to pick from the Page text info menu ("Dogear icon", defined here).
 -- If no icon is found the stock one is used.
 
 local BD = require("ui/bidi")
@@ -23,8 +23,10 @@ local Device = require("device")
 local ImageWidget = require("ui/widget/imagewidget")
 local ReaderDogear = require("apps/reader/modules/readerdogear")
 local ReaderView = require("apps/reader/modules/readerview")
+local UIManager = require("ui/uimanager")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
+local _ = require("gettext")
 local Screen = Device.screen
 
 -- Size relative to the stock dogear (stock = 1/32 of the short screen side, reduced to fit the page margins)
@@ -62,7 +64,85 @@ local function findIcon()
     end
 end
 
-return function()
+-- ===== Icon picker =====
+local function selectedIcon()
+    return G_reader_settings:readSetting("custom_dogear_icon")
+end
+
+-- Every dogear-*.png / dogear-*.svg in <koreader>/settings/dogears, sorted by name
+local function listIcons()
+    local found = {}
+    local ok, iter, dir_obj = pcall(lfs.dir, DataStorage:getSettingsDir() .. "/dogears")
+    if ok and iter then
+        for entry in iter, dir_obj do
+            local lower = entry:lower()
+            if lower:match("^dogear%-.*%.png$") or lower:match("^dogear%-.*%.svg$") then
+                table.insert(found, entry)
+            end
+        end
+    end
+    table.sort(found, function(a, b) return a:lower() < b:lower() end)
+    return found
+end
+
+-- Stores the choice and rebuilds the dogear of the open book
+local function chooseIcon(ui, value, touchmenu_instance)
+    G_reader_settings:saveSetting("custom_dogear_icon", value)
+    G_reader_settings:flush()
+    local dogear = ui and ui.view and ui.view.dogear
+    if dogear and dogear.reloadCustomIcon then
+        pcall(dogear.reloadCustomIcon, dogear)
+    end
+    if touchmenu_instance then touchmenu_instance:updateItems() end
+    UIManager:setDirty("all", "ui")
+end
+
+local function addIconPicker(PageTextInfo)
+    -- Sub menu with the icons (rescanned each time the menu opens)
+    function PageTextInfo:getDogearIconMenu()
+        local items = {}
+        for __, name in ipairs(listIcons()) do
+            table.insert(items, {
+                text = name,
+                checked_func = function()
+                    local sel = selectedIcon()
+                    return sel == name or (sel == nil and name == ICON_NAMES[1])
+                end,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance) chooseIcon(self.ui, name, touchmenu_instance) end,
+            })
+        end
+        if #items == 0 then
+            table.insert(items, {
+                text = _("No dogear-*.png found in koreader/settings/dogears"),
+                enabled = false,
+            })
+        end
+        table.insert(items, {
+            text = _("KOReader default dogear"),
+            checked_func = function() return selectedIcon() == "@stock" end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance) chooseIcon(self.ui, "@stock", touchmenu_instance) end,
+        })
+        return items
+    end
+
+    -- The "Dogear icon: ..." entry of the Page text info menu
+    function PageTextInfo:getDogearIconMenuItem()
+        return {
+            text_func = function()
+                local sel = selectedIcon()
+                if sel == "@stock" then return _("Dogear icon") .. ": " .. _("KOReader default") end
+                return _("Dogear icon") .. ": " .. (sel or ICON_NAMES[1])
+            end,
+            sub_item_table_func = function() return self:getDogearIconMenu() end,
+        }
+    end
+end
+
+return function(PageTextInfo)
+    addIconPicker(PageTextInfo)
+
     -- ===== Custom icon =====
     if not ReaderDogear._custom_dogear_patched then
         ReaderDogear._custom_dogear_patched = true
@@ -193,7 +273,6 @@ return function()
     if not ReaderDogear._custom_dogear_visibility_patched then
         ReaderDogear._custom_dogear_visibility_patched = true
         local Geom = require("ui/geometry")
-        local UIManager = require("ui/uimanager")
 
         local orig_onSetDogearVisibility = ReaderDogear.onSetDogearVisibility
         ReaderDogear.onSetDogearVisibility = function(self, visible)
@@ -217,7 +296,6 @@ return function()
     -- ===== Book already being opened =====
     -- A user patch runs before any book exists; a plugin can be loaded for the first time while ReaderUI is being built,
     -- when the dogear is already there with the stock icon. Once the book is open, it is rebuilt with the custom one.
-    local UIManager = require("ui/uimanager")
     UIManager:nextTick(function()
         local ui = require("apps/reader/readerui").instance
         local view = ui and ui.view
