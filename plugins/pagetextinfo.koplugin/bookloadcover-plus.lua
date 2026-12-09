@@ -956,10 +956,13 @@ local function makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w,
 end
 
 -- Bookshelf's "currently reading" card (cover, title, author, progress) of the book that is being opened or closed,
--- centered on a transparent background. Built by bookshelf_hero_core.lua, shared with the sleep screen banner and the reading
+-- in a white box like the sleep screen banner, centered over what is under it. Built by bookshelf_hero_core.lua, shared with the sleep screen banner and the reading
 -- motive. Returns nil when bookshelf is not installed or the card cannot be built: the caller then uses the cover.
 local HERO_WIDTH_PCT = 85
 local HERO_HEIGHT_PCT = 30
+-- the box around the card: same look as the Kobo style sleep screen banner (white, thin black border, padding)
+local HERO_BOX_BORDER = 1
+local HERO_BOX_PADDING = 15
 local HERO_HIDE_REGIONS = { "status", "rating", "metadata", "description", "tags" }
 
 local function makeBookshelfHeroWidget(filepath, options)
@@ -970,8 +973,12 @@ local function makeBookshelfHeroWidget(filepath, options)
 			return nil
 		end
 		local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
-		local width = math.floor(screen_w * HERO_WIDTH_PCT / 100)
-		local height = math.floor(screen_h * HERO_HEIGHT_PCT / 100)
+		local box_border = Screen:scaleBySize(HERO_BOX_BORDER)
+		local box_padding = Screen:scaleBySize(HERO_BOX_PADDING)
+		local box_extra = 2 * (box_border + box_padding)
+		-- the box counts in the size: card + box = 85% x 30% of the screen
+		local width = math.floor(screen_w * HERO_WIDTH_PCT / 100) - box_extra
+		local height = math.floor(screen_h * HERO_HEIGHT_PCT / 100) - box_extra
 		local cover_w, cover_h, pad = Hero.coverSize(width, height)
 		-- the card's own progress line is switched off: the row below is drawn instead
 		local card, progress_cfg = Hero.newCard({
@@ -989,11 +996,18 @@ local function makeBookshelfHeroWidget(filepath, options)
 		})
 		local row = Hero.progressRow(width, Hero.currentPct(book, rui) or 0, book, device_state, progress_cfg)
 		return wrapFullScreen(
-			Hero.dayModePaint(VerticalGroup:new({
-				align = "center",
-				card,
-				VerticalSpan:new({ width = Screen:scaleBySize(6) }),
-				row,
+			Hero.dayModePaint(FrameContainer:new({
+				background = Blitbuffer.COLOR_WHITE,
+				color = Blitbuffer.COLOR_BLACK,
+				bordersize = box_border,
+				margin = 0,
+				padding = box_padding,
+				VerticalGroup:new({
+					align = "center",
+					card,
+					VerticalSpan:new({ width = Screen:scaleBySize(6) }),
+					row,
+				}),
 			})),
 			screen_w,
 			screen_h,

@@ -6664,21 +6664,14 @@ function PageTextInfo:onShowReadingMotive()
         transparent = true
         content = CenterContainer:new{
             dimen = Geom:new{ w = screen_w, h = screen_h },
-            FrameContainer:new{      -- marco exterior hueco (sin fondo: se ve lo de debajo)
+            -- same box as the Kobo style sleep screen banner: white, thin black border, padding 15
+            FrameContainer:new{
+                background = Blitbuffer.COLOR_WHITE,
                 color = Blitbuffer.COLOR_BLACK,
-                bordersize = Screen:scaleBySize(HERO_SETT.outer_border),
-                radius = Size.radius.window,
+                bordersize = Screen:scaleBySize(1),
                 margin = 0,
-                padding = Screen:scaleBySize(HERO_SETT.outer_gap),
-                FrameContainer:new{
-                    background = HERO_SETT.background,
-                    color = Blitbuffer.COLOR_BLACK,
-                    bordersize = Screen:scaleBySize(HERO_SETT.border),
-                    radius = Size.radius.window,
-                    margin = 0,
-                    padding = Screen:scaleBySize(HERO_SETT.padding),
-                    hero,
-                },
+                padding = Screen:scaleBySize(15),
+                hero,
             },
         }
     else
