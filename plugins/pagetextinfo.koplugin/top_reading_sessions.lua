@@ -1778,20 +1778,15 @@ end
 -- already in memory, so no file is opened. Only an entry that has no month (an
 -- older cache) is read from the book's sidecar (summary.modified, "YYYY-MM-DD"),
 -- and what each of those gave is kept with the sidecar's modification time.
--- Without _G.all_files the reading history is checked the same way. The result
--- is kept for a minute.
+-- Without _G.all_files the reading history is checked the same way.
+-- Counts are recomputed every time the card is built, using the current
+-- contents of _G.all_files, just like getShelfCounts().
 -- Returns two lists: the books finished this month, last month and the one
 -- before, and in this year, last year and the one before.
 -- (a field, not a local: the file is at Lua's limit of 200 top-level locals)
 function ShowLongestSessionsWindow.finishedCounts()
     local t0 = Perf.start()
-    local now = os.time()
-    local t = os.date("*t", now)
-    local stamp = os.date("%Y-%m", now)
-    local cache = ShowLongestSessionsWindow._finished_cache
-    if cache and cache.stamp == stamp and now - cache.at < 60 then
-        return cache.months, cache.years
-    end
+    local t = os.date("*t")
 
     local months, years = { 0, 0, 0 }, { 0, 0, 0 }
     local this_month = t.year * 12 + t.month
@@ -1868,7 +1863,6 @@ function ShowLongestSessionsWindow.finishedCounts()
             end)
         end
     end
-    ShowLongestSessionsWindow._finished_cache = { stamp = stamp, at = now, months = months, years = years }
     Perf.log(string.format("finishedCounts (%d from cache, %d sidecars, %d opened)",
         from_cache, #files, opened), t0)
     return months, years
