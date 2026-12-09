@@ -2,6 +2,17 @@
 --redesigns the inbuilt 'banner' type sleep screen message to
 --make it look like the kobo lockscreen tag.
 
+--[ v2.3.1 ]
+--the framebuffer flash now happens after the banner / reading summary widget has been painted
+--(UIManager:forceRePaint() first), so the flash includes the widget.
+
+--[ v2.3.0 ]
+--new menu item under Settings > Screen > Sleep screen > Wallpaper:
+--  'Flash screen on suspend (Leave screen as-is)': a full (flashing) e-ink refresh when the device
+--  suspends with the wallpaper 'Leave screen as-is'. Nothing is drawn by koreader in that case, so
+--  there is no refresh at all. (The custombg sleep icon already forces one by drawing a picture,
+--  and then this does nothing extra.) Default of the setting: B_SETT.flash_on_suspend.
+
 --[ v2.2.0 ]
 --the banner no longer depends on the inbuilt sleep screen message being enabled.
 --new menu items under Settings > Screen > Sleep screen > Wallpaper:
@@ -30,6 +41,11 @@ local B_SETT = {	--BANNER SETTINGS
 					kobo_style_sleepscreen = true,	-- default of the menu toggle 'Kobo style sleep screen'. true = banner
 										-- always drawn on the sleep screen, whether or not the inbuilt sleep
 										-- screen message is enabled. false = patch does nothing.
+					flash_on_suspend = true,	-- default of the menu toggle 'Flash screen on suspend (Leave screen as-is)'.
+										-- true = a full flashing refresh when suspending with 'Leave screen as-is'.
+					flash_method = "framebuffer",	-- how the flash is done: "framebuffer" = a full refresh asked straight to the
+										-- screen when suspending; "picture" = the sleep screen becomes a transparent
+										-- full-screen picture (use it if "framebuffer" does not flash on your device).
 					vertical_position = 50,	-- default of the menu setting 'Kobo style banner position': % of the
 										-- screen height measured from the bottom (0 = bottom, 100 = top).
 					stats_text_fallback = "page %c of %t",	-- stats line text, only used when the inbuilt sleep
@@ -137,6 +153,15 @@ local function isKoboStyleOn()
 	local saved = G_reader_settings:readSetting("kobo_style_sleepscreen")
 	if saved == nil then
 		return B_SETT.kobo_style_sleepscreen and true or false
+	end
+	return saved and true or false
+end
+
+-- full flashing refresh on suspend with 'Leave screen as-is'
+local function isFlashOn()
+	local saved = G_reader_settings:readSetting("kobo_style_sleepscreen_flash")
+	if saved == nil then
+		return B_SETT.flash_on_suspend and true or false
 	end
 	return saved and true or false
 end
@@ -1000,6 +1025,14 @@ local function addWallpaperItems(ss_items)
 		end,
 	})
 	table.insert(wp_items, {
+		text = _("Flash screen on suspend (Leave screen as-is)"),
+		help_text = _("With 'Leave screen as-is' nothing is drawn when the device suspends, so the e-ink screen is not refreshed. Do a full flashing refresh at that moment."),
+		checked_func = isFlashOn,
+		callback = function()
+			G_reader_settings:saveSetting("kobo_style_sleepscreen_flash", not isFlashOn())
+		end,
+	})
+	table.insert(wp_items, {
 		text_func = function()
 			return T(_("Kobo style banner position: %1 %"), getBannerPosition())
 		end,
@@ -1141,6 +1174,86 @@ else
 				G_reader_settings:delSetting(container_key)
 			else
 				G_reader_settings:saveSetting(container_key, og_container)
+			end
+		end
+		if not ok then
+			error(err, 0)
+		end
+	end
+end
+
+--FLASH ON SUSPEND WITH 'LEAVE SCREEN AS-IS'
+-- Koreader draws nothing for that wallpaper (unless a message is on), so no refresh happens and
+-- the screen is not cleaned before sleeping. A refresh requested by hand did not flash, so this
+-- uses the route that does: the one of the sleep screen pictures. For 'Leave screen as-is' the
+-- sleep screen is turned into a fully transparent full-screen picture (no fill), which koreader
+-- draws with a full flashing refresh and which leaves the screen looking exactly as it was.
+-- Not done when the custombg sleep icon is on (its own picture already does this).
+local function transparentPicture()
+	local lfs = require("libs/libkoreader-lfs")
+	local dir = require("datastorage"):getDataDir() .. "/cache/"
+	if lfs.attributes(dir, "mode") ~= "directory" then
+		lfs.mkdir(dir)
+	end
+	local w, h = screen_w, screen_h
+	-- the sleep screen picture is shown upright: swap the sides when the screen is rotated
+	if bit.band(Screen:getRotationMode(), 1) == 1 then
+		w, h = h, w
+	end
+	local path = string.format("%skobo_flash_transparent_%dx%d.png", dir, w, h)
+	if lfs.attributes(path, "mode") == "file" then
+		return path
+	end
+	local canvas = Bb.new(w, h, Bb.TYPE_BBRGB32)	-- all zeros = fully transparent
+	local written = canvas:writeToFile(path, "png", 75)
+	canvas:free()
+	return written and path or nil
+end
+
+if ok_ss and type(Screensaver) == "table" and type(Screensaver.setup) == "function" then
+	local og_setup_before_flash = Screensaver.setup
+	function Screensaver:setup(...)
+		local res = og_setup_before_flash(self, ...)
+		local ok, err = pcall(function()
+			logger.info("[kobo-style-sleepscreen] flash check: type =", self.screensaver_type,
+					"flash =", isFlashOn(), "custombg =", isSleepIconPluginOn())
+			if B_SETT.flash_method ~= "picture" or self.screensaver_type ~= "disable" or not self.ui
+					or not isFlashOn() or isSleepIconPluginOn() then
+				return
+			end
+			local picture = transparentPicture()
+			if picture then
+				self.image = nil
+				self.image_file = picture
+				self.screensaver_type = "random_image"	-- native picture route (full refresh)
+				self.screensaver_background = "none"	-- no fill: the screen stays as it was
+			end
+		end)
+		if not ok then
+			logger.warn("[kobo-style-sleepscreen] flash on suspend failed:", err)
+		end
+		return res
+	end
+end
+
+-- Method "framebuffer": with 'Leave screen as-is' (and no custombg picture) ask the screen for a full
+-- flashing refresh of the whole panel, straight to the framebuffer, right after the sleep screen was set up.
+if B_SETT.flash_method ~= "picture" and ok_ss and type(Screensaver) == "table" and Screensaver.show then
+	local og_show_fb = Screensaver.show
+	function Screensaver:show(...)
+		local as_is = self.screensaver_type == "disable"
+		local ok, err = pcall(og_show_fb, self, ...)
+		logger.info("[kobo-style-sleepscreen] flash (framebuffer): as-is =", as_is,
+				"flash =", isFlashOn(), "custombg =", isSleepIconPluginOn())
+		if as_is and isFlashOn() and not isSleepIconPluginOn() then
+			local ok_fb, err_fb = pcall(function()
+				-- paint what was just shown (the banner / summary widget, if any) BEFORE the flash,
+				-- otherwise the flash happens first and the widget is drawn later without it
+				UIManager:forceRePaint()
+				Screen:refreshFull(0, 0, Screen:getWidth(), Screen:getHeight())
+			end)
+			if not ok_fb then
+				logger.warn("[kobo-style-sleepscreen] framebuffer flash failed:", err_fb)
 			end
 		end
 		if not ok then
