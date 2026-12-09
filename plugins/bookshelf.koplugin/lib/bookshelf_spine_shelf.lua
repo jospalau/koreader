@@ -1305,7 +1305,7 @@ end
 -- marked finished, so a shelf can show off what has been read, and every book
 -- put on hold.
 SpineShelf.FACE_REASONS = { "favorites", "first", "first_unread", "reading",
-                            "finished", "on_hold", "unread", "standalone",
+                            "finished", "on_hold", "tbr", "mbr", "unread", "standalone",
                             "recent", "collection", "random" }
 -- Random (issue 626): about one book in this many faces out.
 SpineShelf.FACE_RANDOM_DEFAULT = 8
@@ -1630,6 +1630,16 @@ function SpineShelf.randomPick(fp, one_in, seed)
     return h % one_in == 0
 end
 
+-- hasQueueStatus(src, status) -> the book is in that queue ("tbr" or "mbr").
+-- The status in _G.all_files wins over the record's, as for the spine's status
+-- glyph (_statusGlyph).
+function SpineShelf.hasQueueStatus(src, status)
+    local live = _G.all_files and _G.all_files[src.filepath]
+    local st = live and live.status
+    if st == nil or st == "" then st = src.status end
+    return st == status
+end
+
 -- facesOut(face_spec, f, src, fav, face_recent) -> true when the book stands
 -- cover-forward. THE decision: plan() asks it for each book it lays out, and
 -- faceOutPaths for the books ahead whose covers are warmed before their turn,
@@ -1660,6 +1670,8 @@ function SpineShelf.facesOut(face_spec, f, src, fav, face_recent)
         -- (Repo.readProgress); both spellings are taken.
         or (face_spec.finished and (src.status == "finished" or src.status == "complete"))
         or (face_spec.on_hold and (src.status == "on_hold" or src.status == "abandoned"))
+        or (face_spec.tbr and SpineShelf.hasQueueStatus(src, "tbr"))
+        or (face_spec.mbr and SpineShelf.hasQueueStatus(src, "mbr"))
         or (face_spec.unread and SpineShelf.isUnread(src))
         or (face_spec.standalone and SpineShelf.isUnreadStandalone(src))
         or (face_spec.collection and _inCollection(face_spec.collection, src.filepath))
@@ -4618,7 +4630,8 @@ function SpineShelf.faceOutPaths(items, opts)
     local out, books = {}, {}
     if SpineShelf.faceOutEmpty(face_spec) then return out, books end
     local by_status = not face_spec.all and (face_spec.first_unread or face_spec.reading
-        or face_spec.finished or face_spec.on_hold or face_spec.unread or face_spec.standalone)
+        or face_spec.finished or face_spec.on_hold or face_spec.tbr or face_spec.mbr
+        or face_spec.unread or face_spec.standalone)
     local flat = SpineShelf._flattenItems(items or {})
     local face_recent = opts.face_recent_set
     if face_recent == nil then face_recent = SpineShelf.recentSet(flat, face_spec.recent) end

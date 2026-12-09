@@ -2946,6 +2946,8 @@ local function _faceLabels()
         -- "Reading", as the book's long-press menu says it.
         reading   = _("Reading"),
         finished  = _("Finished"),
+        tbr       = _("TBR"),
+        mbr       = _("MBR"),
         on_hold   = _("On hold"),
         unread    = _("Unread"),
         standalone = _("Unread standalone"),
@@ -3159,7 +3161,7 @@ function Editor:_openFaceOut(draft, on_change)
             -- the order the book's long-press menu sets them.
             { type = "heading", text = _("Reading status") },
             { type = "chips", items = { toggle("unread"), toggle("reading"),
-                toggle("on_hold"), toggle("finished") } },
+                toggle("on_hold"), toggle("finished"), toggle("tbr"), toggle("mbr") } },
             -- The series reasons together: the same question asked of a
             -- series started and one not.
             { type = "heading", text = _("Series") },

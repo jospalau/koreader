@@ -1713,6 +1713,8 @@ function BookshelfWidget:_commitBookStatus(book, status)
     local DocSettings = require("docsettings")
     local ds = DocSettings:open(book.filepath)
     local summary = ds:readSetting("summary") or {}
+    -- "mbr" is the absence of a sidecar, so nothing is written for it (below)
+    if status ~= "mbr" then
     summary.status   = status
     summary.modified = os.date("%Y-%m-%d", os.time())  -- #66: stamp like KOReader
     ds:saveSetting("summary", summary)
@@ -1728,8 +1730,9 @@ function BookshelfWidget:_commitBookStatus(book, status)
         end
     end
     ds:flush()
+    end
 
-    if G_reader_settings:isTrue("top_manager_infmandhistory")
+    if status ~= "mbr" and G_reader_settings:isTrue("top_manager_infmandhistory")
             and _G.all_files
             and _G.all_files[book.filepath] then
         local util = require("util")
@@ -1773,6 +1776,26 @@ function BookshelfWidget:_commitBookStatus(book, status)
         for _, v in ipairs(others)    do table.insert(new_hist, v) end
         ReadHistory.hist = new_hist
         ReadHistory:_flush()
+    end
+
+    if status == "mbr" then
+        -- As "Add to the history as MBR": the document settings go (progress,
+        -- bookmarks, highlights; custom cover and metadata stay) and the book
+        -- is put in the history without being opened
+        local ReadHistory = require("readhistory")
+        ds:purge(nil, { doc_settings = true })
+        ReadHistory:removeItemByPath(book.filepath)
+        ReadHistory:addItem(book.filepath, os.time())
+        if G_reader_settings:isTrue("top_manager_infmandhistory")
+                and _G.all_files
+                and _G.all_files[book.filepath] then
+            _G.all_files[book.filepath].status = "mbr"
+            _G.all_files[book.filepath].last_modified_year  = 0
+            _G.all_files[book.filepath].last_modified_month = 0
+            _G.all_files[book.filepath].last_modified_day   = 0
+            require("util").generateStats()
+        end
+        require("apps/filemanager/filemanagerhistory"):sortHistoryByStatus()
     end
 
     if status == "complete" or status == "finished" then
@@ -2578,10 +2601,14 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
                 { label = _("Reading"),  key = "reading" },
                 { label = _("On hold"),  key = "abandoned" },
                 { label = _("TBR"),  key = "tbr" },
+                { label = _("MBR"),  key = "mbr" },
                 { label = _("Finished"), key = "complete" },
             }
+            -- an MBR book has no sidecar: it would show as Unopened
+            local info = _G.all_files and _G.all_files[book.filepath]
             local seg, seg_focus = PopupKit.segmented{
-                items = items, active = BookList.getBookStatus(book.filepath),
+                items = items,
+                active = (info and info.status == "mbr") and "mbr" or BookList.getBookStatus(book.filepath),
                 face = Font:getFace("cfont", font_size), width = content_w - 2 * inset,
                 on_pick = function(key)
                     bw:_commitBookStatus(book, key)
