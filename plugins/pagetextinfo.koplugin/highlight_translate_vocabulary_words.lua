@@ -2080,8 +2080,9 @@ local function collectTranslations(self, key)
 end
 
 -- Phrasal verbs ------------------------------------------------------------
--- When a tapped word is followed by a particle ("gave up", "look out for"), the panel
--- also shows the phrasal verb, as its first page.
+-- When a tapped word is followed by a particle ("gave up", "look out for"), or when the
+-- tapped word is the particle ("up" in "gave up"), the panel also shows the phrasal verb, as
+-- its first page. Separable verbs ("gave it up", "look the word up") are found too.
 
 -- Particles that make a phrasal verb with the word before them
 local PARTICLES = {
@@ -2092,11 +2093,482 @@ local PARTICLES = {
     ["into"] = true, ["onto"] = true, ["after"] = true, ["across"] = true, ["ahead"] = true,
     ["apart"] = true, ["aside"] = true, ["forward"] = true, ["together"] = true,
     ["behind"] = true, ["from"] = true, ["against"] = true, ["past"] = true, ["under"] = true,
+    ["upon"] = true, ["beyond"] = true, ["toward"] = true, ["towards"] = true,
+    ["inside"] = true, ["outside"] = true, ["within"] = true, ["without"] = true,
+    ["forth"] = true, ["above"] = true, ["below"] = true, ["between"] = true,
+    ["alongside"] = true, ["underneath"] = true, ["overboard"] = true, ["via"] = true,
 }
 local MAX_PARTICLES = 2   -- "come up with"
 
+-- Words that can sit between the verb and its particle: "gave IT up", "look THE WORD up"
+local OBJECT_PRONOUNS = {
+    it = true, them = true, him = true, her = true, me = true, us = true, you = true,
+    this = true, that = true, these = true, those = true, something = true, someone = true,
+    somebody = true, everything = true, myself = true, himself = true, herself = true,
+    itself = true, themselves = true, yourself = true, ourselves = true, one = true,
+}
+local DETERMINERS = {
+    the = true, a = true, an = true, my = true, your = true, his = true, her = true,
+    our = true, their = true, its = true, this = true, that = true, these = true,
+    those = true, some = true, any = true,
+}
+
+-- First words that make a "phrase" of the dictionary a preposition group, not a verb
+local NOT_A_VERB = {
+    ["a"] = true, ["an"] = true, ["the"] = true, ["because"] = true, ["instead"] = true,
+    ["kind"] = true, ["sort"] = true, ["lot"] = true, ["out"] = true, ["as"] = true,
+    ["in"] = true, ["on"] = true, ["up"] = true, ["according"] = true, ["thanks"] = true,
+    ["regardless"] = true, ["due"] = true, ["ahead"] = true, ["next"] = true, ["close"] = true,
+    ["prior"] = true, ["much"] = true, ["most"] = true, ["all"] = true, ["one"] = true,
+}
+
+-- Irregular verbs: one line per verb, "base form form ...". Add more here when one is missing.
+-- A form can belong to several verbs ("lay": lay / lie, "wound": wind), so each form maps to a list.
+local IRREGULAR_VERB_LINES = [[
+arise arose arisen
+awake awoke awoken
+be was were been am is are being
+bear bore born borne
+beat beaten
+become became
+beget begot begotten
+begin began begun
+bend bent
+bet betted
+bid bade bidden
+bind bound
+bite bit bitten
+bleed bled
+blow blew blown
+break broke broken
+breed bred
+bring brought
+build built
+burn burnt
+buy bought
+catch caught
+choose chose chosen
+cling clung
+come came
+creep crept
+deal dealt
+dig dug
+dive dove
+do did does done
+draw drew drawn
+dream dreamt
+drink drank drunk
+drive drove driven
+dwell dwelt
+eat ate eaten
+fall fell fallen
+feed fed
+feel felt
+fight fought
+find found
+flee fled
+fling flung
+fly flew flown
+forbid forbade forbidden
+forecast forecasted
+foresee foresaw foreseen
+forego forewent foregone
+forget forgot forgotten
+forgive forgave forgiven
+forsake forsook forsaken
+freeze froze frozen
+get got gotten
+give gave given
+go went gone goes
+grind ground
+grow grew grown
+hang hung
+have had has
+hear heard
+hide hid hidden
+hold held
+keep kept
+kneel knelt
+know knew known
+lay laid
+lead led
+lean leant
+leap leapt
+learn learnt
+leave left
+lend lent
+lie lay lain
+light lit
+lose lost
+make made
+mean meant
+meet met
+mislead misled
+mistake mistook mistaken
+misunderstand misunderstood
+outdo outdid outdone
+outgrow outgrew outgrown
+overcome overcame
+override overrode overridden
+overrun overran
+oversee oversaw overseen
+overtake overtook overtaken
+partake partook partaken
+pay paid
+prove proved proven
+rebuild rebuilt
+redo redid redone
+rethink rethought
+retell retold
+rewrite rewrote rewritten
+ride rode ridden
+ring rang rung
+rise rose risen
+run ran
+say said
+see saw seen
+seek sought
+sell sold
+send sent
+sew sewed sewn
+shake shook shaken
+shine shone
+shoot shot
+show showed shown
+shrink shrank shrunk
+sing sang sung
+sink sank sunk
+sit sat
+slay slew slain
+sleep slept
+slide slid
+sling slung
+smell smelt
+sneak snuck
+sow sowed sown
+speak spoke spoken
+speed sped
+spell spelt
+spend spent
+spill spilt
+spin spun
+spit spat
+spoil spoilt
+spring sprang sprung
+stand stood
+steal stole stolen
+stick stuck
+sting stung
+stink stank stunk
+stride strode stridden
+strike struck stricken
+strive strove striven
+swear swore sworn
+sweep swept
+swell swelled swollen
+swim swam swum
+swing swung
+take took taken
+teach taught
+tear tore torn
+tell told
+think thought
+thrive throve thrived
+throw threw thrown
+tread trod trodden
+undergo underwent undergone
+understand understood
+undertake undertook undertaken
+undo undid undone
+unwind unwound
+uphold upheld
+wake woke woken
+wear wore worn
+weave wove woven
+weep wept
+win won
+wind wound
+withdraw withdrew withdrawn
+withhold withheld
+withstand withstood
+wring wrung
+write wrote written
+abide abode abided
+alight alit
+bereave bereft
+beseech besought
+bide bode bided bidden
+blend blent
+bless blest
+chide chid chode chidden
+cleave clove cleft cloven
+clothe clad
+dress drest
+earn earnt
+fret frate fretten
+forbear forbore forbare forborne forborn
+forgo forwent forgone
+gild gilt
+gird girt
+glide glid glidden
+heave hove
+hew hewn
+ken kent
+lade laden
+melt molten
+mix mixt
+mow mown
+quit quitted
+rend rent
+rid ridded
+saw sawn
+shave shaven
+shear shore shorn
+shoe shod shodden
+shrive shrove shriven
+slink slunk slank
+smite smote smitten smit
+stave stove stoven
+strew strewn
+string strung
+swing swang
+swell swole
+sting stang
+thrive thriven
+work wrought
+wreak wrought
+wring wrang
+writhe writhen wrothe
+]]
+
+local IRREGULAR_VERBS = {}   -- form -> list of base verbs
+for line in IRREGULAR_VERB_LINES:gmatch("[^\n]+") do
+    local base
+    for form in line:gmatch("%S+") do
+        if not base then
+            base = form
+        elseif form ~= base then
+            local list = IRREGULAR_VERBS[form]
+            if not list then list = {}; IRREGULAR_VERBS[form] = list end
+            list[#list + 1] = base
+        end
+    end
+end
+
+-- Prefixes that make compounds of the irregular verbs ("overtake", "rebuild", "withdraw"...)
+local VERB_PREFIXES = {
+    "be", "fore", "for", "mis", "out", "over", "re", "under", "up", "with", "un", "in",
+    "inter", "off", "on", "down", "dis", "pre", "sub", "trans", "counter", "cross", "free",
+}
+
+-- Candidate base forms of a verb as written in the book ("gave" -> give; "carrying" -> carry,
+-- "stopped" -> stop, "tries" -> try). More than one: the dictionary decides which one exists.
+local function verbBases(word)
+    local w = vocabKey(word)
+    local list, seen = {}, {}
+    local function add(v)
+        if v and #v >= 2 and not seen[v] then
+            seen[v] = true
+            list[#list + 1] = v
+        end
+    end
+    add(w)
+    for _, base in ipairs(IRREGULAR_VERBS[w] or {}) do add(base) end
+    -- compounds: "overslept" -> over + slept -> "oversleep", "rebuilt" -> "rebuild"
+    for _, prefix in ipairs(VERB_PREFIXES) do
+        if #w > #prefix + 2 and w:sub(1, #prefix) == prefix then
+            for _, base in ipairs(IRREGULAR_VERBS[w:sub(#prefix + 1)] or {}) do add(prefix .. base) end
+        end
+    end
+    local stem
+    -- -ing
+    stem = w:match("^(.-)ing$")
+    if stem and #stem >= 2 then
+        add(stem); add(stem .. "e")
+        local c = stem:match("(.)%1$")   -- stopping -> stop
+        if c then add(stem:sub(1, -2)) end
+    end
+    -- -ying of short verbs: lying -> lie, dying -> die, tying -> tie, vying -> vie
+    stem = w:match("^(.-)ying$")
+    if stem and #stem >= 1 and #stem <= 2 then add(stem .. "ie") end
+    -- -ed / -d
+    stem = w:match("^(.-)ed$")
+    if stem and #stem >= 2 then
+        add(stem); add(stem .. "e")
+        local c = stem:match("(.)%1$")
+        if c then add(stem:sub(1, -2)) end
+        local y = w:match("^(.-)ied$")
+        if y then add(y .. "y") end
+    end
+    -- -s / -es / -ies
+    local y = w:match("^(.-)ies$")
+    if y then add(y .. "y") end
+    stem = w:match("^(.-)es$")
+    if stem then add(stem) end
+    stem = w:match("^(.-)s$")
+    if stem then add(stem) end
+    return list
+end
+
+-- Set of the phrasal verbs that the installed dictionaries have ------------------
+-- Looking a phrase up with sdcv costs a process; knowing which phrases exist costs nothing.
+-- The headwords that look like a phrasal verb ("give up", "come up with": 2 to 4 words,
+-- ending in a particle) are read once from the .idx files of the dictionaries, and kept in
+-- settings/phrasal_verbs_index.json (made again when the dictionaries change).
+local phrasal_set = nil   -- nil: not loaded; false: not available (sdcv is asked instead)
+
+local function phrasalIndexFile()
+    return DataStorage:getSettingsDir() .. "/phrasal_verbs_index.json"
+end
+
+-- All the .ifo files under `path` (without walking into "res" folders)
+local function findIfos(path, out)
+    local ok, iter, dir_obj = pcall(lfs.dir, path)
+    if not ok then return out end
+    for name in iter, dir_obj do
+        if name ~= "." and name ~= ".." and name ~= "res" then
+            local full = path .. "/" .. name
+            local mode = lfs.attributes(full, "mode")
+            if mode == "directory" then
+                findIfos(full, out)
+            elseif full:match("%.ifo$") then
+                out[#out + 1] = full
+            end
+        end
+    end
+    return out
+end
+
+-- A headword is kept when it is "verb particle(s)": 2-4 words of letters, the last one a
+-- particle, the first one a plausible verb.
+local function phrasalHeadword(word)
+    if not word:find(" ", 1, true) or #word > 40 then return nil end
+    local key = vocabKey(word)
+    if not key:match("^[a-z' ]+$") then return nil end
+    local words = {}
+    for w in key:gmatch("%S+") do words[#words + 1] = w end
+    if #words < 2 or #words > 4 then return nil end
+    if not PARTICLES[words[#words]] or PARTICLES[words[1]] or NOT_A_VERB[words[1]] then return nil end
+    return table.concat(words, " ")
+end
+
+-- Phrasal headwords of an .idx file, added to `set`. `bits`: 32 or 64 (idxoffsetbits).
+local function readPhrasalIdx(path, bits, set)
+    local f = io.open(path, "rb")
+    if not f then return end
+    local data = f:read("*a")
+    f:close()
+    local skip = (bits == 64 and 8 or 4) + 4   -- offset + size, after the word and its \0
+    local pos, len = 1, #data
+    while pos <= len do
+        local z = data:find("\0", pos, true)
+        if not z then break end
+        if z > pos then
+            local key = phrasalHeadword(data:sub(pos, z - 1))
+            if key then set[key] = true end
+        end
+        pos = z + 1 + skip
+    end
+end
+
+-- Loads (or builds) the set. `ui` gives the dictionary folders.
+local function getPhrasalSet(ui)
+    if phrasal_set ~= nil then return phrasal_set or nil end
+    phrasal_set = false
+
+    local dictionary = ui and ui.dictionary
+    local base = (dictionary and dictionary.data_dir)
+        or (G_defaults and G_defaults:readSetting("STARDICT_DATA_DIR"))
+        or os.getenv("STARDICT_DATA_DIR")
+        or DataStorage:getDataDir() .. "/data/dict"
+    local ifos = findIfos(base, {})
+    if lfs.attributes(base .. "_ext", "mode") == "directory" then findIfos(base .. "_ext", ifos) end
+    table.sort(ifos)
+
+    -- The dictionaries (.idx next to each .ifo) and the signature of all of them
+    local idxs, parts = {}, {}
+    for _, ifo in ipairs(ifos) do
+        local idx = ifo:gsub("%.ifo$", ".idx")
+        local size = lfs.attributes(idx, "size")
+        if size then
+            local f = io.open(ifo, "r")
+            local content = f and f:read("*a") or ""
+            if f then f:close() end
+            local bits = tonumber(content:match("idxoffsetbits=(%d+)")) or 32
+            idxs[#idxs + 1] = { path = idx, bits = bits }
+            parts[#parts + 1] = idx .. ":" .. size
+        end
+    end
+    if #idxs == 0 then return nil end
+    local signature = table.concat(parts, "|")
+
+    -- From the file, if it is for these dictionaries
+    local f = io.open(phrasalIndexFile(), "r")
+    if f then
+        local content = f:read("*a")
+        f:close()
+        local ok, decoded = pcall(JSON.decode, content)
+        if ok and type(decoded) == "table" and decoded.signature == signature
+            and type(decoded.phrases) == "table" then
+            local set = {}
+            for _, p in ipairs(decoded.phrases) do set[p] = true end
+            phrasal_set = set
+            return set
+        end
+    end
+
+    -- Built from the .idx files (a second or two, once)
+    local UIManager = require("ui/uimanager")
+    local msg = require("ui/widget/infomessage"):new{ text = "Indexing phrasal verbs..." }
+    pcall(function()
+        UIManager:show(msg)
+        UIManager:forceRePaint()
+    end)
+    local set = {}
+    local ok = pcall(function()
+        for _, d in ipairs(idxs) do readPhrasalIdx(d.path, d.bits, set) end
+    end)
+    pcall(function() UIManager:close(msg) end)
+    if not ok then return nil end
+
+    local list = {}
+    for p in pairs(set) do list[#list + 1] = p end
+    table.sort(list)
+    local okj, encoded = pcall(JSON.encode, { signature = signature, phrases = list })
+    if okj and encoded then
+        local out = io.open(phrasalIndexFile(), "w")
+        if out then out:write(encoded); out:close() end
+    end
+    phrasal_set = set
+    return set
+end
+
+-- Words around the tapped one ----------------------------------------------------
+
+-- The text of `doc` between two xpointers, or ""
+local function textBetween(doc, a, b)
+    local ok, t = pcall(function() return doc:getTextFromXPointers(a, b) end)
+    return ok and t or ""
+end
+
+-- True when the text has punctuation that ends a clause ("gave, up", "gave. Up", "gave — up")
+local function hasClausePunctuation(text)
+    if text:find("[%.,;:!%?%(%)%[%]\"]") then return true end
+    for _, mark in ipairs({ "…", "—", "–", "“", "”", "‘", "’ " }) do
+        if text:find(mark, 1, true) then return true end
+    end
+    return false
+end
+
+local function wordOf(text)
+    local w = tostring(text or ""):lower():gsub("’", "'"):match("[a-z']+")
+    return w
+end
+
 -- The particles that follow the word of `entry` (a draw cache entry), in order, up to
--- MAX_PARTICLES. It stops at the first word that is not a particle.
+-- MAX_PARTICLES, as a list. A pronoun, or a determiner and a noun, may come between the verb
+-- and the first particle ("gave IT up", "look THE word up"). It stops at the first word that
+-- is not a particle and at punctuation (a comma, a full stop, a dash...).
 local function followingParticles(self, entry)
     local found = {}
     local doc = self.ui and self.ui.document
@@ -2105,23 +2577,30 @@ local function followingParticles(self, entry)
         return found
     end
 
-    local function wordOf(text)
-        local w = tostring(text or ""):lower():gsub("’", "'"):match("[a-z']+")
-        return w
-    end
-
-    -- By xpointer: it works across lines and pages
     local ok = pcall(function()
         local xp = entry.pos1
+        local stage = 0   -- 0: right after the verb; -1: after a determiner (a noun comes);
+                          -- 1: after the pronoun / the noun (a particle must come)
         while #found < MAX_PARTICLES do
             local start = doc:getNextVisibleWordStart(xp)
             local stop = start and doc:getNextVisibleWordEnd(start)
             if not stop then break end
+            -- punctuation between the previous word and this one ends the phrase
+            if hasClausePunctuation(textBetween(doc, xp, start)) then break end
             local w = wordOf(doc:getTextFromXPointers(start, stop))
-            dbg_vocab("followingParticles: %q is followed by %q (particle: %s)",
-                tostring(entry.text), tostring(w), tostring(w and PARTICLES[w] or false))
-            if not (w and PARTICLES[w]) then break end
-            found[#found + 1] = w
+            dbg_vocab("followingParticles: %q is followed by %q", tostring(entry.text), tostring(w))
+            if not w then break end
+            if PARTICLES[w] and stage ~= -1 then
+                found[#found + 1] = w
+            elseif #found == 0 and stage == 0 and OBJECT_PRONOUNS[w] then
+                stage = 1                                    -- "gave IT up"
+            elseif #found == 0 and stage == 0 and DETERMINERS[w] then
+                stage = -1                                   -- "look THE word up"
+            elseif #found == 0 and stage == -1 then
+                stage = 1                                    -- the noun
+            else
+                break
+            end
             xp = stop
         end
     end)
@@ -2129,41 +2608,96 @@ local function followingParticles(self, entry)
     return found
 end
 
+-- When the tapped word is a particle ("up" in "gave up", "with" in "come up with"): the verb
+-- before it and the particles between them. Returns { verb = "gave", particles = { "up" } },
+-- where `particles` are the ones BEFORE the tapped word, or nil.
+-- The verb is looked for before the particles, and also before a pronoun or "the + noun".
+local function precedingContext(self, entry)
+    local doc = self.ui and self.ui.document
+    if not (doc and entry and entry.pos0) then return nil end
+    if not PARTICLES[vocabKey(entry.text)] then return nil end
+
+    local result
+    pcall(function()
+        -- previous words (nearest first), each { word, start, stop }, cut at punctuation
+        local prev, xp = {}, entry.pos0
+        while #prev < 5 do
+            local start = doc:getPrevVisibleWordStart(xp)
+            local stop = start and doc:getNextVisibleWordEnd(start)
+            if not (start and stop) then break end
+            if hasClausePunctuation(textBetween(doc, stop, xp)) then break end
+            local w = wordOf(doc:getTextFromXPointers(start, stop))
+            if not w then break end
+            prev[#prev + 1] = w
+            xp = start
+        end
+
+        -- skip the other particles: "come UP with": the tapped word is "with", before it "up"
+        local i, particles = 1, {}
+        while prev[i] and PARTICLES[prev[i]] and #particles < MAX_PARTICLES - 1 do
+            table.insert(particles, 1, prev[i])
+            i = i + 1
+        end
+        local verb
+        if not prev[i] then return end
+        if OBJECT_PRONOUNS[prev[i]] and #particles == 0 and prev[i + 1] then
+            verb = prev[i + 1]                                   -- "gave IT up"
+        elseif prev[i + 1] and DETERMINERS[prev[i + 1]] and prev[i + 2] and #particles == 0 then
+            verb = prev[i + 2]                                   -- "look THE word up"
+        else
+            verb = prev[i]
+        end
+        if verb and not PARTICLES[verb] then
+            result = { verb = verb, particles = particles }
+        end
+    end)
+    return result
+end
+
 -- Entries of the dictionaries that have exactly `key` as a headword (no fuzzy matches:
 -- "give up" must not fall back to "give"). A list of { dict, text, word }.
+-- One sdcv lookup, in all the dictionaries; the preferred dictionaries go first.
+-- The answers are kept for the session, also the "nothing" ones.
+local exact_cache, exact_cache_signature = {}, nil
 local function collectExactTranslations(ui, key)
     local dictionary = ui and ui.dictionary
-    local list, seen = {}, {}
-    if not dictionary then return list end
+    if not dictionary then return {} end
 
-    local function add(results)
-        for _, result in ipairs(results) do
-            if result.definition and type(result.word) == "string" and result.word:lower() == key then
-                local body = fullDefinitionText(result.definition)
-                local id = tostring(result.dict) .. "\0" .. body
-                if body ~= "" and not seen[id] then
-                    seen[id] = true
-                    list[#list + 1] = { dict = result.dict, text = body, word = key }
-                end
+    local signature = dictionariesSignature()
+    if exact_cache_signature ~= signature then
+        exact_cache, exact_cache_signature = {}, signature
+    end
+    local cached = exact_cache[key]
+    if cached ~= nil then return cached or {} end
+
+    local list, seen = {}, {}
+    for _, result in ipairs(sortByPreferredDictionary(sdcvLookup(dictionary, key, nil, false))) do
+        if result.definition and type(result.word) == "string" and result.word:lower() == key then
+            local body = fullDefinitionText(result.definition)
+            local id = tostring(result.dict) .. "\0" .. body
+            if body ~= "" and not seen[id] then
+                seen[id] = true
+                list[#list + 1] = { dict = result.dict, text = body, word = key }
             end
         end
     end
-
-    add(sortByPreferredDictionary(sdcvLookup(dictionary, key, getDictionaries(), false)))
-    add(sdcvLookup(dictionary, key, nil, false))
+    exact_cache[key] = #list > 0 and list or false
     return list
 end
 
--- The phrasal verb of `word` and the particles that follow it, as panel entries, or nil
--- when the dictionaries do not have it. The verb is tried as tapped ("gave") and as
--- the headwords that the lookup gave ("give"), the longest phrase first.
-local MAX_VERB_FORMS = 3
-local function phrasalVerbEntries(ui, word, results, following)
-    if not (following and #following > 0) then
-        dbg_vocab("phrasalVerbEntries: %q has no particle after it", tostring(word))
+-- The phrasal verb around `word`, as panel entries, or nil when the dictionaries do not have
+-- it. `following`: the particles after the word; `preceding`: the verb before it when the word
+-- is a particle (see precedingContext). The verb is tried as written, as the headwords of the
+-- lookup and as its base forms ("gave" -> "give"); the longest phrase first.
+local MAX_VERB_FORMS = 6
+local function phrasalVerbEntries(ui, word, results, following, preceding)
+    local has_following = following and #following > 0
+    if not (has_following or preceding) then
+        dbg_vocab("phrasalVerbEntries: %q has no particle around it", tostring(word))
         return nil
     end
 
+    -- verb candidates and the particles of the phrase
     local verbs, seen = {}, {}
     local function addVerb(v)
         v = vocabKey(v)
@@ -2172,26 +2706,49 @@ local function phrasalVerbEntries(ui, word, results, following)
             verbs[#verbs + 1] = v
         end
     end
-    addVerb(word)
-    for _, result in ipairs(results or {}) do
-        if type(result.word) == "string" then addVerb(result.word) end
+    local particles = {}
+    if preceding then
+        for _, v in ipairs(verbBases(preceding.verb)) do addVerb(v) end
+        for _, p in ipairs(preceding.particles or {}) do particles[#particles + 1] = p end
+        particles[#particles + 1] = vocabKey(word)
+    else
+        addVerb(word)
+        for _, result in ipairs(results or {}) do
+            if type(result.word) == "string" then addVerb(result.word) end
+        end
+        for _, v in ipairs(verbBases(word)) do addVerb(v) end
     end
+    local first_following = #particles + 1
+    for _, p in ipairs(following or {}) do particles[#particles + 1] = p end
 
-    for n = #following, 1, -1 do
-        local particles = table.concat(following, " ", 1, n)
+    local set = getPhrasalSet(ui)
+    -- the longest phrase first; at least the tapped particle must be in it
+    local last_min = preceding and (first_following - 1) or 1
+    for n = #particles, last_min, -1 do
+        local tail = table.concat(particles, " ", 1, n)
         for _, verb in ipairs(verbs) do
-            local list = collectExactTranslations(ui, verb .. " " .. particles)
-            dbg_vocab("phrasalVerbEntries: %q -> %d entries", verb .. " " .. particles, #list)
-            if #list > 0 then return list end
+            local phrase = verb .. " " .. tail
+            if not set or set[phrase] then
+                local list = collectExactTranslations(ui, phrase)
+                dbg_vocab("phrasalVerbEntries: %q -> %d entries", phrase, #list)
+                if #list > 0 then return list end
+            end
         end
     end
     return nil
 end
 
+-- The particles after the word of `entry`, and the verb before it (only when the word is a
+-- particle). Both are optional.
+local function wordContext(self, entry)
+    return followingParticles(self, entry), precedingContext(self, entry)
+end
+
 -- Shows the full translation of `word`.
 -- `anchor_y` is the y of the tapped word (the panel goes to the opposite half).
--- `following` is the optional list of particles that follow the word in the book.
-function PageTextInfo:showFullTranslation(word, anchor_y, following)
+-- `following` is the optional list of particles that follow the word in the book;
+-- `preceding` the optional verb before the word, when the word is a particle.
+function PageTextInfo:showFullTranslation(word, anchor_y, following, preceding)
     active_plugin = self
     local UIManager = require("ui/uimanager")
 
@@ -2205,7 +2762,8 @@ function PageTextInfo:showFullTranslation(word, anchor_y, following)
         silence_vocab_once = true   -- the word is in the vocabulary: no "Vocabulary exists"
         local ok, err = pcall(function()
             self.ui.dictionary:onLookupWord(word, true,
-                { { x = 0, y = anchor_y or 0, w = 0, h = 0 }, force_panel = true, following = following })
+                { { x = 0, y = anchor_y or 0, w = 0, h = 0 }, force_panel = true,
+                  following = following, preceding = preceding })
         end)
         silence_vocab_once = false   -- the event is sent at the start of the lookup
         if not ok then require("logger").warn("[PTI] lookup failed:", err) end
@@ -2525,11 +3083,12 @@ local function installDefaultDictionaryPanel()
         -- A tap on an underlined word brings the particles in `boxes`; any other lookup (the
         -- word is not underlined yet) has none, so they are read after the looked up word.
         local following = boxes and boxes.following
+        local preceding = boxes and boxes.preceding
         if not following and not tostring(word):find("%s") then
-            -- End of the word: from the selection, or, for lookups that do not come from
-            -- one (the double tap), from the word that is under its box on the screen
+            -- Start and end of the word: from the selection, or, for lookups that do not come
+            -- from one (the double tap), from the word that is under its box on the screen
             local selected = self.highlight and self.highlight.selected_text
-            local pos1 = selected and selected.pos1
+            local pos0, pos1 = selected and selected.pos0, selected and selected.pos1
             if not pos1 then
                 local box = boxes and ((#boxes > 0 and boxes[#boxes]) or (boxes.w and boxes))
                 if box and box.w and box.w > 0 then
@@ -2542,21 +3101,25 @@ local function installDefaultDictionaryPanel()
                     -- only if it is the same word that was looked up
                     if ok_t and found and found.text and found.pos1
                         and vocabKey(lastWord(found.text)) == vocabKey(word) then
-                        pos1 = found.pos1
+                        pos0, pos1 = found.pos0, found.pos1
                     end
                 end
             end
-            dbg_vocab("showDict: lookup of %q, selection=%s, boxes=%s, end of the word=%s",
-                tostring(word), tostring(selected ~= nil), tostring(boxes ~= nil), tostring(pos1))
+            dbg_vocab("showDict: lookup of %q, selection=%s, boxes=%s, start=%s, end=%s",
+                tostring(word), tostring(selected ~= nil), tostring(boxes ~= nil),
+                tostring(pos0), tostring(pos1))
             if pos1 then
-                following = followingParticles({ ui = self.ui }, { pos1 = pos1, text = word })
+                following, preceding = wordContext({ ui = self.ui }, { pos0 = pos0, pos1 = pos1, text = word })
             end
         end
-        local phrasal = phrasalVerbEntries(self.ui, word, results, following)
+        local phrasal = phrasalVerbEntries(self.ui, word, results, following, preceding)
         if phrasal then
+            -- copies: the list is cached, and the label is only for this panel
             for i = #phrasal, 1, -1 do
-                phrasal[i].word = phrasal[i].word .. " (phrasal verb detected)"
-                table.insert(entries, 1, phrasal[i])
+                local copy = {}
+                for k, v in pairs(phrasal[i]) do copy[k] = v end
+                copy.word = phrasal[i].word .. " (phrasal verb detected)"
+                table.insert(entries, 1, copy)
             end
             -- It is a phrasal verb: the single word that this lookup has just added is not kept
             if word_added_by_lookup == vocabKey(word) then
@@ -2615,7 +3178,8 @@ local function tapOnPanel(self, ges)
     for _, row in ipairs(self._draw_cache.panel_rows) do
         if y >= rect.y + row.top and y <= rect.y + row.top + row.height then
             -- the full translation opens on the other half of the screen
-            self:showFullTranslation(row.entry.text, rect.y, followingParticles(self, row.entry))
+            local following, preceding = wordContext(self, row.entry)
+            self:showFullTranslation(row.entry.text, rect.y, following, preceding)
             break
         end
     end
@@ -2673,7 +3237,8 @@ function PageTextInfo:onTapVocabularyWord(ges)
                 if box.h ~= 0
                     and ges.pos.x >= box.x - pad and ges.pos.x <= box.x + box.w + pad
                     and ges.pos.y >= box.y - pad and ges.pos.y <= box.y + box.h + pad then
-                    self:showFullTranslation(entry.text, box.y, followingParticles(self, entry))
+                    local following, preceding = wordContext(self, entry)
+                    self:showFullTranslation(entry.text, box.y, following, preceding)
                     return true
                 end
             end
@@ -3252,8 +3817,11 @@ function PageTextInfo:drawXPointerVocabulary(bb, x, y)
                                 precise = self.document:getScreenBoxesFromPositions(item.start, word.pos1, true)
                             end
                             if precise then
-                                -- pos1: end of the word, to read the words that follow it
-                                entries[#entries + 1] = { boxes = precise, text = got, pos1 = word.pos1 }
+                                -- pos0 / pos1: start and end of the word, to read the words around it
+                                entries[#entries + 1] = {
+                                    boxes = precise, text = got, pos1 = word.pos1,
+                                    pos0 = item.hyphenated and word.pos0 or item.start,
+                                }
                             end
                         elseif item.hyphenated then
                             -- No match but hyphenated: still underline with the rough boxes
