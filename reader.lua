@@ -196,20 +196,18 @@ userpatch.applyPatches(userpatch.late)
 if G_reader_settings:isTrue("apply_extra_patches") then
     local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/ui-font.lua")
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/browser-folder-cover.lua") -- Different approach which works quicker adapted in mosaicmenu.lua
-    if not G_reader_settings:readSetting("start_with") == "bookshelf" then
+    if G_reader_settings:readSetting("start_with") ~= "bookshelf" then
         local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/filemanager-titlebar.lua")
         -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/custom-titlebar.lua")
     end
-    if not G_reader_settings:isTrue("simpleui_enabled") then
-        local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/browser-up-folder.lua")
-    end
-        local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/home-collections.lua")
+    local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/browser-up-folder.lua")
+    local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/home-collections.lua")
     local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/kobo-style-sleepscreen-banner.lua")
-    local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookloadcover-plus.lua")
-    local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookshelf-overlay.lua")
-    local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/touchmenu-icon-warmup.lua")
-    local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookshelf-bar-styles.lua")
-    local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookshelf-start-menu-to-sessions.lua")
+    -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookloadcover-plus.lua")
+    -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookshelf-overlay.lua")
+    -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/touchmenu-icon-warmup.lua")
+    -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookshelf-bar-styles.lua")
+    -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookshelf-start-menu-to-sessions.lua")
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/cvs-receipt.lua") -- requires book_receipt_background folder inside main koreader folder
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/sleep-overlay.lua") -- requires sleepoverlays folder inside main koreader folder
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/statusbar-cycle-presets.lua")

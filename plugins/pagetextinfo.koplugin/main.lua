@@ -3279,22 +3279,6 @@ end
 function PageTextInfo:isCompensateRem()
     return G_reader_settings:isTrue("pagetextinfo_compensate_rem")
 end
-require("settings_menu")(PageTextInfo)
-require("font_selection_menu")(PageTextInfo)
-require("actions_menu")(PageTextInfo)
-require("top_reading_sessions")(PageTextInfo)
-require("highlight_translate_vocabulary_words")(PageTextInfo)
-require("session_book_map")(PageTextInfo)
-require("library_session_map")(PageTextInfo)
-require("gesture_times")(PageTextInfo)
-require("reading-stats")(PageTextInfo)
-require("dogear-custom")(PageTextInfo)
-require("typography_popup")(PageTextInfo)
-require("book_info_popup")(PageTextInfo)
-require("book_styles_popup")(PageTextInfo)
-require("track-reading-location")(PageTextInfo)
--- require("bench_window")(PageTextInfo)
--- require("probe_open")(PageTextInfo)
 
 function PageTextInfo:readSettingsFile()
     self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/pagetextinfo.lua")
@@ -8124,6 +8108,79 @@ function PageTextInfo:onShowTweaks(page)
         UIManager:close(old_dialog, "ui", region)
     end
     return true
+end
+
+-- ============================================================================
+-- MIXINS
+--
+-- A mixin is a module that does not define its own class: it adds functions
+-- (methods, menu builders, event handlers) to a class that already exists.
+-- Each mixin file returns a function that receives the class and attaches
+-- its code to it:
+--
+--     -- reading-stats.lua
+--     return function(PageTextInfo)
+--         function PageTextInfo:onShowReadingStats() ... end
+--     end
+--
+-- `require("reading-stats")(PageTextInfo)` loads the file (cached by require)
+-- and runs that function once, so the methods end up on PageTextInfo as if
+-- they were written in this main.lua. It is only a way to split a huge file
+-- into several smaller ones; behaviour is the same.
+--
+-- Notes:
+--  * Order matters: if two mixins define the same method, the last one wins.
+--  * Each mixin is loaded with pcall, so a broken one only loses its own
+--    feature instead of making KOReader disable the whole plugin.
+--  * This runs once per process (main.lua is loaded once), not once per
+--    FileManager / ReaderUI instance. Per-instance work belongs in init().
+-- ============================================================================
+local mixins = {
+    "settings_menu",
+    "font_selection_menu",
+    "actions_menu",
+    "top_reading_sessions",
+    "highlight_translate_vocabulary_words",
+    "session_book_map",
+    "library_session_map",
+    "gesture_times",
+    "reading-stats",
+    "dogear-custom",
+    "typography_popup",
+    "book_info_popup",
+    "book_styles_popup",
+    "track-reading-location",
+    -- "bench_window",
+    -- "probe_open",
+}
+for _, name in ipairs(mixins) do
+    local ok, mixin = pcall(require, name)
+    if ok and type(mixin) == "function" then
+        local ok2, err = pcall(mixin, PageTextInfo)
+        if not ok2 then logger.warn("[pagetextinfo] mixin failed:", name, err) end
+    else
+        logger.warn("[pagetextinfo] could not load mixin:", name, mixin)
+    end
+end
+
+-- ============================================================================
+-- PATCHES
+--
+-- Unlike mixins, patches are standalone scripts: they do not receive the
+-- class and return nothing. They monkey-patch KOReader itself (UIManager,
+-- Screensaver, menus...) at load time. Loaded after the mixins so anything
+-- they look up lazily (e.g. "reading_summary_embed", registered by
+-- top_reading_sessions) already exists.
+-- ============================================================================
+for _, name in ipairs({
+    "kobo-style-sleepscreen-banner",
+    "bookshelf-overlay",
+    "touchmenu-icon-warmup",
+    "bookshelf-bar-styles",
+    "bookshelf-start-menu-to-sessions",
+}) do
+    local ok, err = pcall(require, name)
+    if not ok then logger.warn("[pagetextinfo] patch failed:", name, err) end
 end
 
 return PageTextInfo
