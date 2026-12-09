@@ -2622,6 +2622,38 @@ local function tapOnPanel(self, ges)
     return true
 end
 
+-- Moving the panel: hold on it and release somewhere else (it goes to that height, kept
+-- while the book is open). A hold that does not move puts it back in its automatic place.
+-- Anything that is not on the panel goes on to the rest of the reader (text selection...).
+local function panelHold(self, ges)
+    local rect = self._panel_rect
+    self._panel_drag = nil
+    if not (rect and ges and ges.pos) then return false end
+    if not self.settings:isTrue("highlight_all_words_vocabulary_builder_and_notes") then return false end
+    local x, y = ges.pos.x, ges.pos.y
+    if x < rect.x or x > rect.x + rect.w or y < rect.y or y > rect.y + rect.h then return false end
+    self._panel_drag = { y = y, panel_y = rect.y }
+    return true
+end
+
+local function panelHoldPan(self, _ges)
+    return self._panel_drag ~= nil   -- taken, so the text under it is not selected
+end
+
+local function panelHoldRelease(self, ges)
+    local drag, rect = self._panel_drag, self._panel_rect
+    self._panel_drag = nil
+    if not (drag and rect and ges and ges.pos) then return false end
+    local dy = ges.pos.y - drag.y
+    if math.abs(dy) < Screen:scaleBySize(5) then
+        self._panel_user_y = nil
+    else
+        self._panel_user_y = math.max(0, math.min(drag.panel_y + dy, Screen:getHeight() - rect.h))
+    end
+    require("ui/uimanager"):setDirty("all", "ui")
+    return true
+end
+
 -- Tap handler: opens the full translation if the tap lands on an underlined word.
 -- Returns false otherwise, so the tap goes on to the rest of the reader (turning page...).
 function PageTextInfo:onTapVocabularyWord(ges)
@@ -2796,6 +2828,28 @@ function PageTextInfo:registerWordTap()
                 overrides = { "tap_link", "readerhighlight_tap", "tap_forward", "tap_backward",
                     "readermenu_tap", "readermenu_ext_tap" },
                 handler = function(ges) return self:onTapVocabularyWord(ges) end,
+            },
+            {
+                -- Hold, drag and release on the floating panel move it (panelHold)
+                id = "pagetextinfo_panel_hold",
+                ges = "hold",
+                screen_zone = { ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 },
+                overrides = { "readerhighlight_hold" },
+                handler = function(ges) return panelHold(self, ges) end,
+            },
+            {
+                id = "pagetextinfo_panel_hold_pan",
+                ges = "hold_pan",
+                screen_zone = { ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 },
+                overrides = { "readerhighlight_hold_pan" },
+                handler = function(ges) return panelHoldPan(self, ges) end,
+            },
+            {
+                id = "pagetextinfo_panel_hold_release",
+                ges = "hold_release",
+                screen_zone = { ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 },
+                overrides = { "readerhighlight_hold_release" },
+                handler = function(ges) return panelHoldRelease(self, ges) end,
             },
             {
                 -- A two finger swipe to the east shows a popup (FootnoteWidget) with the notes of
@@ -3243,7 +3297,9 @@ function PageTextInfo:drawXPointerVocabulary(bb, x, y)
             if not cache.panel_hidden then
                 local size = cache.panel:getSize()
                 local x = cache.panel_margin
-                local y = panelPosition(cache.entries, size.h, cache.panel_margin)
+                local y = self._panel_user_y
+                    and math.max(0, math.min(self._panel_user_y, Screen:getHeight() - size.h))
+                    or panelPosition(cache.entries, size.h, cache.panel_margin)
                 cache.panel:paintTo(bb, x, y)
                 local face = Font:getFace("cfont", 16)
                 local width = RenderText:sizeUtf8Text(0, Screen:getWidth(), face, "×", true, false).x
