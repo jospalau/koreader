@@ -188,7 +188,8 @@ return function(PageTextInfo)
         local Screen = Device.screen
 
         local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
-        local face = Font:getFace("myfont2", 26) or Font:getFace("NotoSans-Regular.ttf", 26)
+        -- Interface font ("cfont"), larger than before (was 26)
+        local face = Font:getFace("cfont", 40) or Font:getFace("NotoSans-Regular.ttf", 40)
 
         local page = FrameContainer:new{
             width = screen_w,
