@@ -3924,6 +3924,23 @@ function PageTextInfo:getNoteMarkMenu()
     return items
 end
 
+-- BookLoadCover Plus (bookloadcover-plus.lua, a patch) exposes its menu as package.loaded["bookloadcover_menu"].
+-- Its settings are offered here too, in both the file manager and the reader menus. nil if the patch is not loaded.
+local function getBookLoadCoverMenuItem()
+    local BookLoadCoverMenu = package.loaded["bookloadcover_menu"]
+    if type(BookLoadCoverMenu) ~= "table" or not BookLoadCoverMenu.addToMainMenu then
+        return nil
+    end
+    return {
+        text = _("BookLoadCover Plus"),
+        sub_item_table_func = function()
+            local holder = {}
+            BookLoadCoverMenu:addToMainMenu(holder)
+            return holder.bookloadcover and holder.bookloadcover.sub_item_table or {}
+        end,
+    }
+end
+
 function PageTextInfo:addToMainMenu(menu_items)
     -- If we don't want this being called for the filemanager, better to call self.ui.menu:registerToMainMenu(self) in the onReaderReady() event handler function
     -- Although we can set in the init() function and skip it like this:
@@ -4832,6 +4849,10 @@ This is to be active only if the option flash buttons and menu items or the opti
             },
         }
     end
+    local blc_item = getBookLoadCoverMenuItem()
+    if blc_item and menu_items.pagetextinfo and menu_items.pagetextinfo.sub_item_table then
+        table.insert(menu_items.pagetextinfo.sub_item_table, blc_item)
+    end
 end
 
 -- function PageTextInfo:updateNotes()
@@ -5719,7 +5740,9 @@ function PageTextInfo:getGenreBook()
     end
 end
 
--- ===== Hero de bookshelf (adaptado del parche del banner) =====
+-- ===== Hero de bookshelf =====
+-- The code shared with the sleep screen banner (current book, cover size, card with hidden regions, progress row)
+-- lives in bookshelf_hero_core.lua; what is specific to this hero (cache, side column, chapter bar...) stays here.
 local HERO_SETT = {
     width_pct = 85,     -- ancho del hero (% de pantalla)
     height_pct = 30,    -- alto de la tarjeta (% de pantalla)
@@ -5754,57 +5777,7 @@ local HERO_SETT = {
 }
 
 local function buildHeroProgressRow(width, pct, book, device_state, progress_cfg)
-    local Bb = require("ffi/blitbuffer")
-    local Font = require("ui/font")
-    local util = require("util")
-    local HorizontalGroup = require("ui/widget/horizontalgroup")
-    local HorizontalSpan = require("ui/widget/horizontalspan")
-    local TextWidget = require("ui/widget/textwidget")
-    local HeroBar = require("lib/bookshelf_hero_bar")
-
-    local face = Font:getFace("cfont", 17)
-    local gap = Screen:scaleBySize(8)
-
-    local pct_widget = TextWidget:new{
-        text = string.format("%d%%", math.floor(math.max(0, math.min(1, pct)) * 100 + 0.5)),
-        face = face, padding = 0, fgcolor = Bb.COLOR_BLACK,
-    }
-
-    local left_text = ""
-    pcall(function()
-        local Tokens = require("lib/bookshelf_tokens")
-        left_text = util.trim(tostring(Tokens.expand("%book_time_left", book, device_state) or ""))
-    end)
-    local left_widget
-    if left_text ~= "" then
-        left_widget = TextWidget:new{
-            text = left_text, face = face, padding = 0,
-            fgcolor = Bb.COLOR_BLACK,
-        }
-    end
-
-    local used = pct_widget:getSize().w + gap * 2 + (left_widget and left_widget:getSize().w or 0)
-    local bar_colors
-    if progress_cfg.bar_style ~= "pacman" then
-        local ok_cp, CP = pcall(require, "lib/bookshelf_cover_progress")
-        if ok_cp and CP and CP.pickedBarColors then
-            bar_colors = CP.pickedBarColors()
-        end
-    end
-    local bar = HeroBar:new{
-        width = math.max(10, width - used),
-        height = Screen:scaleBySize(8),
-        percentage = pct,
-        style = progress_cfg.bar_style or "bordered",
-        colors = bar_colors,
-    }
-
-    local row = HorizontalGroup:new{ align = "center", pct_widget, HorizontalSpan:new{ width = gap }, bar }
-    if left_widget then
-        table.insert(row, HorizontalSpan:new{ width = gap })
-        table.insert(row, left_widget)
-    end
-    return row
+    return require("bookshelf_hero_core").progressRow(width, pct, book, device_state, progress_cfg)
 end
 
 -- settings/calibre.lua: { ["Book file name.epub"] = { pages=, words=, pubdate=, grrating=, grvotes=, ...,
@@ -6155,83 +6128,27 @@ local function buildBookshelfHero(width, height, opts)
 
     local cached_side_col = nil
     local ok, card = pcall(function()
-        local HeroCard = require("lib/bookshelf_hero_card")
-        local Repo = require("lib/bookshelf_book_repository")
-        local Space = require("lib/bookshelf_space")
-        local BookshelfWidget = require("lib/bookshelf_widget")
-
-        -- guardar el libro abierto para que el progreso esté en disco
+        local Hero = require("bookshelf_hero_core")
         local rui = (opts and opts.ui) or require("apps/reader/readerui").instance
-        if rui and rui.document then
-            pcall(function() rui:saveSettings() end)
-            local file = rui.document.file
-            if Repo.invalidateProgressCache then pcall(Repo.invalidateProgressCache, file) end
-            if Repo.invalidateStatsCache then pcall(Repo.invalidateStatsCache, file) end
-        end
-
-        local book = Repo.getCurrent()
+        local book, device_state = Hero.prepareBook(rui)
         if not book then return nil end
-        if not book.book_pct and rui and rui.doc_settings then
-            book.book_pct = rui.doc_settings:readSetting("percent_finished")
-        end
-        if Repo.enrichStats then Repo.enrichStats(book) end
-        local device_state = BookshelfWidget._buildDeviceState({})
 
-        local pad = math.min(math.floor(Space.padding.fullscreen * 2 * 0.8),
-                             math.floor(Screen:getWidth() * 0.03))
-        local cover_h = math.max(1, height)
-        local cover_w = math.max(1, math.floor(cover_h / 1.5))
-        local max_cover_w = math.max(1, math.floor(width * 0.58))
-        if cover_w > max_cover_w then
-            cover_w = max_cover_w
-            cover_h = math.max(1, math.floor(cover_w * 1.5))
-        end
-
-        -- parchear Regions.read solo mientras se construye la tarjeta
-        local Regions = require("lib/bookshelf_hero_regions")
-        local original_read = Regions.read
-        local progress_cfg = original_read().progress or {}
-        Regions.read = function(...)
-            local base = original_read(...)
-            local patched = {}
-            for key, region in pairs(base) do patched[key] = region end
-            local function withDisabled(key, disabled)
-                if type(patched[key]) == "table" then
-                    local copy = {}
-                    for k, v in pairs(patched[key]) do copy[k] = v end
-                    copy.disabled = disabled
-                    patched[key] = copy
-                end
-            end
-            for _, key in ipairs(HERO_SETT.hide_regions or {}) do withDisabled(key, true) end
-            if HERO_SETT.show_progress then withDisabled("progress", true) end
-            return patched
-        end
-
-        local ok_card, card_or_err = pcall(HeroCard.new, HeroCard, {
+        local cover_w, cover_h, pad = Hero.coverSize(width, height)
+        local card_or_err, progress_cfg = Hero.newCard{
             book = book,
+            device_state = device_state,
             has_wallpaper = true,   -- tarjeta sin fondo propio (transparente)
             width = width,
             height = height,
             cover_w = cover_w,
             cover_h = cover_h,
             pad = pad,
-            device_state = device_state,
-        })
-        Regions.read = original_read -- siempre restaurar
-        if not ok_card then error(card_or_err) end
+            hide_regions = HERO_SETT.hide_regions,
+            hide_progress = HERO_SETT.show_progress,
+        }
         if not HERO_SETT.show_progress then return card_or_err end
 
-        local pct = tonumber(book.book_pct)
-        if not pct and rui and rui.doc_settings then
-            pct = tonumber(rui.doc_settings:readSetting("percent_finished"))
-        end
-        if not pct and rui and rui.document then
-            local ok_pg, v = pcall(function()
-                return rui.document:getCurrentPage() / rui.document:getPageCount()
-            end)
-            pct = ok_pg and v or nil
-        end
+        local pct = Hero.currentPct(book, rui)
         if side then
             -- keep the card for the next page turns (the previous one, of another book or size, is freed)
             freeHeroCardCache()
@@ -6247,20 +6164,20 @@ local function buildBookshelfHero(width, height, opts)
             end
             local col = buildHeroProgressSide(side_w, pct or 0, book, device_state, progress_cfg, rui)
             if hero_card_cache then cached_side_col = col end
-            return HorizontalGroup:new{
+            return Hero.dayModePaint(HorizontalGroup:new{
                 align = "center",
                 card_or_err,
                 HorizontalSpan:new{ width = side_gap },
                 col,
-            }
+            })
         end
         local row = buildHeroProgressRow(width, pct or 0, book, device_state, progress_cfg)
-        return VerticalGroup:new{
+        return Hero.dayModePaint(VerticalGroup:new{
             align = "left",
             card_or_err,
             VerticalSpan:new{ width = Screen:scaleBySize(6) },
             row,
-        }
+        })
     end)
     if not ok then
         logger.warn("[reading-motive] no se pudo construir el hero de bookshelf:", card)
@@ -6661,11 +6578,16 @@ function PageTextInfo:showCoverCardPopup()
             box,
         },
     }
+    -- Night mode (negative, like the page) and black and white (gray when color rendering is off): see
+    -- bookshelf_hero_core.dayModePaint. card itself stays the container that keeps the dimen for the refresh.
+    local shown = card
+    local ok_core, core = pcall(require, "bookshelf_hero_core")
+    if ok_core and core and core.dayModePaint then shown = core.dayModePaint(card) end
     local popup = InputContainer:new{
         dimen = full,
         CenterContainer:new{
             dimen = full:copy(),
-            card,
+            shown,
         },
     }
     -- the cover is a gray image: dithered, and a flashing refresh of the card only, so nothing of the page stays in it
@@ -8174,8 +8096,9 @@ end
 -- ============================================================================
 for _, name in ipairs({
     "kobo-style-sleepscreen-banner",
-    "bookshelf-overlay",
     "touchmenu-icon-warmup",
+    "bookloadcover-plus",
+    "bookshelf-overlay",
     "bookshelf-bar-styles",
     "bookshelf-start-menu-to-sessions",
 }) do

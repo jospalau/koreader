@@ -310,56 +310,14 @@ local function parseFooterText(hl_array, text, index)
 	return text
 end
 
--- Progress line in bookshelf's own style: "42%   [bar]   2h left".
--- The bar is bookshelf's own widget (lib/bookshelf_hero_bar), with the bar style and
--- colours chosen in bookshelf's settings.
+-- Progress line in bookshelf's own style: "42%   [bar]   2h left" (see bookshelf_hero_core.lua),
+-- drawn with the colours and font of the banner.
 local function buildProgressRow(width, pct, book, device_state, progress_cfg)
-	local HeroBar = require("lib/bookshelf_hero_bar")
-	local fg = B_SETT.background == 1 and Bb.COLOR_WHITE or Bb.COLOR_BLACK
-	local bg = B_SETT.background == 0 and Bb.COLOR_WHITE or Bb.COLOR_BLACK
-	local face = Font:getFace(B_SETT.stats_fontFace, B_SETT.stats_fontSize) or Font:getFace("cfont", 17)
-	local gap = Screen:scaleBySize(8)
-
-	local pct_widget = TextWidget:new{
-		text = string.format("%d%%", math.floor(math.max(0, math.min(1, pct)) * 100 + 0.5)),
-		face = face, bold = false, padding = 0, fgcolor = fg, bgcolor = bg,
-	}
-
-	-- time left, as bookshelf words it (empty when unknown)
-	local left_text = ""
-	pcall(function()
-		local Tokens = require("lib/bookshelf_tokens")
-		left_text = util.trim(tostring(Tokens.expand("%book_time_left", book, device_state) or ""))
-	end)
-	local left_widget
-	if left_text ~= "" then
-		left_widget = TextWidget:new{
-			text = left_text, face = face, padding = 0, fgcolor = fg, bgcolor = bg,
-		}
-	end
-
-	local used = pct_widget:getSize().w + gap * 2 + (left_widget and left_widget:getSize().w or 0)
-	local bar_colors
-	if progress_cfg.bar_style ~= "pacman" then
-		local ok_cp, CP = pcall(require, "lib/bookshelf_cover_progress")
-		if ok_cp and CP and CP.pickedBarColors then
-			bar_colors = CP.pickedBarColors()
-		end
-	end
-	local bar = HeroBar:new{
-		width = math.max(10, width - used),
-		height = Screen:scaleBySize(8),
-		percentage = pct,
-		style = progress_cfg.bar_style or "bordered",
-		colors = bar_colors,
-	}
-
-	local row = HorizontalGroup:new{align = "center", pct_widget, HorizontalSpan:new{width = gap}, bar}
-	if left_widget then
-		table.insert(row, HorizontalSpan:new{width = gap})
-		table.insert(row, left_widget)
-	end
-	return row
+	return require("bookshelf_hero_core").progressRow(width, pct, book, device_state, progress_cfg, {
+		fg = B_SETT.background == 1 and Bb.COLOR_WHITE or Bb.COLOR_BLACK,
+		bg = B_SETT.background == 0 and Bb.COLOR_WHITE or Bb.COLOR_BLACK,
+		face = Font:getFace(B_SETT.stats_fontFace, B_SETT.stats_fontSize) or Font:getFace("cfont", 17),
+	})
 end
 
 -- Builds bookshelf's top panel (the "currently reading" hero card) for the book
@@ -367,114 +325,37 @@ end
 -- installed or anything fails (the caller then falls back to the plain banner).
 local function buildBookshelfPanel(width, height)
 	local ok, card = pcall(function()
-		local HeroCard = require("lib/bookshelf_hero_card")
-		local Repo = require("lib/bookshelf_book_repository")
-		local Space = require("lib/bookshelf_space")
-		local BookshelfWidget = require("lib/bookshelf_widget")
-
-		-- The card reads progress (%) from the book's saved data on disk. While reading,
-		-- that is not always written yet, and bookshelf drops the progress bar for a book
-		-- with no saved progress. So save the open book first, and clear the caches.
-		local rui = require("apps/reader/readerui").instance
-		if rui and rui.document then
-			pcall(function() rui:saveSettings() end)
-			local file = rui.document.file
-			if Repo.invalidateProgressCache then pcall(Repo.invalidateProgressCache, file) end
-			if Repo.invalidateStatsCache then pcall(Repo.invalidateStatsCache, file) end
-		end
-
-		local book = Repo.getCurrent()
+		local Hero = require("bookshelf_hero_core")
+		local book, device_state, rui = Hero.prepareBook()
 		if not book then
 			return nil
 		end
-		-- still nothing on disk: take the live value of the open book
-		if not book.book_pct and rui and rui.doc_settings then
-			book.book_pct = rui.doc_settings:readSetting("percent_finished")
-		end
-		if Repo.enrichStats then
-			Repo.enrichStats(book)
-		end
-		-- clock / battery / wifi etc. (does not use the widget instance)
-		local device_state = BookshelfWidget._buildDeviceState({})
-
-		-- same proportions bookshelf uses: 2:3 cover, capped so the text column keeps room
-		local pad = math.min(math.floor(Space.padding.fullscreen * 2 * 0.8),
-								math.floor(screen_w * 0.03))
-		local cover_h = math.max(1, height)
-		local cover_w = math.max(1, math.floor(cover_h / 1.5))
-		local max_cover_w = math.max(1, math.floor(width * 0.58))
-		if cover_w > max_cover_w then
-			cover_w = max_cover_w
-			cover_h = math.max(1, math.floor(cover_w * 1.5))
-		end
-
-		-- Choose which regions of the card are drawn, for this build only: Regions.read()
-		-- is swapped for a patched copy while the card is built and then restored,
-		-- so the settings of the real shelf are never touched.
-		local Regions = require("lib/bookshelf_hero_regions")
-		local original_read = Regions.read
-		local progress_cfg = original_read().progress or {}
-		Regions.read = function(...)
-			local base = original_read(...)
-			local patched = {}
-			for key, region in pairs(base) do
-				patched[key] = region
-			end
-			local function withDisabled(key, disabled)
-				if type(patched[key]) == "table" then
-					local copy = {}
-					for k, v in pairs(patched[key]) do copy[k] = v end
-					copy.disabled = disabled
-					patched[key] = copy
-				end
-			end
-			for _, key in ipairs(PANEL_SETT.hide_regions or {}) do
-				withDisabled(key, true)
-			end
-			-- the progress bar is drawn below the card by buildProgressRow (the card drops its
-			-- own progress line when it is short), so switch the card's own one off
-			if PANEL_SETT.show_progress then
-				withDisabled("progress", true)
-			end
-			return patched
-		end
-
-		local ok_card, card_or_err = pcall(HeroCard.new, HeroCard, {
+		local cover_w, cover_h, pad = Hero.coverSize(width, height)
+		-- the progress bar is drawn below the card by buildProgressRow (the card drops its own
+		-- progress line when it is short), so switch the card's own one off
+		local card_or_err, progress_cfg = Hero.newCard{
 			book = book,
+			device_state = device_state,
 			has_wallpaper = false,
 			width = width,
 			height = height,
 			cover_w = cover_w,
 			cover_h = cover_h,
 			pad = pad,
-			device_state = device_state,
-		})
-		Regions.read = original_read	-- always restore
-		if not ok_card then
-			error(card_or_err)
-		end
+			hide_regions = PANEL_SETT.hide_regions,
+			hide_progress = PANEL_SETT.show_progress,
+		}
 		if not PANEL_SETT.show_progress then
 			return card_or_err
 		end
 
-		-- progress: saved value, else the live position in the open book
-		local pct = tonumber(book.book_pct)
-		if not pct and rui and rui.doc_settings then
-			pct = tonumber(rui.doc_settings:readSetting("percent_finished"))
-		end
-		if not pct and rui and rui.document then
-			local ok_pg, v = pcall(function()
-				return rui.document:getCurrentPage() / rui.document:getPageCount()
-			end)
-			pct = ok_pg and v or nil
-		end
-		local row = buildProgressRow(width, pct or 0, book, device_state, progress_cfg)
-		return VerticalGroup:new{
+		local row = buildProgressRow(width, Hero.currentPct(book, rui) or 0, book, device_state, progress_cfg)
+		return Hero.dayModePaint(VerticalGroup:new{
 			align = "left",
 			card_or_err,
 			VerticalSpan:new{width = Screen:scaleBySize(6)},
 			row,
-		}
+		})
 	end)
 	if not ok then
 		logger.warn("[banner-bookshelf] could not build the bookshelf panel:", card)

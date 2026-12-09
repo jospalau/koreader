@@ -15,6 +15,8 @@ local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
 local DataStorage = require("datastorage")
 local FrameContainer = require("ui/widget/container/framecontainer")
+local VerticalGroup = require("ui/widget/verticalgroup")
+local VerticalSpan = require("ui/widget/verticalspan")
 local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
 local Screen = Device.screen
@@ -92,6 +94,7 @@ local LayoutMode = {
 	fill_zoom = "fill_zoom",
 	centered_card = "centered_card",
 	stretched_card = "stretched_card",
+	bookshelf_hero = "bookshelf_hero",
 }
 
 local DEFAULT_OPEN_MODE = Mode.cover_only
@@ -131,6 +134,7 @@ local LAYOUT_MODE_ORDER = {
 	LayoutMode.fill_zoom,
 	LayoutMode.centered_card,
 	LayoutMode.stretched_card,
+	LayoutMode.bookshelf_hero,
 }
 
 local VALID_LAYOUT_MODES = {
@@ -140,6 +144,7 @@ local VALID_LAYOUT_MODES = {
 	[LayoutMode.fill_zoom] = true,
 	[LayoutMode.centered_card] = true,
 	[LayoutMode.stretched_card] = true,
+	[LayoutMode.bookshelf_hero] = true,
 }
 
 local function modeLabel(mode)
@@ -168,6 +173,7 @@ local function layoutModeLabel(mode)
 		[LayoutMode.fill_zoom] = _("Fill screen (zoom/crop)"),
 		[LayoutMode.centered_card] = _("Centered card"),
 		[LayoutMode.stretched_card] = _("Centered card (stretched)"),
+		[LayoutMode.bookshelf_hero] = _("Bookshelf hero card"),
 	}
 	return labels[mode] or labels[LayoutMode.stretch]
 end
@@ -838,14 +844,20 @@ local function getDitheredOption()
 end
 
 -- Full-screen opaque frame, so nothing underneath can ever show through.
+-- background: a color, nil for black, or false for no background at all (transparent: what is under shows through)
 local function wrapFullScreen(child, screen_w, screen_h, background)
+	if background == nil then
+		background = Blitbuffer.COLOR_BLACK
+	elseif background == false then
+		background = nil
+	end
 	return FrameContainer:new({
 		width = screen_w,
 		height = screen_h,
 		padding = 0,
 		margin = 0,
 		bordersize = 0,
-		background = background or Blitbuffer.COLOR_BLACK,
+		background = background,
 		CenterContainer:new({
 			dimen = { w = screen_w, h = screen_h },
 			child,
@@ -943,9 +955,68 @@ local function makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w,
 	})
 end
 
+-- Bookshelf's "currently reading" card (cover, title, author, progress) of the book that is being opened or closed,
+-- centered on a transparent background. Built by bookshelf_hero_core.lua, shared with the sleep screen banner and the reading
+-- motive. Returns nil when bookshelf is not installed or the card cannot be built: the caller then uses the cover.
+local HERO_WIDTH_PCT = 85
+local HERO_HEIGHT_PCT = 30
+local HERO_HIDE_REGIONS = { "status", "rating", "metadata", "description", "tags" }
+
+local function makeBookshelfHeroWidget(filepath, options)
+	local ok, widget = pcall(function()
+		local Hero = require("bookshelf_hero_core")
+		local book, device_state, rui = Hero.prepareBook(options and options.ui, filepath)
+		if not book then
+			return nil
+		end
+		local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
+		local width = math.floor(screen_w * HERO_WIDTH_PCT / 100)
+		local height = math.floor(screen_h * HERO_HEIGHT_PCT / 100)
+		local cover_w, cover_h, pad = Hero.coverSize(width, height)
+		-- the card's own progress line is switched off: the row below is drawn instead
+		local card, progress_cfg = Hero.newCard({
+			book = book,
+			device_state = device_state,
+			-- true: the card draws its text without a white box, so what is under shows through
+			has_wallpaper = true,
+			width = width,
+			height = height,
+			cover_w = cover_w,
+			cover_h = cover_h,
+			pad = pad,
+			hide_regions = HERO_HIDE_REGIONS,
+			hide_progress = true,
+		})
+		local row = Hero.progressRow(width, Hero.currentPct(book, rui) or 0, book, device_state, progress_cfg)
+		return wrapFullScreen(
+			Hero.dayModePaint(VerticalGroup:new({
+				align = "center",
+				card,
+				VerticalSpan:new({ width = Screen:scaleBySize(6) }),
+				row,
+			})),
+			screen_w,
+			screen_h,
+			false
+		)
+	end)
+
+	if ok and widget then
+		return widget
+	end
+	if not ok then
+		warn("failed to build the bookshelf hero card, using the cover", widget)
+	end
+	return nil
+end
+
 local function makeCoverImageWidget(cover_bb)
 	local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
 	local layout_mode = getCoverLayoutMode()
+	if layout_mode == LayoutMode.bookshelf_hero then
+		-- the hero card could not be built (see makeBookshelfHeroWidget): show the cover in a card
+		layout_mode = LayoutMode.centered_card
+	end
 
 	if layout_mode == LayoutMode.stretch then
 		return makeStretchCoverWidget(cover_bb, screen_w, screen_h)
@@ -1217,16 +1288,22 @@ local function showCover(filepath, options)
 	closeCover()
 	local kept_notices = closeOverlayWidgets()
 
-	local cover_bb, needs_free = findCover(filepath, options)
-	if not cover_bb then
-		return false
+	local cover_widget
+	if getCoverLayoutMode() == LayoutMode.bookshelf_hero then
+		cover_widget = makeBookshelfHeroWidget(filepath, options)
 	end
+	if not cover_widget then
+		local cover_bb, needs_free = findCover(filepath, options)
+		if not cover_bb then
+			return false
+		end
 
-	if needs_free then
-		State.owned_cover_bb = cover_bb
+		if needs_free then
+			State.owned_cover_bb = cover_bb
+		end
+
+		cover_widget = makeCoverImageWidget(cover_bb)
 	end
-
-	local cover_widget = makeCoverImageWidget(cover_bb)
 	local label_shown = false
 	if shouldShowStatusLabel(options.reason) then
 		local with_label = addStatusLabel(cover_widget, options.reason, filepath, options)
@@ -1791,6 +1868,7 @@ local function patchReaderOnClose()
 				reason = "close",
 				reload = is_reload,
 				open_document = self.document,
+				ui = self,
 				font_face = self.font and self.font.font_face or nil,
 				allow_direct_extract = false,
 			})
@@ -1836,5 +1914,10 @@ patchShowReaderCoroutine()
 patchReloadDocument()
 patchReaderInit()
 patchReaderOnClose()
+
+-- Exposed so that other menus (the "Page text info" menu of pagetextinfo.koplugin) can embed these settings too.
+-- Needed because this patch registers its own menu entry by hooking FileManagerMenu.init, which is too late for
+-- the first file manager of a session when the patch is loaded from a plugin.
+package.loaded["bookloadcover_menu"] = BookLoadCoverMenu
 
 info("initialized successfully")

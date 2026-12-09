@@ -202,7 +202,7 @@ if G_reader_settings:isTrue("apply_extra_patches") then
     end
     local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/browser-up-folder.lua")
     local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/home-collections.lua")
-    local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/kobo-style-sleepscreen-banner.lua")
+    -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/kobo-style-sleepscreen-banner.lua")
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookloadcover-plus.lua")
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/bookshelf-overlay.lua")
     -- local ok, err = pcall(dofile, "plugins/pagetextinfo.koplugin/touchmenu-icon-warmup.lua")
