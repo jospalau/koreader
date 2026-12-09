@@ -2911,7 +2911,7 @@ end
 -- numbered glossary with longer translations. The layout of the book is not changed: the panel
 -- floats over the page, at the top, or at the bottom when that hides fewer of the marked words.
 -- The "×" hides it until the page changes.
-local PANEL_FRACTION  = 0.17   -- maximum height, as a part of the screen
+local PANEL_FRACTION  = 0.20   -- maximum height, as a part of the screen
 local PANEL_FONT_SIZE = 13
 local PANEL_MAX_LINES = 1      -- per word, as far as there is room
 local PANEL_LONG_CHARS = 160   -- how much translation is collected for each word
@@ -3009,6 +3009,22 @@ end
 
 -- The card with the glossary. Returns the widget and the rows ({ widget_top, height, entry }),
 -- relative to the top of the card, so a tap on a row can open the full translation.
+-- How many pixels lower the text must go for its letters to look centered in a row.
+-- The line box of a font has room for ascenders and descenders, so the letters (their cap
+-- height band, from the baseline up) are not in the middle of it. It is measured from the
+-- real glyph "H" of the face, so it adapts to any font and size. 0 if it cannot be measured.
+local function textCenterShift(face)
+    local ok, shift = pcall(function()
+        local height, ascender = face.ftsize:getHeightAndAscender()
+        local glyph = RenderText:getGlyph(face, 72)   -- "H"
+        local cap = glyph and glyph.t
+        if not cap then return 0 end
+        local ink_center = ascender - cap / 2        -- from the top of the line box
+        return math.max(0, math.floor(height / 2 - ink_center + 0.5))
+    end)
+    return ok and shift or 0
+end
+
 local function buildVocabularyPanel(self, words)
     local CenterContainer = require("ui/widget/container/centercontainer")
     local HorizontalGroup = require("ui/widget/horizontalgroup")
@@ -3029,6 +3045,8 @@ local function buildVocabularyPanel(self, words)
     local max_h = panelMaxHeight() - 2 * (pad + border)
     local face = documentFace(PANEL_FONT_SIZE) or Font:getFace("cfont", PANEL_FONT_SIZE)
     local number_face = Font:getFace("cfont", 9)
+    -- room above the text (and the same below it) so that the letters are centered in the row
+    local shift = textCenterShift(face)
 
     -- Lines that every translation needs
     local texts, need = {}, {}
@@ -3041,7 +3059,7 @@ local function buildVocabularyPanel(self, words)
         probe:free()
     end
 
-    local function rowHeight(lines) return math.max(badge, lines * line_h) end
+    local function rowHeight(lines) return math.max(badge, lines * line_h + 2 * shift) end
     local separator = 2 * row_space + Size.line.thin
 
     -- First every word that fits gets one line (leaving room for "+N more" if some do not)
@@ -3079,9 +3097,11 @@ local function buildVocabularyPanel(self, words)
             group[#group + 1] = VerticalSpan:new{ width = row_space }
             top = top + separator
         end
-        local row_h = math.max(badge, text:getSize().h)
+        local row_h = math.max(badge, text:getSize().h + 2 * shift)
+        local word_widget = TextWidget:new{ text = word.text:lower(), face = face, bold = true, max_width = word_w }
+        -- Everything in the row is centered vertically: the number, the word and the text
         group[#group + 1] = HorizontalGroup:new{
-            align = "top",
+            align = "center",
             FrameContainer:new{
                 background = Blitbuffer.COLOR_BLACK, bordersize = 0, padding = 0, margin = 0,
                 radius = math.floor(badge / 2),
@@ -3093,11 +3113,11 @@ local function buildVocabularyPanel(self, words)
             },
             HorizontalSpan:new{ width = gap },
             left_container:new{
-                dimen = Geom:new{ w = word_w, h = badge },
-                TextWidget:new{ text = word.text:lower(), face = face, bold = true, max_width = word_w },
+                dimen = Geom:new{ w = word_w, h = row_h },
+                VerticalGroup:new{ align = "left", VerticalSpan:new{ width = 2 * shift }, word_widget },
             },
             HorizontalSpan:new{ width = gap },
-            text,
+            VerticalGroup:new{ align = "left", VerticalSpan:new{ width = 2 * shift }, text },
         }
         rows[#rows + 1] = { top = top, height = row_h, entry = word.entry }
         top = top + row_h
