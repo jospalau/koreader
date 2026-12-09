@@ -1770,6 +1770,131 @@ local function buildColumns(inner_w, cols, caption_on_top)
     return row
 end
 
+-- Books finished in each of the last three months and the last three years, for
+-- the "Finished" card. The date comes from _G.all_files, which keeps the status
+-- of every book and the date it was last modified (last_modified_year / _month /
+-- _day): a book marked "complete" counts in the month and year of that date. That
+-- is the date the "Books Finished" view uses for its year, and the cache is
+-- already in memory, so no file is opened. Only an entry that has no month (an
+-- older cache) is read from the book's sidecar (summary.modified, "YYYY-MM-DD"),
+-- and what each of those gave is kept with the sidecar's modification time.
+-- Without _G.all_files the reading history is checked the same way. The result
+-- is kept for a minute.
+-- Returns two lists: the books finished this month, last month and the one
+-- before, and in this year, last year and the one before.
+-- (a field, not a local: the file is at Lua's limit of 200 top-level locals)
+function ShowLongestSessionsWindow.finishedCounts()
+    local t0 = Perf.start()
+    local now = os.time()
+    local t = os.date("*t", now)
+    local stamp = os.date("%Y-%m", now)
+    local cache = ShowLongestSessionsWindow._finished_cache
+    if cache and cache.stamp == stamp and now - cache.at < 60 then
+        return cache.months, cache.years
+    end
+
+    local months, years = { 0, 0, 0 }, { 0, 0, 0 }
+    local this_month = t.year * 12 + t.month
+    local function count(y, m)
+        local ago = this_month - (y * 12 + m)       -- months ago: 0 is this month
+        if ago >= 0 and ago <= 2 then months[ago + 1] = months[ago + 1] + 1 end
+        local yago = t.year - y                      -- years ago: 0 is this year
+        if yago >= 0 and yago <= 2 then years[yago + 1] = years[yago + 1] + 1 end
+    end
+
+    -- books whose date has to be read from their sidecar
+    local files, from_all_files, from_cache = {}, false, 0
+    local all_files = rawget(_G, "all_files")
+    if type(all_files) == "table" then
+        for file, entry in pairs(all_files) do
+            if type(entry) == "table" and entry.status ~= nil then
+                from_all_files = true
+                if entry.status == "complete" then
+                    local y = tonumber(entry.last_modified_year)
+                    local m = tonumber(entry.last_modified_month)
+                    if y and m and y > 0 and m > 0 then
+                        from_cache = from_cache + 1
+                        count(y, m)
+                    elseif y == nil or y >= t.year - 2 then
+                        files[#files + 1] = file
+                    end
+                end
+            end
+        end
+    end
+    if not from_all_files then
+        local ok, ReadHistory = pcall(require, "readhistory")
+        if ok and type(ReadHistory) == "table" then
+            local seen = {}
+            for _i, item in ipairs(ReadHistory.hist or {}) do
+                if item.file and not seen[item.file] and #files < 300 then
+                    seen[item.file] = true
+                    files[#files + 1] = item.file
+                end
+            end
+        end
+    end
+
+    local memo = ShowLongestSessionsWindow._finished_memo
+    if not memo then
+        memo = {}
+        ShowLongestSessionsWindow._finished_memo = memo
+    end
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    local opened = 0
+    local ok_ds, DocSettings = pcall(require, "docsettings")
+    if ok_ds then
+        for _i, file in ipairs(files) do
+            pcall(function()
+                local mtime
+                if ok_lfs and DocSettings.findSidecarFile then
+                    local ok_f, sidecar = pcall(DocSettings.findSidecarFile, DocSettings, file)
+                    if ok_f and sidecar then mtime = lfs.attributes(sidecar, "modification") end
+                end
+                local entry = memo[file]
+                local y, m
+                if mtime and entry and entry.mtime == mtime then
+                    y, m = entry.y, entry.m
+                else
+                    opened = opened + 1
+                    local summary = DocSettings:open(file):readSetting("summary")
+                    if summary and summary.status == "complete" then
+                        y, m = tostring(summary.modified or ""):match("^(%d%d%d%d)-(%d%d)")
+                        y, m = tonumber(y), tonumber(m)
+                    end
+                    if mtime then memo[file] = { mtime = mtime, y = y, m = m } end
+                end
+                if y then count(y, m) end
+            end)
+        end
+    end
+    ShowLongestSessionsWindow._finished_cache = { stamp = stamp, at = now, months = months, years = years }
+    Perf.log(string.format("finishedCounts (%d from cache, %d sidecars, %d opened)",
+        from_cache, #files, opened), t0)
+    return months, years
+end
+
+-- The books finished in the last three months and the last three years, in a card
+-- of their own under the times: six columns in one row, a figure and what it
+-- counts, laid out as the shelf card's. Returns nil when the figures cannot be
+-- worked out.
+-- (a field, not a local: the file is at Lua's limit of 200 top-level locals)
+function ShowLongestSessionsWindow.buildFinishedCard(card_w)
+    local ok, months, years = pcall(ShowLongestSessionsWindow.finishedCounts)
+    if not ok then return nil end
+    local t = os.date("*t")
+    local label = _("Finished")
+    local cols = {}
+    for i = 0, 2 do
+        local name = MONTH_NAMES[(t.month - 1 - i) % 12 + 1]
+        cols[#cols + 1] = { tostring(months[i + 1]), label .. " " .. name }
+    end
+    for i = 0, 2 do
+        cols[#cols + 1] = { tostring(years[i + 1]), label .. " " .. (t.year - i) }
+    end
+    return makeCard(card_w, buildColumns(cardInnerWidth(card_w), cols, true))
+end
+
 -- Two columns: differential (ΔL), today and yesterday on the left; this week,
 -- month, last month and year on the right.
 local function buildBreakdownCard(w_width, data)
@@ -2975,7 +3100,10 @@ local function buildSummaryView(w_width, parent)
         local book_card = buildBookCard(card_w, session, book)
         Perf.log("  buildBookCard", t)
 
-        local list = { shelf, breakdown, book_card }
+        local finished = ShowLongestSessionsWindow.buildFinishedCard(card_w)
+        local list = { shelf, breakdown }
+        if finished then list[#list + 1] = finished end
+        list[#list + 1] = book_card
         for i, card in ipairs(list) do
             if i > 1 then cards[#cards + 1] = VerticalSpan:new{ width = SPACE.m } end
             cards[#cards + 1] = card
@@ -2988,8 +3116,12 @@ local function buildSummaryView(w_width, parent)
     -- with more rows) or not (file manager).
     local scrollbar_w = ScrollableContainer:getScrollbarWidth()
     local cards = buildCards(w_width - scrollbar_w)
-    local max_h = math.floor(Screen:getHeight() * 0.7)
-    if cards:getSize().h <= max_h then
+    local screen_h = Screen:getHeight()
+    local max_h = math.floor(screen_h * 0.7)
+    -- the cards are shown whole (the window just gets taller) up to a bit more than
+    -- that, and only scroll beyond it; always leaving room for the title and dots
+    local whole_h = math.max(max_h, math.min(math.floor(screen_h * 0.82), screen_h - Screen:scaleBySize(130)))
+    if cards:getSize().h <= whole_h then
         Perf.log("buildSummaryView TOTAL", t_all)
         return { HorizontalGroup:new{ align = "top", cards, HorizontalSpan:new{ width = scrollbar_w } } }
     end
