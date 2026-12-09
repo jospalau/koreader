@@ -115,13 +115,29 @@ local function pos()
     _pos = _pos or require("lib/bookshelf_file_store").new(Paths.settingsFile("position.lua"))
     return _pos
 end
+-- Device-local layout. How many rows and columns fit, and how many rows the top
+-- panel has taken, depend on THIS screen: a phone and an e-reader want different
+-- numbers. In the main file they travelled with a synced settings.lua and put
+-- one device's layout on the other. Their own file, settings_local.lua, is the
+-- one to leave out of a sync (Syncthing .stignore, rsync --exclude). Until a key
+-- is first saved there it is read from the main file, so an upgrade keeps its
+-- layout; the first save takes the main file's copy out, as for the place keys.
+local LOCAL_KEYS = {
+    bookshelf_rows = true, bookshelf_columns = true,
+    top_panel_rows_taken = true,
+}
+local _loc
+local function loc()
+    _loc = _loc or require("lib/bookshelf_file_store").new(Paths.settingsFile("settings_local.lua"))
+    return _loc
+end
 -- A deferred write to the main file waiting for a flush (flushPending).
 local _main_pending = false
 -- The first write of a place key to its own file takes the main file's copy
 -- out (in memory; it goes with the next main write), or clearing the key
 -- would read the old place back from there.
 local function _dropOldPlace(s, key)
-    if POSITION_KEYS[key] and s:readSetting(key) ~= nil then
+    if (POSITION_KEYS[key] or LOCAL_KEYS[key]) and s:readSetting(key) ~= nil then
         s:delSetting(key)
         _main_pending = true
     end
@@ -130,6 +146,7 @@ end
 local function subStoreFor(key)
     if type(key) ~= "string" then return nil end
     if POSITION_KEYS[key] then return pos() end
+    if LOCAL_KEYS[key] then return loc() end
     if key == "ornament_decks" then return od() end
     if key:sub(1, 12) == "micromodule_" then return mm() end
     if key == "hardcover_links" then return hc() end
@@ -285,7 +302,7 @@ function Store.read(key, default)
         local s = _open()
         local v = sub.read(key)
         -- The place as an earlier version kept it, until first saved here.
-        if v == nil and POSITION_KEYS[key] then v = s:readSetting(key) end
+        if v == nil and (POSITION_KEYS[key] or LOCAL_KEYS[key]) then v = s:readSetting(key) end
         if v == nil then return default end
         return v
     end
@@ -409,6 +426,7 @@ function Store.flush()
     if _settings then _settings:flush() end
     _main_pending = false
     if _pos then _pos.flush() end
+    if _loc then _loc.flush() end
 end
 
 -- flushPending(): what saveDeferred left in memory: the place's own file,
@@ -416,6 +434,7 @@ end
 -- paging save (a pinch's columns ride it too).
 function Store.flushPending()
     if _pos then _pos.flush() end
+    if _loc then _loc.flush() end
     if _main_pending and _settings then
         _settings:flush()
         _main_pending = false
