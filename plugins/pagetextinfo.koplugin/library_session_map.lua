@@ -12,6 +12,7 @@ Books
   author, last read (a finished book: the day started and the day finished), sessions, time and wpm. Tap on a book: its session map (session_book_map.lua,
   closing it comes back here) when it has sessions with reference pages, else a details card.
   Long press on a book: its details card (progress, sessions, time, pages, speed per session...).
+  Double tap on a book: the words looked up in it (book_vocabulary.lua, needs that file in the plugin folder).
 
 Calendar
 - Six month calendars (the last six months), each day shaded by the time read that day (under 15 min,
@@ -2094,6 +2095,9 @@ local nextIn = Common.nextIn
 
 local prevIn = Common.prevIn
 
+-- Time the single tap on a book waits to know whether it is the first of a double tap
+local BOOK_DOUBLE_TAP_SECONDS = 0.4
+
 local LibrarySessionMap = InputContainer:extend{
     data = nil,
     pti = nil, -- the PageTextInfo plugin (to open the session map of a book)
@@ -2110,6 +2114,7 @@ function LibrarySessionMap:init()
             MultiSwipe = { GestureRange:new{ ges = "multiswipe", range = range } },
             TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = range } },
             Hold = { GestureRange:new{ ges = "hold", range = range } },
+            DoubleTap = { GestureRange:new{ ges = "double_tap", range = range } },
         }
     end
     if Device:hasKeys() then
@@ -2225,15 +2230,59 @@ function LibrarySessionMap:onTap(_, ges)
         end
         return true
     end
-    -- In the books view: on a book, its session map (over this one)
+    -- In the books view: on a book, its session map (over this one).
+    -- A double tap on a book shows its vocabulary instead, so the single tap waits a moment to know whether it is
+    -- the first of a double tap (this works with KOReader's own double tap on or off).
     local b = self:getBookAt(ges)
     if b then
-        if b.ref_sessions > 0 and self.pti and self.pti.onShowSessionBookMapForBook then
-            self.pti:onShowSessionBookMapForBook(b.id, b.title, b.authors)
-        else
-            self:showBookDetails(b)
+        local last = self._last_book_tap
+        if last and last.book == b and self._pending_book_tap then
+            self:cancelPendingBookTap()
+            self._last_book_tap = nil
+            self:showBookVocabulary(b)
+            return true
         end
+        self:cancelPendingBookTap()
+        self._last_book_tap = { book = b }
+        self._pending_book_tap = function()
+            self._pending_book_tap = nil
+            self._last_book_tap = nil
+            if b.ref_sessions > 0 and self.pti and self.pti.onShowSessionBookMapForBook then
+                self.pti:onShowSessionBookMapForBook(b.id, b.title, b.authors)
+            else
+                self:showBookDetails(b)
+            end
+        end
+        UIManager:scheduleIn(BOOK_DOUBLE_TAP_SECONDS, self._pending_book_tap)
     end
+    return true
+end
+
+function LibrarySessionMap:cancelPendingBookTap()
+    if self._pending_book_tap then
+        UIManager:unschedule(self._pending_book_tap)
+        self._pending_book_tap = nil
+    end
+end
+
+-- The words looked up in a book (Vocabulary Builder), in a window over this one: book_vocabulary.lua
+function LibrarySessionMap:showBookVocabulary(b)
+    local ok, err = pcall(function()
+        require("book_vocabulary").show{ title = b.title }
+    end)
+    if not ok then
+        logger.warn("LibrarySessionMap: book vocabulary error:", err)
+        UIManager:show(InfoMessage:new{ text = "Book vocabulary error:\n" .. tostring(err):sub(1, 400) })
+    end
+end
+
+-- KOReader sends a real double_tap gesture when its own double tap is on
+function LibrarySessionMap:onDoubleTap(_, ges)
+    local b = self:getBookAt(ges)
+    if not b then return true end
+    self:cancelPendingBookTap()
+    self._last_book_tap = nil
+    self:showBookVocabulary(b)
     return true
 end
 
@@ -2305,6 +2354,7 @@ function LibrarySessionMap:onMultiSwipe()
 end
 
 function LibrarySessionMap:onClose()
+    self:cancelPendingBookTap()
     UIManager:close(self)
     UIManager:setDirty(nil, "full")
     return true
