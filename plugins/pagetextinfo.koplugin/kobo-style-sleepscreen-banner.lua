@@ -452,7 +452,7 @@ function UIManager:show(widget, ...)
 	-- screen is set up (eg. turning 'Leave screen as-is' into an image), unlike the saved setting
 	local screensaver_type = require("ui/screensaver").screensaver_type or
 								G_reader_settings:readSetting("screensaver_type")
-	logger.info("[kobo-style-sleepscreen] sleep screen widget: type =", screensaver_type,
+	logger.dbg("[kobo-style-sleepscreen] sleep screen widget: type =", screensaver_type,
 			"as-is =", forcing_as_is)
 	local message_container_enabled = G_reader_settings:isTrue("screensaver_show_message")
 	local message_container_type = G_reader_settings:readSetting("screensaver_message_container")
@@ -835,7 +835,7 @@ function UIManager:show(widget, ...)
 	}
 
 	-- put the banner at the left edge (replacing the inbuilt message, if any)
-	logger.info("[kobo-style-sleepscreen] drawing the banner")
+	logger.dbg("[kobo-style-sleepscreen] drawing the banner")
 	if not attachBanner(widget, content_widget, message_container_enabled, forcing_as_is) then
 		-- unexpected sleep screen layout: leave it untouched
 		return og_uiMan_show(self, widget, ...)
@@ -1028,7 +1028,7 @@ if not (ok_ss and type(Screensaver) == "table" and Screensaver.show) then
 else
 	local og_ss_show = Screensaver.show
 	function Screensaver:show(...)
-		logger.info("[kobo-style-sleepscreen] Screensaver:show(): type =", self.screensaver_type,
+		logger.dbg("[kobo-style-sleepscreen] Screensaver:show(): type =", self.screensaver_type,
 				"message =", self.show_message, "on =", isKoboStyleOn())
 		if not isKoboStyleOn() or self.screensaver_type ~= "disable" then
 			return og_ss_show(self, ...)
@@ -1096,7 +1096,7 @@ if ok_ss and type(Screensaver) == "table" and type(Screensaver.setup) == "functi
 	function Screensaver:setup(...)
 		local res = og_setup_before_flash(self, ...)
 		local ok, err = pcall(function()
-			logger.info("[kobo-style-sleepscreen] flash check: type =", self.screensaver_type,
+			logger.dbg("[kobo-style-sleepscreen] flash check: type =", self.screensaver_type,
 					"flash =", isFlashOn(), "custombg =", isSleepIconPluginOn())
 			if B_SETT.flash_method ~= "picture" or self.screensaver_type ~= "disable" or not self.ui
 					or not isFlashOn() or isSleepIconPluginOn() then
@@ -1124,7 +1124,7 @@ if B_SETT.flash_method ~= "picture" and ok_ss and type(Screensaver) == "table" a
 	function Screensaver:show(...)
 		local as_is = self.screensaver_type == "disable"
 		local ok, err = pcall(og_show_fb, self, ...)
-		logger.info("[kobo-style-sleepscreen] flash (framebuffer): as-is =", as_is,
+		logger.dbg("[kobo-style-sleepscreen] flash (framebuffer): as-is =", as_is,
 				"flash =", isFlashOn(), "custombg =", isSleepIconPluginOn())
 		if as_is and isFlashOn() and not isSleepIconPluginOn() then
 			local ok_fb, err_fb = pcall(function()
