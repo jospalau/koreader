@@ -1329,6 +1329,9 @@ local function showCover(filepath, options)
 		require("ffi/util").usleep(250 * 1000)
 	end
 
+	-- Hardware dithering (Kobo): UIManager only reads this hint from the widget it shows, not from the image inside it
+	cover_widget.dithered = getDitheredOption()
+
 	local ok, err = pcall(function()
 		-- Reloads happen while reading: a "ui" refresh avoids the full-screen flash.
 		UIManager:show(cover_widget, options.reload and "ui" or getRefreshMode())
