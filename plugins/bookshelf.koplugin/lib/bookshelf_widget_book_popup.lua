@@ -2611,7 +2611,17 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
                 active = (info and info.status == "mbr") and "mbr" or BookList.getBookStatus(book.filepath),
                 face = Font:getFace("cfont", font_size), width = content_w - 2 * inset,
                 on_pick = function(key)
+                    local was_queued = queueStatus(book.filepath) ~= nil
                     bw:_commitBookStatus(book, key)
+                    -- The tab strip is fixed when the popup opens, and the Order
+                    -- tab exists only for TBR/MBR books: entering or leaving the
+                    -- queue means a different strip, so reopen the popup on this
+                    -- tab (the header is rebuilt by the reopen).
+                    local is_queued = queueStatus(book.filepath) ~= nil
+                    if was_queued ~= is_queued and modal and modal.reopenDetail then
+                        modal:reopenDetail("edit")
+                        return
+                    end
                     -- The header's reading line says the status too.
                     if modal and modal.dropHeader then modal:dropHeader() end
                     refreshInPlace()
@@ -5067,6 +5077,22 @@ function BookshelfWidget:_showBookDetail(book, opts)
 
     local ReviewsModal = require("lib/bookshelf_reviews_modal")
     modal = ReviewsModal:new(args)
+    -- Rebuild the whole popup (tab strip included) on tab `active`: for a change
+    -- made inside it that adds or removes a tab, e.g. a status change that puts
+    -- the book in or takes it out of the TBR/MBR queue (the Order tab). Closing
+    -- through UIManager:close skips on_close, so the shelf rebuild still owed is
+    -- flushed here and the caller's on_close is handed on to the new popup.
+    modal.reopenDetail = function(m, active_tab_id)
+        if m._shelf_owed and m._shelf_fire then
+            UIManager:unschedule(m._shelf_fire)
+            m._shelf_fire()
+        end
+        local fresh = Repo.buildBookMeta(book.filepath, { want_cover = true }) or book
+        UIManager:close(m)
+        UIManager:nextTick(function()
+            self:_showBookDetail(fresh, { active = active_tab_id, on_close = opts.on_close })
+        end)
+    end
     UIManager:show(modal)
     -- No fetch on open: reviews load only when the user taps Refresh on the
     -- Reviews tab (see refreshReviews / issue 253). Cached reviews, if any,
