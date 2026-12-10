@@ -6507,26 +6507,49 @@ function PageTextInfo:getGenreFrameFile(genre)
             end
         end
     end)
-    -- names to try: each part of the genre (without the "Group." prefix), and its alias
-    local wanted = {}
-    for part in (genre .. ","):gmatch("([^,;/&|]+)[,;/&|]") do
-        local n = norm(part:match("^%s*%w+%.(.+)$") or part)
-        if n ~= "" then
+    -- names to try. First the most specific name of each part of the genre ("Fiction.Fantasy" -> "Fantasy"), with its
+    -- alias; then, if no picture matches, the rest of the names of each part, from the most to the least specific
+    -- ("Fiction.Fantasy.Epic" -> "Epic", "Fantasy", "Fiction"), and the whole part.
+    local wanted, seen = {}, {}
+    local function add(n)
+        if n ~= "" and not seen[n] then
+            seen[n] = true
             wanted[#wanted + 1] = n
             local alias = PageTextInfo.genre_frame_aliases[n]
-            if alias then wanted[#wanted + 1] = alias end
+            if alias and not seen[alias] then
+                seen[alias] = true
+                wanted[#wanted + 1] = alias
+            end
         end
     end
+    local parts = {}
+    for part in (genre .. ","):gmatch("([^,;/&|]+)[,;/&|]") do
+        local segments = {}
+        for seg in part:gmatch("[^%.]+") do
+            local n = norm(seg)
+            if n ~= "" then segments[#segments + 1] = n end
+        end
+        if #segments > 0 then
+            parts[#parts + 1] = segments
+            add(segments[#segments])
+        end
+    end
+    local n_primary = #wanted -- the partial matches below are only for these
+    for _i, segments in ipairs(parts) do
+        for i = #segments - 1, 1, -1 do add(segments[i]) end
+        if #segments > 1 then add(table.concat(segments)) end
+    end
     local found
-    for _, want in ipairs(wanted) do
-        for _, f in ipairs(files) do
+    for _i, want in ipairs(wanted) do
+        for _j, f in ipairs(files) do
             if f.n == want then found = f.name break end
         end
         if found then break end
     end
     if not found then
-        for _, want in ipairs(wanted) do
-            for _, f in ipairs(files) do
+        for i = 1, n_primary do
+            local want = wanted[i]
+            for _j, f in ipairs(files) do
                 if f.n:find(want, 1, true) or (#f.n >= 4 and want:find(f.n, 1, true)) then
                     found = f.name
                     break
