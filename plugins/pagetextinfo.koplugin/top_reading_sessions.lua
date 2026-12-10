@@ -1968,6 +1968,19 @@ local function getSessionPages(session_start)
     return pages
 end
 
+-- Screens read in the session in progress, the same figure as the box of the reader (PageTextInfo) and the same one
+-- that insertDB() saves as total_pages: the statistics plugin's own counter, read BEFORE insertDB() (see
+-- snapshotSession). Opening this window calls insertDB(), which resets the session, so counting from the database
+-- afterwards (getSessionPages) gives another number. Without a snapshot it falls back to getSessionPages.
+-- (a field, not a local: the file is at Lua's limit of 200 top-level locals)
+function ShowLongestSessionsWindow.sessionScreens(session_start)
+    local snap = ShowLongestSessionsWindow.session_snap
+    if snap and snap.screens and os.date("%Y-%m-%d", snap.taken) == os.date("%Y-%m-%d") then
+        return snap.screens
+    end
+    return getSessionPages(session_start)
+end
+
 -- Date (as text, dd/mm/yyyy) from which wpm and pages/day have data; set by loadReadingStats
 local exact_since_text = nil
 
@@ -2654,7 +2667,7 @@ local function buildBookCard(w_width, session, book)
         -- reading: this book, the session in progress, its wpm and its pages
         local t_r = Perf.start()
         local wpm = readWpmSession()
-        local pages = getSessionPages(os.time() - session)
+        local pages = ShowLongestSessionsWindow.sessionScreens(os.time() - session)
         Perf.log("    session wpm + pages", t_r)
         top_stat = { book and secondsToShortHM(book) or "-", _("Total read") }   -- [3]: progress, set below
         right_rows = {
@@ -3463,7 +3476,7 @@ local function buildTodayDayView(w_width, day_t)
         if stable then
             pages_text = formatPages(stable) .. " " .. _("pages (stable)")
         else
-            pages_text = tostring(getSessionPages(os.time() - session)) .. " " .. _("screens")
+            pages_text = tostring(ShowLongestSessionsWindow.sessionScreens(os.time() - session)) .. " " .. _("screens")
         end
         local session_text = _("Current session") .. "  " .. secondsToShortHM(session)
             .. SUMMARY_SEPARATOR .. pages_text

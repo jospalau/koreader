@@ -2776,6 +2776,7 @@ local ReadingStatsTable = (function()
             ["Daily avg"] = "Daily avg",
             ["Avg session"] = "Avg session",
             ["Med session"] = "Med session",
+            ["Max session"] = "Max session",
             ["Summary"] = "Summary",
             ["PAGES and SPEED count stable pages"] = "PAGES and SPEED count stable pages",
             ["x-height"] = "x-height",
@@ -3346,6 +3347,18 @@ local ReadingStatsTable = (function()
             median = (durations[n / 2] + durations[n / 2 + 1]) / 2
         end
         return formatMinutesSeconds(median)
+    end
+
+    local function getMaxSessionLength(stats)
+        local durations = getSessionDurations(stats)
+        if #durations == 0 then
+            return "-"
+        end
+        local longest = 0
+        for _, d in ipairs(durations) do
+            if d > longest then longest = d end
+        end
+        return formatMinutesSeconds(longest)
     end
 
     -- Average stable pages per session (only sessions that have stored reference pages).
@@ -4006,12 +4019,14 @@ local ReadingStatsTable = (function()
         local visible_sessions = getFilteredSessionStatsByDates(session_stats, all_stats)
         local avg_session_minutes = formatAvgSessionLength(visible_sessions)
         local med_session_minutes = getMedianSessionLength(visible_sessions)
+        local max_session_minutes = getMaxSessionLength(visible_sessions)
         local pages_per_session = getPagesPerSession(visible_sessions)
         local progress_efficiency = getProgressEfficiency(all_stats)
 
         -- habits: time per day and per session, then speed
         local habits_row = statRow{
             { formatDurationCompact(daily_avg_seconds), _("Daily avg") },
+            { max_session_minutes, _("Max session") },
             { avg_session_minutes, _("Avg session") },
             { med_session_minutes, _("Med session") },
         }
