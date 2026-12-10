@@ -14,8 +14,11 @@
 -- Put it in koreader/patches/. It works with or without the Kobo style patch: if both are on, this one wins.
 
 local UIManager = require("ui/uimanager")
+local FrameContainer = require("ui/widget/container/framecontainer")
 local logger = require("logger")
 local _ = require("gettext")
+
+local dbg = logger.dbg
 
 local SETTING = "genre_cover_sleepscreen"
 
@@ -100,39 +103,50 @@ function UIManager:show(widget, ...)
         return og_uiMan_show(self, widget, ...)
     end
     if not isOn() then
-        logger.dbg("[genre-cover-sleepscreen] off in the menu")
+        dbg("[genre-cover-sleepscreen] off in the menu")
         return og_uiMan_show(self, widget, ...)
     end
     -- the type of the sleep screen that is really in use ("disable" = Leave screen as-is)
     local ss = require("ui/screensaver")
     local ss_type = ss.screensaver_type or G_reader_settings:readSetting("screensaver_type")
+    dbg("[genre-cover-sleepscreen] show: type", ss_type, "image_file", tostring(ss.image_file))
     -- the sleep icon of custombg (settings/custombg.lua) is a transparent picture that is the "wallpaper" while it is on:
     -- it counts as Leave screen as-is, so the card wins over it too (it replaces the icon, the banner of the Kobo patch...)
     local file = ss.image_file
     local sleep_icon = type(file) == "string" and file:find("/sleep_%d+x%d+_[^/]*_transparent%.png$") ~= nil
     if ss_type ~= "disable" and not sleep_icon then
-        logger.dbg("[genre-cover-sleepscreen] not used: wallpaper type", ss_type, "(only with Leave screen as-is)")
+        dbg("[genre-cover-sleepscreen] not used: wallpaper type", ss_type, "(only with Leave screen as-is)")
         return og_uiMan_show(self, widget, ...)
     end
     local main_frame, content
     local ok, err = pcall(function()
         local pti, snap = getPlugin()
         if not pti then
-            logger.dbg("[genre-cover-sleepscreen] not used:", snap)
+            dbg("[genre-cover-sleepscreen] not used:", snap)
             return
         end
         main_frame = widget[1]
         if not main_frame then
-            logger.dbg("[genre-cover-sleepscreen] not used: the sleep screen widget has no [1]")
+            dbg("[genre-cover-sleepscreen] not used: the sleep screen widget has no [1]")
             return
         end
         local reason
         -- no white background and a frame with a transparent middle: the reader is seen as it was
         content, reason = pti:buildCoverCardContent(false, true, snap)
         if not content then
-            logger.dbg("[genre-cover-sleepscreen] not used: no card (" .. tostring(reason) .. ")")
+            dbg("[genre-cover-sleepscreen] not used: no card (" .. tostring(reason) .. ")")
             return
         end
+        -- One child in a container of its own: the Kobo style patch, when it runs after this one, takes what is in
+        -- main_frame[1] and (with the sleep screen message on) removes its second child to put the banner there, which
+        -- took the cover out of the card. With a single child it cannot touch the inside, and if it replaces the whole
+        -- thing the card is put back below.
+        content = FrameContainer:new{
+            bordersize = 0,
+            margin = 0,
+            padding = 0,
+            content,
+        }
         main_frame[1] = content
         -- nothing opaque under the card: the page that was on screen stays and is not covered by the wallpaper
         main_frame.background = nil
@@ -146,9 +160,9 @@ function UIManager:show(widget, ...)
     -- ran first it replaces our card. The widget is not painted yet, so the card is put back (it paints after this)
     if content and main_frame and main_frame[1] ~= content then
         main_frame[1] = content
-        logger.dbg("[genre-cover-sleepscreen] card put back over another patch")
+        dbg("[genre-cover-sleepscreen] card put back over another patch")
     elseif content then
-        logger.dbg("[genre-cover-sleepscreen] card put on the sleep screen")
+        dbg("[genre-cover-sleepscreen] card put on the sleep screen")
     end
     return res
 end
@@ -159,7 +173,7 @@ local ok_ss, Screensaver = pcall(require, "ui/screensaver")
 if ok_ss and type(Screensaver) == "table" and Screensaver.show then
     local og_ss_show = Screensaver.show
     function Screensaver:show(...)
-        logger.dbg("[genre-cover-sleepscreen] Screensaver:show(), type =", self.screensaver_type)
+        dbg("[genre-cover-sleepscreen] Screensaver:show(), type =", self.screensaver_type)
         if not isOn() or self.screensaver_type ~= "disable" or not getPlugin() then
             return og_ss_show(self, ...)
         end
