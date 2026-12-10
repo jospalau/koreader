@@ -3285,6 +3285,9 @@ function PageTextInfo:readSettingsFile()
 end
 
 function PageTextInfo:onReaderReady()
+    -- frame of the genre cover card (east swipe, sleep screen) ready now, while the book opens: from the cache in the
+    -- data dir (a few ms) or, the very first time of this picture and screen size, prepared here and saved
+    pcall(self.getGenreFrameWidget, self, Screen:getWidth(), Screen:getHeight(), true)
     PageTextInfo.closeReadingMotive()
     local _time = require("ui/time")
     local _t_ready = _time.now()
@@ -4887,7 +4890,9 @@ end
 
 
 function PageTextInfo:onCloseDocument()
+    self:saveCardSnapshot()
     self:freeCoverFrame()
+    self:freeHollowFrame()
     -- legibility: pending checks of this book
     if self._legibility_check then
         UIManager:unschedule(self._legibility_check)
@@ -6464,25 +6469,436 @@ function PageTextInfo:getTodayProgress()
     return total
 end
 
+-- Picture frame of the main genre of the book (the genre read by getGenreBook, the same one the book info popup shows):
+-- the file of settings/custombg named after the genre (Horror.png, 'Science Fiction.png'...). Names are compared
+-- without case, spaces or punctuation, and the genre may be a list (Horror, Fantasy: the first one with a picture
+-- wins) or a known alias (SciFi, Sci-Fi = Science Fiction). The exact name wins; else a picture whose name contains the
+-- genre or the other way round (Horror_frame.png). nil when the book has no genre or there is no picture
+PageTextInfo.genre_frame_aliases = {
+    scifi = "sciencefiction", sf = "sciencefiction", cienciaficcion = "sciencefiction", cienciaficcin = "sciencefiction",
+    terror = "horror", fantasia = "fantasy", misterio = "mystery", romance = "romance",
+}
+
+function PageTextInfo:getGenreFrameFile(genre)
+    -- genre given: the book is not open (file manager), it comes from the saved card (getCardSnapshot)
+    if genre == false then return nil end
+    if genre == nil then
+        -- the genre is read from the OPF of the book (several files of the epub tried, a big text searched): once per book
+        local doc_file = self.ui and self.ui.document and self.ui.document.file
+        local cached = self._genre_cache
+        if cached and cached.file == doc_file then
+            genre = cached.genre
+        else
+            genre = self.getGenreBook and self:getGenreBook()
+            self._genre_cache = { file = doc_file, genre = genre }
+        end
+    end
+    if type(genre) ~= "string" or genre == "" then return nil end
+    local function norm(text) return (text:lower():gsub("[^%w]", "")) end
+    -- the pictures of the folder, by normalized name
+    local dir = DataStorage:getSettingsDir() .. "/custombg"
+    local files = {}
+    pcall(function()
+        for name in lfs.dir(dir) do
+            local base, ext = name:match("^(.+)%.(%w+)$")
+            ext = ext and ext:lower()
+            if base and (ext == "png" or ext == "jpg" or ext == "jpeg") then
+                files[#files + 1] = { name = name, n = norm(base) }
+            end
+        end
+    end)
+    -- names to try: each part of the genre (without the "Group." prefix), and its alias
+    local wanted = {}
+    for part in (genre .. ","):gmatch("([^,;/&|]+)[,;/&|]") do
+        local n = norm(part:match("^%s*%w+%.(.+)$") or part)
+        if n ~= "" then
+            wanted[#wanted + 1] = n
+            local alias = PageTextInfo.genre_frame_aliases[n]
+            if alias then wanted[#wanted + 1] = alias end
+        end
+    end
+    local found
+    for _, want in ipairs(wanted) do
+        for _, f in ipairs(files) do
+            if f.n == want then found = f.name break end
+        end
+        if found then break end
+    end
+    if not found then
+        for _, want in ipairs(wanted) do
+            for _, f in ipairs(files) do
+                if f.n:find(want, 1, true) or (#f.n >= 4 and want:find(f.n, 1, true)) then
+                    found = f.name
+                    break
+                end
+            end
+            if found then break end
+        end
+    end
+    logger.dbg("pagetextinfo: genre frame, genre", genre, "file", found)
+    return found and (dir .. "/" .. found) or nil
+end
+
+-- The empty areas of the frame picture (its white middle) as runs per row, so the frame can be painted with native
+-- blits that skip them (see HollowFrame). No pixel by pixel work on the whole picture: the regions of near white are
+-- found on a grid of 1 sample every 4 pixels (a flood fill; only the big regions count, so white parts of the drawing
+-- itself stay) and the ends of each run are then fitted to the real pixels of their row.
+-- rgb: the picture as an RGB32 buffer. Returns runs[row] = { from1, to1, from2, to2, ... } (0 based, to included)
+local function hollowRuns(rgb)
+    local ffi = require("ffi")
+    local w, h = rgb:getWidth(), rgb:getHeight()
+    local data = ffi.cast("uint8_t*", rgb.data)
+    local stride = rgb.stride
+    local STEP = 4
+    local function white(x, y)
+        local q = y * stride + x * 4
+        return data[q] >= 235 and data[q + 1] >= 235 and data[q + 2] >= 235
+    end
+
+    local cw, ch = math.ceil(w / STEP), math.ceil(h / STEP)
+    local cwhite = ffi.new("uint8_t[?]", cw * ch)
+    for cy = 0, ch - 1 do
+        local y = math.min(h - 1, cy * STEP + math.floor(STEP / 2))
+        for cx = 0, cw - 1 do
+            if white(math.min(w - 1, cx * STEP + math.floor(STEP / 2)), y) then cwhite[cy * cw + cx] = 1 end
+        end
+    end
+
+    local visited = ffi.new("uint8_t[?]", cw * ch)
+    local mask = ffi.new("uint8_t[?]", cw * ch)
+    local min_area = math.floor(cw * ch * 0.005)
+    local function fill(sx, sy)
+        local spans, count = {}, 0
+        local stack, n = { sx, sy }, 2
+        while n > 0 do
+            local y, x = stack[n], stack[n - 1]
+            n = n - 2
+            local row = y * cw
+            if visited[row + x] == 0 and cwhite[row + x] == 1 then
+                local l, r = x, x
+                while l > 0 and visited[row + l - 1] == 0 and cwhite[row + l - 1] == 1 do l = l - 1 end
+                while r < cw - 1 and visited[row + r + 1] == 0 and cwhite[row + r + 1] == 1 do r = r + 1 end
+                for i = l, r do visited[row + i] = 1 end
+                count = count + (r - l + 1)
+                spans[#spans + 1] = { y, l, r }
+                for _, yy in ipairs({ y - 1, y + 1 }) do
+                    if yy >= 0 and yy < ch then
+                        local inrun = false
+                        for i = l, r do
+                            local free = visited[yy * cw + i] == 0 and cwhite[yy * cw + i] == 1
+                            if free and not inrun then
+                                n = n + 2
+                                stack[n - 1], stack[n] = i, yy
+                                inrun = true
+                            elseif not free then
+                                inrun = false
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return spans, count
+    end
+    for cy = 0, ch - 1 do
+        for cx = 0, cw - 1 do
+            local i = cy * cw + cx
+            if visited[i] == 0 and cwhite[i] == 1 then
+                local spans, count = fill(cx, cy)
+                if count >= min_area then
+                    for _, sp in ipairs(spans) do
+                        for k = sp[2], sp[3] do mask[sp[1] * cw + k] = 1 end
+                    end
+                end
+            end
+        end
+    end
+
+    -- runs of every row: the cells of the grid, with their ends fitted to the pixels of the row
+    local runs = {}
+    for y = 0, h - 1 do
+        local row = math.floor(y / STEP) * cw
+        local list
+        local cx = 0
+        while cx < cw do
+            if mask[row + cx] ~= 0 then
+                local c1 = cx
+                while c1 + 1 < cw and mask[row + c1 + 1] ~= 0 do c1 = c1 + 1 end
+                local l, r = cx * STEP, math.min(w - 1, (c1 + 1) * STEP - 1)
+                local k = 0
+                if white(l, y) then
+                    while l > 0 and k < STEP + 2 and white(l - 1, y) do l = l - 1; k = k + 1 end
+                else
+                    while l < r and k < STEP + 2 and not white(l, y) do l = l + 1; k = k + 1 end
+                end
+                k = 0
+                if white(r, y) then
+                    while r < w - 1 and k < STEP + 2 and white(r + 1, y) do r = r + 1; k = k + 1 end
+                else
+                    while r > l and k < STEP + 2 and not white(r, y) do r = r - 1; k = k + 1 end
+                end
+                if r >= l then
+                    list = list or {}
+                    list[#list + 1], list[#list + 2] = l, r
+                end
+                cx = c1 + 1
+            else
+                cx = cx + 1
+            end
+        end
+        runs[y] = list
+    end
+    return runs
+end
+
+-- The picture of the frame painted with native blits that skip its empty areas, so what is under the widget (the page)
+-- shows through them. Nothing is converted pixel by pixel: in night mode the picture is painted as it is and the
+-- screen inverts it, like the page and the cover (negative); gray screens get a gray copy of the picture (see
+-- getGenreFrameWidget). The picture belongs to the cache, free() does not free it
+local loadFrameCache, saveFrameCache
+-- The frame already scaled (RGB32, raw) and its empty areas are saved in <data dir>/cache/genreframe, so the next
+-- times (and after a restart) the big picture is not decoded, scaled and analysed again. A file per picture and
+-- screen size; the date and size of the picture are in the name, so changing the picture makes a new one.
+local function frameCachePath(file, w, h)
+    local attr = lfs.attributes(file)
+    if not attr then return nil end
+    local name = file:match("([^/]+)$"):gsub("[^%w]", "_")
+    local dir = DataStorage:getDataDir() .. "/cache/genreframe"
+    return dir, string.format("%s/%s_%d_%d_%dx%d", dir, name, attr.modification or 0, attr.size or 0, w, h)
+end
+
+loadFrameCache = function(file, w, h)
+    local ok, rgb, runs = pcall(function()
+        local _dir, base = frameCachePath(file, w, h)
+        if not base then return nil end
+        local f = io.open(base .. ".runs", "rb")
+        if not f then return nil end
+        local text = f:read("*a")
+        f:close()
+        local chunk = loadstring("return " .. text)
+        local runs = chunk and chunk()
+        if type(runs) ~= "table" then return nil end
+        local raw_f = io.open(base .. ".raw", "rb")
+        if not raw_f then return nil end
+        local raw = raw_f:read("*a")
+        raw_f:close()
+        local bb = Blitbuffer.new(w, h, Blitbuffer.TYPE_BBRGB32)
+        if #raw ~= bb.stride * h then bb:free() return nil end
+        require("ffi").copy(bb.data, raw, #raw)
+        return bb, runs
+    end)
+    if ok and rgb then return rgb, runs end
+    return nil
+end
+
+saveFrameCache = function(file, w, h, rgb, runs)
+    pcall(function()
+        local dir, base = frameCachePath(file, w, h)
+        if not base then return end
+        require("util").makePath(dir)
+        -- the .runs file is written last: it is what says the picture is complete
+        local f = io.open(base .. ".raw", "wb")
+        if not f then return end
+        f:write(require("ffi").string(rgb.data, rgb.stride * h))
+        f:close()
+        local f2 = io.open(base .. ".runs", "wb")
+        if not f2 then return end
+        f2:write(require("dump")(runs))
+        f2:close()
+    end)
+end
+
+local HollowFrame = require("ui/widget/widget"):extend{
+    bb = nil,
+    runs = nil,
+    w = 0,
+    h = 0,
+}
+
+function HollowFrame:getSize()
+    return Geom:new{ w = self.w, h = self.h }
+end
+
+function HollowFrame:paintTo(bb, x, y)
+    self.dimen = Geom:new{ x = x, y = y, w = self.w, h = self.h }
+    local src, runs, w = self.bb, self.runs, self.w
+    local block_from -- first row of the rows without empty areas that wait to be painted together
+    local function flushBlock(upto)
+        if block_from then
+            bb:blitFrom(src, x, y + block_from, 0, block_from, w, upto - block_from)
+            block_from = nil
+        end
+    end
+    for row = 0, self.h - 1 do
+        local list = runs[row]
+        if not list then
+            block_from = block_from or row
+        else
+            flushBlock(row)
+            local pos = 0
+            for i = 1, #list, 2 do
+                local l, r = list[i], list[i + 1]
+                if l > pos then bb:blitFrom(src, x + pos, y + row, pos, row, l - pos, 1) end
+                pos = r + 1
+            end
+            if pos < w then bb:blitFrom(src, x + pos, y + row, pos, row, w - pos, 1) end
+        end
+    end
+    flushBlock(self.h)
+end
+
+function HollowFrame:free() end
+
+function PageTextInfo:freeHollowFrame()
+    local c = rawget(self, "_hollow_frame")
+    if c and c.bb then c.bb:free() end
+    self._hollow_frame = nil
+end
+
+-- The frame of the genre stretched to w x h as a widget, or nil. hollow: the empty middle of the picture is
+-- transparent (what is under the widget shows through it); that picture is kept for the next time
+-- What the cover card needs of the open book, as plain data (it can be saved): so the card can also be built when
+-- no book is open (file manager, sleep screen with the last book read). Saved when the book is closed.
+function PageTextInfo:getCardSnapshot()
+    local candidates = {}
+    if self.getFaceName then
+        local ok_name, name = pcall(self.getFaceName, self)
+        if ok_name and name then candidates[#candidates + 1] = name end
+    end
+    pcall(function()
+        local family = self.ui.document._document:getFontFace()
+        if family then
+            candidates[#candidates + 1] = family:gsub("%s+", "") .. "-Regular"
+            candidates[#candidates + 1] = family
+        end
+    end)
+    -- stable pages when the reader uses them, else screen pages; the percentage always from the screen pages
+    local page, page_count = self.view.state.page, self.ui.document:getPageCount()
+    local page_label, last_label = page, page_count
+    pcall(function()
+        if self.ui.pagemap and self.ui.pagemap:wantsPageLabels() then
+            local cur = self.ui.pagemap:getCurrentPageLabel(true)
+            local last = self.ui.pagemap:getLastPageLabel(true)
+            if cur and last then page_label, last_label = cur, last end
+        end
+    end)
+    local genre = self._genre_cache and self._genre_cache.file == self.ui.document.file and self._genre_cache.genre
+    if genre == nil or genre == false then
+        local ok_g, g = pcall(function() return self.getGenreBook and self:getGenreBook() end)
+        genre = ok_g and g or nil
+    end
+    return {
+        file = self.ui.document.file,
+        genre = type(genre) == "string" and genre or false,
+        fonts = candidates,
+        overlay = self:getOverlayColor(),
+        page_text = string.format("Page %s of %s  ·  %d%% read  ·  %.1f%% today",
+            tostring(page_label), tostring(last_label), math.floor(page / page_count * 100),
+            self:getTodayProgress() * 100),
+    }
+end
+
+function PageTextInfo:saveCardSnapshot()
+    local ok, snap = pcall(self.getCardSnapshot, self)
+    if ok and snap then
+        G_reader_settings:saveSetting("genre_cover_last_card", snap)
+    end
+end
+
+function PageTextInfo:getGenreFrameWidget(w, h, hollow, genre)
+    local time = require("ui/time")
+    local t0 = time.now()
+    local file = self:getGenreFrameFile(genre)
+    if not file then return nil end
+    local t_file = time.to_ms(time.since(t0))
+    local ok, widget = pcall(function()
+        local RenderImage = require("ui/renderimage")
+        local ImageWidget = require("ui/widget/imagewidget")
+        local gray = isGrayscaleScreen()
+        local key = file .. "|" .. w .. "x" .. h .. "|" .. (gray and "g" or "")
+        if hollow then
+            -- rawget: an instance must not use (and later free) the cache that is kept in the class
+            local c = rawget(self, "_hollow_frame")
+            if not (c and c.key == key and c.bb) then
+                self:freeHollowFrame()
+                local rgb, runs = loadFrameCache(file, w, h)
+                if not rgb then
+                    local t1 = time.now()
+                    local bb = RenderImage:renderImageFile(file, false)
+                    if not bb then return nil end
+                    local t_load = time.to_ms(time.since(t1))
+                    t1 = time.now()
+                    local scaled = RenderImage:scaleBlitBuffer(bb, w, h, true)
+                    local t_scale = time.to_ms(time.since(t1))
+                    t1 = time.now()
+                    -- read as RGB32 (native blit), painted from there (or from a gray copy on a screen without color)
+                    rgb = Blitbuffer.new(w, h, Blitbuffer.TYPE_BBRGB32)
+                    rgb:blitFrom(scaled, 0, 0, 0, 0, w, h)
+                    scaled:free()
+                    local t_blit = time.to_ms(time.since(t1))
+                    t1 = time.now()
+                    runs = hollowRuns(rgb)
+                    logger.dbg("pagetextinfo: genre frame times (ms): genre+file", t_file, "load", t_load,
+                        "scale", t_scale, "to RGB32", t_blit, "runs", time.to_ms(time.since(t1)))
+                    saveFrameCache(file, w, h, rgb, runs)
+                else
+                    logger.dbg("pagetextinfo: genre frame from the disk cache (ms)", time.to_ms(time.since(t0)))
+                end
+                local src = rgb
+                if gray then
+                    src = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
+                    src:blitFrom(rgb, 0, 0, 0, 0, w, h)
+                    rgb:free()
+                end
+                c = { key = key, bb = src, runs = runs }
+                self._hollow_frame = c
+            end
+            return HollowFrame:new{ bb = c.bb, runs = c.runs, w = w, h = h }
+        end
+        local bb = RenderImage:renderImageFile(file, false)
+        if not bb then return nil end
+        local scaled = RenderImage:scaleBlitBuffer(bb, w, h, true)
+        return ImageWidget:new{ image = scaled, image_disposable = true }
+    end)
+    if not ok then
+        logger.warn("pagetextinfo: genre frame failed:", widget)
+        return nil
+    end
+    return widget
+end
+
 -- East swipe: the cover of the open book centered, without frame, and under it (not over it) the page, the part of
 -- the book read and the part read today. Size: the "Centered card" one of BookLoadCover Plus
 -- (patches/2-bookloadcover.lua). Any tap, swipe or key closes it.
-function PageTextInfo:showCoverCardPopup()
+-- Builds the cover card: the cover with the page / read / today line under it, inside the picture frame of the genre of
+-- the book when there is one (see getGenreFrameFile). Returns content (a full screen widget), getRefreshDimen (function
+-- giving the region to refresh: the whole screen with a frame, the card alone without it), has_frame, or nil, reason.
+-- opaque: white background behind everything. hollow: the empty middle of the frame is transparent, so the page that is
+-- under it shows through (the sleep screen). Used by the
+-- east swipe (showCoverCardPopup) and by the sleep screen patch (patches/2-genre-cover-sleepscreen.lua)
+function PageTextInfo:buildCoverCardContent(opaque, hollow, snap)
+    -- snap: the card of the last book read, when no book is open (see getCardSnapshot); else the open book
+    local doc = not snap and self.ui and self.ui.document or nil
+    if not snap then
+        if not doc then return nil, "no book open" end
+        snap = self:getCardSnapshot()
+    end
     local ok, cover_bb = pcall(function()
-        return require("apps/filemanager/filemanagerbookinfo"):getCoverImage(self.ui.document)
+        return require("apps/filemanager/filemanagerbookinfo"):getCoverImage(doc, snap.file)
     end)
     if not (ok and cover_bb) then
-        UIManager:show(Notification:new{ text = _("No cover for this book") })
-        return
+        return nil, "no cover"
     end
 
     local ImageWidget = require("ui/widget/imagewidget")
-    local GestureRange = require("ui/gesturerange")
     local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
     local full = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
 
     local percent = tonumber(G_reader_settings:readSetting("bookloadcover_card_size_percent")) or 70
     percent = math.max(30, math.min(95, math.floor(percent))) / 100
+    -- Frame of the genre of the book (settings/custombg): the cover and the box go in the empty middle of it
+    local frame_widget = self:getGenreFrameWidget(screen_w, screen_h, hollow, snap.genre or false)
+    if frame_widget then percent = math.min(percent, 0.62) end
     local cfg = PageTextInfo.banner_cfg
     local line_h = math.floor(screen_h * 0.07) -- height of the text under the cover
     local box_h = line_h + 2 * cfg.line
@@ -6499,34 +6915,9 @@ function PageTextInfo:showCoverCardPopup()
     local img_w, img_h = img.w, img.h
 
     -- same font and color as the banner of the tap in the center
-    local candidates = {}
-    if self.getFaceName then
-        local ok_name, name = pcall(self.getFaceName, self)
-        if ok_name and name then candidates[#candidates + 1] = name end
-    end
-    pcall(function()
-        local family = self.ui.document._document:getFontFace()
-        if family then
-            candidates[#candidates + 1] = family:gsub("%s+", "") .. "-Regular"
-            candidates[#candidates + 1] = family
-        end
-    end)
-    local face_source = { font_candidates = candidates }
-    local color = PageTextInfo.overlayToColor(self:getOverlayColor())
-
-    -- stable pages when the reader uses them, else screen pages; the percentage always from the screen pages
-    local page, page_count = self.view.state.page, self.ui.document:getPageCount()
-    local page_label, last_label = page, page_count
-    pcall(function()
-        if self.ui.pagemap and self.ui.pagemap:wantsPageLabels() then
-            local cur = self.ui.pagemap:getCurrentPageLabel(true)
-            local last = self.ui.pagemap:getLastPageLabel(true)
-            if cur and last then page_label, last_label = cur, last end
-        end
-    end)
-    local page_text = string.format("Page %s of %s  ·  %d%% read  ·  %.1f%% today",
-        tostring(page_label), tostring(last_label), math.floor(page / page_count * 100),
-        self:getTodayProgress() * 100)
+    local face_source = { font_candidates = snap.fonts }
+    local color = PageTextInfo.overlayToColor(snap.overlay)
+    local page_text = snap.page_text
 
     local box_w = img_w - 2 * cfg.line -- inside the border of the box
     local max_text_w = math.floor(box_w * 0.95)
@@ -6583,14 +6974,55 @@ function PageTextInfo:showCoverCardPopup()
     local shown = card
     local ok_core, core = pcall(require, "bookshelf_hero_core")
     if ok_core and core and core.dayModePaint then shown = core.dayModePaint(card) end
+    local content = CenterContainer:new{
+        dimen = full:copy(),
+        shown,
+    }
+    if frame_widget then
+        local frame_shown = frame_widget
+        if not hollow and ok_core and core and core.dayModePaint then
+            local ok_paint, painted = pcall(core.dayModePaint, frame_widget)
+            if ok_paint and painted then frame_shown = painted end
+        end
+        content = OverlapGroup:new{
+            dimen = full:copy(),
+            frame_shown,
+            content,
+        }
+    end
+    if opaque then
+        content = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE,
+            bordersize = 0,
+            margin = 0,
+            padding = 0,
+            content,
+        }
+    end
+    -- evaluated when the refresh happens: card.dimen only exists once the card has been painted
+    local function getRefreshDimen()
+        return frame_widget and full or card.dimen
+    end
+    return content, getRefreshDimen, frame_widget ~= nil
+end
+
+-- East swipe: the cover card over the page. Any tap, swipe or key closes it.
+function PageTextInfo:showCoverCardPopup()
+    -- hollow: with a genre frame its empty middle is transparent, so the page stays visible in it
+    local content, getRefreshDimen = self:buildCoverCardContent(false, true)
+    if not content then
+        UIManager:show(Notification:new{ text = _("No cover for this book") })
+        return
+    end
+    local GestureRange = require("ui/gesturerange")
+    local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
+    local full = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
     local popup = InputContainer:new{
         dimen = full,
-        CenterContainer:new{
-            dimen = full:copy(),
-            shown,
-        },
+        content,
     }
-    -- the cover is a gray image: dithered, and a flashing refresh of the card only, so nothing of the page stays in it
+    -- the cover is a gray image: dithered, and a flashing refresh of the card only (the whole screen when it has a
+    -- frame), so nothing of the page stays in it
     popup.dithered = true
     popup.ges_events = {
         TapClose = { GestureRange:new{ ges = "tap", range = full } },
@@ -6600,14 +7032,14 @@ function PageTextInfo:showCoverCardPopup()
         popup.key_events = { AnyKeyPressed = { { Device.input.group.Any } } }
     end
     local function close()
-        UIManager:close(popup, "flashui", card.dimen)
+        UIManager:close(popup, "flashui", getRefreshDimen())
         return true
     end
     popup.onTapClose = close
     popup.onSwipeClose = close
     popup.onAnyKeyPressed = close
     UIManager:show(popup, function()
-        return "flashui", card.dimen, true
+        return "flashui", getRefreshDimen(), true
     end)
 end
 
@@ -8089,6 +8521,7 @@ end
 -- ============================================================================
 for _, name in ipairs({
     "kobo-style-sleepscreen-banner",
+    "genre_cover_sleepscreen",
     "touchmenu-icon-warmup",
     "bookloadcover-plus",
     "bookshelf-overlay",
@@ -8099,4 +8532,6 @@ for _, name in ipairs({
     if not ok then logger.warn("[pagetextinfo] patch failed:", name, err) end
 end
 
+-- the sleep screen patch (patches/2-genre-cover-sleepscreen.lua) builds the card of the last book from the file manager
+package.loaded["pagetextinfo_class"] = PageTextInfo
 return PageTextInfo

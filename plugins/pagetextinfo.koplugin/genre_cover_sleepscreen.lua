@@ -1,0 +1,262 @@
+--[[ 2-genre-cover-sleepscreen.lua ]]
+-- Sleep screen with the cover card of the open book (the east swipe one: cover, page / read / today line) inside the
+-- picture frame of the main genre of the book (settings/custombg/<genre>.png, see PageTextInfo:getGenreFrameFile in
+-- the pagetextinfo plugin), over the reader as it was: the empty middle of the frame is transparent. The card is built by the plugin (PageTextInfo:buildCoverCardContent), this patch only
+-- puts it on the sleep screen.
+--
+-- - Only when its genre has a frame picture: otherwise the sleep screen is left alone. With a book open it is the book;
+--   in the file manager it is the last book read (its card is saved when the book is closed).
+-- - Only with 'Leave screen as-is' (the sleep screen is built anyway, same trick as 2-kobo-style-sleepscreen.lua, and
+--   its content is the card over the reader). The cover / random image / document cover wallpapers are left alone,
+--   unless the menu option 'also over cover / image wallpapers' is on.
+-- - Menu: Settings > Screen > Sleep screen > Wallpaper > 'Genre frame cover card' (on by default).
+--
+-- Put it in koreader/patches/. It works with or without the Kobo style patch: if both are on, this one wins.
+
+local UIManager = require("ui/uimanager")
+local logger = require("logger")
+local _ = require("gettext")
+
+local SETTING = "genre_cover_sleepscreen"
+
+local SETTING_ALL = "genre_cover_sleepscreen_all_wallpapers"
+
+-- Off (default): only with 'Leave screen as-is', so the cover / random image / document cover wallpapers keep working
+-- as they are. On: the card goes over any wallpaper
+local function isAllWallpapers()
+    return G_reader_settings:isTrue(SETTING_ALL)
+end
+
+local function isOn()
+    local saved = G_reader_settings:readSetting(SETTING)
+    if saved == nil then return true end
+    return saved and true or false
+end
+
+-- Where the card comes from. Book open: the plugin of the reader. Otherwise (file manager): the card saved when the last
+-- book was closed (main.lua of the plugin, PageTextInfo:saveCardSnapshot), if it is the last book of the history.
+-- Returns plugin, snapshot (nil when the book is open); or nil, why (it goes to the log)
+local function getPlugin()
+    local ok, pti, snap = pcall(function()
+        local rui = require("apps/reader/readerui").instance
+        if rui then
+            if not rui.document then return nil, "no document" end
+            local p = rui.pagetextinfo
+            if not p then return nil, "no pagetextinfo plugin in the reader" end
+            if not (p.buildCoverCardContent and p.getGenreFrameFile) then
+                return nil, "main.lua of the plugin is old: no buildCoverCardContent / getGenreFrameFile"
+            end
+            if not p:getGenreFrameFile() then return nil, "no frame picture for the genre of this book" end
+            return p
+        end
+        -- no book open: the last book read
+        local P = package.loaded["pagetextinfo_class"]
+        if not (P and P.buildCoverCardContent and P.getGenreFrameFile) then
+            return nil, "no reader open (and main.lua of the plugin is old or not loaded)"
+        end
+        local saved = G_reader_settings:readSetting("genre_cover_last_card")
+        if type(saved) ~= "table" or not saved.file then return nil, "no reader open and no saved card of a last book" end
+        local last
+        pcall(function()
+            local ReadHistory = require("readhistory")
+            last = ReadHistory.hist and ReadHistory.hist[1] and ReadHistory.hist[1].file
+        end)
+        if last and last ~= saved.file then
+            return nil, "the saved card is not of the last book read"
+        end
+        if not require("libs/libkoreader-lfs").attributes(saved.file, "mode") then
+            return nil, "the file of the last book is gone"
+        end
+        if not P:getGenreFrameFile(saved.genre or false) then return nil, "no frame picture for the genre of the last book" end
+        return P, saved
+    end)
+    if not ok then return nil, tostring(pti) end
+    return pti, snap
+end
+
+--SLEEP SCREEN WIDGET: its content is replaced by the card
+local og_uiMan_show = UIManager.show
+
+function UIManager:show(widget, ...)
+    if not widget or widget.name ~= "ScreenSaver" then
+        return og_uiMan_show(self, widget, ...)
+    end
+    if not isOn() then
+        logger.dbg("[genre-cover-sleepscreen] off in the menu")
+        return og_uiMan_show(self, widget, ...)
+    end
+    -- the type of the sleep screen that is really in use ("disable" = Leave screen as-is)
+    local ss = require("ui/screensaver")
+    local ss_type = ss.screensaver_type or G_reader_settings:readSetting("screensaver_type")
+    -- the sleep icon of custombg (settings/custombg.lua) is a transparent picture that is the "wallpaper" while it is on:
+    -- it counts as Leave screen as-is, so the card wins over it too (it replaces the icon, the banner of the Kobo patch...)
+    local file = ss.image_file
+    local sleep_icon = type(file) == "string" and file:find("/sleep_%d+x%d+_[^/]*_transparent%.png$") ~= nil
+    if ss_type ~= "disable" and not sleep_icon and not isAllWallpapers() then
+        logger.dbg("[genre-cover-sleepscreen] not used: wallpaper type", ss_type, "(only with Leave screen as-is)")
+        return og_uiMan_show(self, widget, ...)
+    end
+    local main_frame, content
+    local ok, err = pcall(function()
+        local pti, snap = getPlugin()
+        if not pti then
+            logger.dbg("[genre-cover-sleepscreen] not used:", snap)
+            return
+        end
+        main_frame = widget[1]
+        if not main_frame then
+            logger.dbg("[genre-cover-sleepscreen] not used: the sleep screen widget has no [1]")
+            return
+        end
+        local reason
+        -- no white background and a frame with a transparent middle: the reader is seen as it was
+        content, reason = pti:buildCoverCardContent(false, true, snap)
+        if not content then
+            logger.dbg("[genre-cover-sleepscreen] not used: no card (" .. tostring(reason) .. ")")
+            return
+        end
+        main_frame[1] = content
+        -- nothing opaque under the card: the page that was on screen stays and is not covered by the wallpaper
+        main_frame.background = nil
+        widget.covers_fullscreen = false
+    end)
+    if not ok then
+        logger.warn("[genre-cover-sleepscreen] could not build the card:", err)
+    end
+    local res = og_uiMan_show(self, widget, ...)
+    -- Another patch (2-kobo-style-sleepscreen.lua) draws its banner inside the call above, over what we put: when it
+    -- ran first it replaces our card. The widget is not painted yet, so the card is put back (it paints after this)
+    if content and main_frame and main_frame[1] ~= content then
+        main_frame[1] = content
+        logger.dbg("[genre-cover-sleepscreen] card put back over another patch")
+    elseif content then
+        logger.dbg("[genre-cover-sleepscreen] card put on the sleep screen")
+    end
+    return res
+end
+
+--LEAVE SCREEN AS-IS: koreader builds no sleep screen widget then, so one is forced (nothing is saved, the values
+-- come back as soon as the widget is built)
+local ok_ss, Screensaver = pcall(require, "ui/screensaver")
+if ok_ss and type(Screensaver) == "table" and Screensaver.show then
+    local og_ss_show = Screensaver.show
+    function Screensaver:show(...)
+        logger.dbg("[genre-cover-sleepscreen] Screensaver:show(), type =", self.screensaver_type)
+        if not isOn() or self.screensaver_type ~= "disable" or not getPlugin() then
+            return og_ss_show(self, ...)
+        end
+        local container_key = "screensaver_message_container"
+        local og_container = G_reader_settings:readSetting(container_key)
+        local force_container = og_container ~= "banner" and og_container ~= "box"
+        if force_container then
+            G_reader_settings:saveSetting(container_key, "banner")
+        end
+        local og_show_message, og_background = self.show_message, self.screensaver_background
+        self.show_message = true
+        self.screensaver_background = "none"
+
+        local ok, err = pcall(og_ss_show, self, ...)
+
+        self.show_message, self.screensaver_background = og_show_message, og_background
+        if force_container then
+            if og_container == nil then
+                G_reader_settings:delSetting(container_key)
+            else
+                G_reader_settings:saveSetting(container_key, og_container)
+            end
+        end
+        if not ok then
+            error(err, 0)
+        end
+    end
+else
+    logger.warn("[genre-cover-sleepscreen] could not hook ui/screensaver:", Screensaver)
+end
+
+--MENU (Settings > Screen > Sleep screen > Wallpaper)
+local function addWallpaperItems(ss_items)
+    if type(ss_items) ~= "table" then return end
+    local wallpaper
+    for _i, item in ipairs(ss_items) do
+        if item.text == _("Wallpaper") then
+            wallpaper = item
+            break
+        end
+    end
+    wallpaper = wallpaper or (ss_items[1] and ss_items[1].sub_item_table and ss_items[1])
+    if not wallpaper or wallpaper.genre_cover_items_added then return end
+    wallpaper.genre_cover_items_added = true
+    -- 'Leave screen as-is' wins over the Kobo banner and the custombg icon while the card is on: it says so
+    local function mark(items, depth)
+        for _i, item in ipairs(items) do
+            if item.text == _("Leave screen as-is") then
+                -- item.text stays as it was (other patches find this item by its text). The Kobo patch gives the item a
+                -- text_func ("Leave screen as-is (Kobo + Custombg)") when its own menu is added, after this one: it is
+                -- caught here (not replaced) and used as the label when the card is off
+                local plain = item.text
+                local other = rawget(item, "text_func")
+                item.text_func = nil
+                local function label()
+                    if isOn() then
+                        -- what is also acting (and is covered by the card): only the ones that are really on
+                        local active = {}
+                        local saved = G_reader_settings:readSetting("kobo_style_sleepscreen")
+                        if saved == nil or saved then active[#active + 1] = "kobo" end
+                        local ok_c, mode = pcall(function()
+                            return require("luasettings"):open(require("datastorage"):getSettingsDir()
+                                .. "/custombg.lua"):readSetting("custombg_sleep_icon_mode")
+                        end)
+                        if ok_c and mode ~= nil and mode ~= "off" then active[#active + 1] = "custombg" end
+                        return plain .. "  →  *GenreCover"
+                            .. (#active > 0 and (" (" .. table.concat(active, "+") .. ")") or "")
+                    end
+                    return other and other() or plain
+                end
+                setmetatable(item, {
+                    __index = function(_t, k)
+                        if k == "text_func" then return label end
+                    end,
+                    __newindex = function(t, k, v)
+                        if k == "text_func" then other = v else rawset(t, k, v) end
+                    end,
+                })
+            elseif depth < 3 and type(item.sub_item_table) == "table" then
+                mark(item.sub_item_table, depth + 1)
+            end
+        end
+    end
+    mark(ss_items, 0)
+    table.insert(wallpaper.sub_item_table, {
+        text = _("Genre frame cover card"),
+        help_text = _("On the sleep screen, show the cover of the open book with its page / read / today line inside the picture frame of its main genre (settings/custombg/<genre>.png). With no book open (file manager) the last book read is used. Only when its genre has a frame."),
+        checked_func = isOn,
+        callback = function()
+            G_reader_settings:saveSetting(SETTING, not isOn())
+        end,
+    })
+    table.insert(wallpaper.sub_item_table, {
+        text = _("Genre frame cover card also over cover / image wallpapers"),
+        help_text = _("Off: the card is only used with 'Leave screen as-is', the other wallpapers (book cover, random image, document cover) stay as they are. On: the card replaces any wallpaper."),
+        checked_func = isAllWallpapers,
+        enabled_func = isOn,
+        callback = function()
+            G_reader_settings:saveSetting(SETTING_ALL, not isAllWallpapers())
+        end,
+    })
+end
+
+local function safely(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        logger.warn("[genre-cover-sleepscreen] could not add the menu item:", err)
+    end
+end
+
+local og_dofile = dofile
+dofile = function(path, ...)
+    local res = og_dofile(path, ...)
+    if type(path) == "string" and path:find("screensaver_menu%.lua$") then
+        safely(addWallpaperItems, res)
+    end
+    return res
+end
