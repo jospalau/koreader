@@ -2037,6 +2037,17 @@ function PageTextInfo:installCoverFramePaint()
             end
         end
     end
+    -- Devices with hardware dithering (Kobo): the dithering is a hint of the refresh, and ReaderView only asks for it
+    -- when the page has images. Ask for it while the cover frame is painted (it is set at the end of paintTo)
+    local orig_paintTo = view.paintTo
+    if orig_paintTo then
+        view.paintTo = function(v, ...)
+            orig_paintTo(v, ...)
+            if pti._cover_framed and Screen.hw_dithering and v.dialog then
+                v.dialog.dithered = true
+            end
+        end
+    end
 end
 
 -- Returns true if something was painted
@@ -2067,7 +2078,13 @@ function PageTextInfo:paintCoverFrame(bb, x, y)
     local function piece(px, py, w, h)
         if w <= 0 or h <= 0 then return end
         -- Night mode: nothing to do, the screen shows its negative, like the text and the custombg pictures
-        bb:blitFrom(img.bb, x + px, y + py, px, py, w, h)
+        -- Devices with software dithering (Kindle PW12): the cover is a gray picture, drawn with the same dithering as
+        -- the images of the book (a plain blit leaves it flat)
+        if Screen.sw_dithering and bb.ditherblitFrom then
+            bb:ditherblitFrom(img.bb, x + px, y + py, px, py, w, h)
+        else
+            bb:blitFrom(img.bb, x + px, y + py, px, py, w, h)
+        end
     end
     piece(0, 0, sw, top)
     piece(0, end_y - bottom, sw, bottom)
