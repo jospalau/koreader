@@ -7068,14 +7068,14 @@ function PageTextInfo:showCoverCardPopup()
         popup.key_events = { AnyKeyPressed = { { Device.input.group.Any } } }
     end
     local function close()
-        UIManager:close(popup, "flashui", getRefreshDimen())
+        UIManager:close(popup, "full", getRefreshDimen())
         return true
     end
     popup.onTapClose = close
     popup.onSwipeClose = close
     popup.onAnyKeyPressed = close
     UIManager:show(popup, function()
-        return "flashui", getRefreshDimen(), true
+        return "full", getRefreshDimen(), true
     end)
 end
 
