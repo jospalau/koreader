@@ -6944,18 +6944,18 @@ function PageTextInfo:buildCoverCardContent(opaque, hollow, snap)
     end
 
     -- Almost white of a gray cover goes to pure white, so the dithering leaves no dots (a stain) on the white parts
-    pcall(function()
-        if cover_bb:getType() ~= Blitbuffer.TYPE_BB8 then return end
-        local WHITE_FROM = 225 -- gray level from which a pixel becomes white (lower: cleaner, less detail)
-        local ptr = require("ffi").cast("uint8_t*", cover_bb.data)
-        local w, h, stride = cover_bb:getWidth(), cover_bb:getHeight(), cover_bb.stride
-        for y = 0, h - 1 do
-            local row = y * stride
-            for x = 0, w - 1 do
-                if ptr[row + x] >= WHITE_FROM then ptr[row + x] = 255 end
-            end
-        end
-    end)
+    -- pcall(function()
+    --     if cover_bb:getType() ~= Blitbuffer.TYPE_BB8 then return end
+    --     local WHITE_FROM = 225 -- gray level from which a pixel becomes white (lower: cleaner, less detail)
+    --     local ptr = require("ffi").cast("uint8_t*", cover_bb.data)
+    --     local w, h, stride = cover_bb:getWidth(), cover_bb:getHeight(), cover_bb.stride
+    --     for y = 0, h - 1 do
+    --         local row = y * stride
+    --         for x = 0, w - 1 do
+    --             if ptr[row + x] >= WHITE_FROM then ptr[row + x] = 255 end
+    --         end
+    --     end
+    -- end)
 
     local ImageWidget = require("ui/widget/imagewidget")
     local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
@@ -7098,8 +7098,11 @@ function PageTextInfo:showCoverCardPopup()
     if Device:hasKeys() then
         popup.key_events = { AnyKeyPressed = { { Device.input.group.Any } } }
     end
+    -- We pass "full" on closing to prevent ghosting if the image is dithered, it is not disturbing
+    -- To avoid ghosting we can also uncomment the piece of code in buildCoverCardContent() function
+    -- which changes some grays to white
     local function close()
-        UIManager:close(popup, "flashui", getRefreshDimen())
+        UIManager:close(popup, "full", getRefreshDimen())
         return true
     end
     popup.onTapClose = close
