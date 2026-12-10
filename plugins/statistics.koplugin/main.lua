@@ -78,6 +78,7 @@ local ReaderStatistics = Widget:extend{
     preserved_start_current_period = nil,
     preserved_initial_read_today = nil,
     preserved_total_read_time = nil,
+    preserved_page_ts = nil, -- when the page on screen was opened, so a reload does not lose the time already spent on it
     preserved_session_start_ref = nil,
     preserved_ref_mode = nil,
     preserved_session_start_pct = nil,
@@ -244,8 +245,15 @@ function ReaderStatistics:init()
         ReaderStatistics.preserve = nil
     end
     if reloading then
-        self._skip_first_turn = true
+        if ReaderStatistics.preserved_page_ts then
+            -- The page on screen keeps the moment it was opened before the reload: it counts as one page read
+            -- (see onPageUpdate), and the live wpm counts it from then
+            self._reload_page_ts = ReaderStatistics.preserved_page_ts
+        else
+            self._skip_first_turn = true
+        end
     end
+    ReaderStatistics.preserved_page_ts = nil
     if ReaderStatistics.preserved_start_current_period then
         self.start_current_period = ReaderStatistics.preserved_start_current_period
         ReaderStatistics.preserved_start_current_period = nil
@@ -313,6 +321,12 @@ function ReaderStatistics:init()
             self._session_start_pct = nil
             self._pending_start_pct = nil
             self._ref_mode = nil
+            -- Session not valid yet (less than min pages / min time): the reload starts a new session from scratch
+            -- (wpm back to 0). The page on screen counts in it from the reload moment, not from its old timestamp
+            if reloading then
+                self._reload_page_ts = nil
+                self._skip_first_turn = nil
+            end
             local res = nil
             local nbwords = select(2, self.ui.view:getCurrentPageLineWordCounts())
             self._last_nbwords = nbwords
@@ -436,6 +450,14 @@ function ReaderStatistics:onPreserveCurrentSession()
     ReaderStatistics.preserved_total_words = self._total_words
     ReaderStatistics.preserved_initial_read_today = self._initial_read_today
     ReaderStatistics.preserved_total_read_time = self._total_read_time
+    ReaderStatistics.preserved_page_ts = nil
+    pcall(function()
+        local page_data = self.page_stat and self.page_stat[self.curr_page]
+        local tuple = page_data and page_data[#page_data]
+        if tuple and tuple[1] and not self._reading_paused_ts then
+            ReaderStatistics.preserved_page_ts = tuple[1]
+        end
+    end)
     ReaderStatistics.preserved_session_start_ref = self._session_start_ref
     ReaderStatistics.preserved_ref_mode = self._ref_mode
     ReaderStatistics.preserved_session_start_pct = self._session_start_pct
@@ -3521,7 +3543,14 @@ function ReaderStatistics:onPageUpdate(pageno)
         --     end
         -- end
         logger.dbg("ReaderStatistics: No timestamp for previous page", self.curr_page)
-        self.page_stat[pageno] = { { now_ts, 0 } }
+        -- After a reload (font, margins...) the page on screen was opened before it: keep that moment
+        local page_ts = now_ts
+        local reload_ts = self._reload_page_ts
+        self._reload_page_ts = nil
+        if reload_ts and reload_ts <= now_ts and now_ts - reload_ts <= self.settings.max_sec then
+            page_ts = reload_ts
+        end
+        self.page_stat[pageno] = { { page_ts, 0 } }
         self.curr_page = pageno
         return
     end
