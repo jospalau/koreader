@@ -6480,6 +6480,15 @@ PageTextInfo.genre_frame_aliases = {
 }
 
 function PageTextInfo:getGenreFrameFile(genre)
+    -- a fixed frame chosen in the menu (Sleep screen > Wallpaper > Genre frame): the genre of the book is not used
+    local fixed = G_reader_settings:readSetting("genre_cover_fixed_frame")
+    if type(fixed) == "string" and fixed ~= "" then
+        local path = DataStorage:getSettingsDir() .. "/custombg/" .. fixed
+        if lfs.attributes(path, "mode") == "file" then
+            return path
+        end
+        -- the picture is gone: back to the genre of the book
+    end
     -- genre given: the book is not open (file manager), it comes from the saved card (getCardSnapshot)
     if genre == false then return nil end
     if genre == nil then
@@ -6844,6 +6853,10 @@ function PageTextInfo:getGenreFrameWidget(w, h, hollow, genre)
             local c = rawget(self, "_hollow_frame")
             if not (c and c.key == key and c.bb) then
                 self:freeHollowFrame()
+                -- DEBUG (remove): blocks 10 s right where the frame picture is taken, to see what waits for it
+                -- logger.warn("pagetextinfo: genre frame DEBUG sleep 10 s START", debug.traceback("", 2))
+                -- require("ffi/util").sleep(10)
+                -- logger.warn("pagetextinfo: genre frame DEBUG sleep END")
                 local rgb, runs = loadFrameCache(file, w, h)
                 if not rgb then
                     local t1 = time.now()

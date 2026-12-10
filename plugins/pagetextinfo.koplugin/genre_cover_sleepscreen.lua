@@ -7,8 +7,8 @@
 -- - Only when its genre has a frame picture: otherwise the sleep screen is left alone. With a book open it is the book;
 --   in the file manager it is the last book read (its card is saved when the book is closed).
 -- - Only with 'Leave screen as-is' (the sleep screen is built anyway, same trick as 2-kobo-style-sleepscreen.lua, and
---   its content is the card over the reader). The cover / random image / document cover wallpapers are left alone,
---   unless the menu option 'also over cover / image wallpapers' is on.
+--   its content is the card over the reader). The cover / random image / document cover wallpapers are left alone.
+-- - Frame: the one of the main genre of the book, or a fixed picture of settings/custombg chosen in the menu.
 -- - Menu: Settings > Screen > Sleep screen > Wallpaper > 'Genre frame cover card' (on by default).
 --
 -- Put it in koreader/patches/. It works with or without the Kobo style patch: if both are on, this one wins.
@@ -19,12 +19,30 @@ local _ = require("gettext")
 
 local SETTING = "genre_cover_sleepscreen"
 
-local SETTING_ALL = "genre_cover_sleepscreen_all_wallpapers"
+-- picture (file name in settings/custombg) used as frame for every book, instead of the one of its genre. nil = the genre
+local FIXED = "genre_cover_fixed_frame"
 
--- Off (default): only with 'Leave screen as-is', so the cover / random image / document cover wallpapers keep working
--- as they are. On: the card goes over any wallpaper
-local function isAllWallpapers()
-    return G_reader_settings:isTrue(SETTING_ALL)
+local function getFixedFrame()
+    local f = G_reader_settings:readSetting(FIXED)
+    return type(f) == "string" and f ~= "" and f or nil
+end
+
+-- the pictures of settings/custombg that can be a frame
+local function listFrames()
+    local lfs = require("libs/libkoreader-lfs")
+    local dir = require("datastorage"):getSettingsDir() .. "/custombg"
+    local names = {}
+    pcall(function()
+        for name in lfs.dir(dir) do
+            local ext = name:match("%.(%w+)$")
+            ext = ext and ext:lower()
+            if (ext == "png" or ext == "jpg" or ext == "jpeg") and lfs.attributes(dir .. "/" .. name, "mode") == "file" then
+                names[#names + 1] = name
+            end
+        end
+    end)
+    table.sort(names, function(a, b) return a:lower() < b:lower() end)
+    return names
 end
 
 local function isOn()
@@ -92,7 +110,7 @@ function UIManager:show(widget, ...)
     -- it counts as Leave screen as-is, so the card wins over it too (it replaces the icon, the banner of the Kobo patch...)
     local file = ss.image_file
     local sleep_icon = type(file) == "string" and file:find("/sleep_%d+x%d+_[^/]*_transparent%.png$") ~= nil
-    if ss_type ~= "disable" and not sleep_icon and not isAllWallpapers() then
+    if ss_type ~= "disable" and not sleep_icon then
         logger.dbg("[genre-cover-sleepscreen] not used: wallpaper type", ss_type, "(only with Leave screen as-is)")
         return og_uiMan_show(self, widget, ...)
     end
@@ -227,20 +245,38 @@ local function addWallpaperItems(ss_items)
     end
     mark(ss_items, 0)
     table.insert(wallpaper.sub_item_table, {
-        text = _("Genre frame cover card"),
-        help_text = _("On the sleep screen, show the cover of the open book with its page / read / today line inside the picture frame of its main genre (settings/custombg/<genre>.png). With no book open (file manager) the last book read is used. Only when its genre has a frame."),
+        text = _("Genre frame cover card (Leave screen as-is)"),
+        help_text = _("On the sleep screen, show the cover of the book with its page / read / today line inside a picture frame (settings/custombg), over the page. Only with 'Leave screen as-is'. It takes priority over the Kobo style sleep screen and the custombg plugin background sleep icon. With no book open (file manager) the last book read is used."),
         checked_func = isOn,
         callback = function()
             G_reader_settings:saveSetting(SETTING, not isOn())
         end,
     })
     table.insert(wallpaper.sub_item_table, {
-        text = _("Genre frame cover card also over cover / image wallpapers"),
-        help_text = _("Off: the card is only used with 'Leave screen as-is', the other wallpapers (book cover, random image, document cover) stay as they are. On: the card replaces any wallpaper."),
-        checked_func = isAllWallpapers,
+        text_func = function()
+            local fixed = getFixedFrame()
+            return _("Genre frame: ") .. (fixed and fixed:gsub("%.%w+$", "") or _("main genre of the book"))
+        end,
+        help_text = _("Which picture of settings/custombg is the frame: the one that matches the main genre of the book, or a fixed one for every book (the genre is then not used). Also used by the east swipe."),
         enabled_func = isOn,
-        callback = function()
-            G_reader_settings:saveSetting(SETTING_ALL, not isAllWallpapers())
+        sub_item_table_func = function()
+            local items = {
+                {
+                    text = _("Main genre of the book"),
+                    radio = true,
+                    checked_func = function() return getFixedFrame() == nil end,
+                    callback = function() G_reader_settings:delSetting(FIXED) end,
+                },
+            }
+            for _i, name in ipairs(listFrames()) do
+                items[#items + 1] = {
+                    text = (name:gsub("%.%w+$", "")),
+                    radio = true,
+                    checked_func = function() return getFixedFrame() == name end,
+                    callback = function() G_reader_settings:saveSetting(FIXED, name) end,
+                }
+            end
+            return items
         end,
     })
 end

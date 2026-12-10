@@ -898,8 +898,8 @@ local function addWallpaperItems(ss_items)
 		wp_items[#wp_items].separator = true
 	end
 	table.insert(wp_items, {
-		text = _("Kobo style sleep screen"),
-		help_text = _("Draw the Kobo style banner on top of the sleep screen wallpaper, whether or not the sleep screen message is enabled."),
+		text = _("Kobo style sleep screen (Leave screen as-is, cover, images)"),
+		help_text = _("Draw the Kobo style banner on top of the sleep screen wallpaper, whether or not the sleep screen message is enabled. It acts with: Leave screen as-is, Show book cover, Show custom image or cover, Show random image from folder, and the custombg plugin background sleep icon (the banner goes under the icon). It does not act with reading progress or book status."),
 		checked_func = isKoboStyleOn,
 		callback = function()
 			G_reader_settings:saveSetting("kobo_style_sleepscreen", not isKoboStyleOn())
