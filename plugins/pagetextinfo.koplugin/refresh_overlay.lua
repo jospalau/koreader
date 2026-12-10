@@ -55,7 +55,7 @@ local Screen = Device.screen
 
 local FACE_NAME = "infont"
 local FONT_SIZE = 9
-local STACK_FRAMES = 3           -- callers shown under each SET (0 = only the first)
+local STACK_FRAMES = 4           -- callers shown under each SET (0 = only the first); uimanager.lua frames not counted
 local N_LINES = 12               -- visible text lines (fixed height)
 local MAX_LINES = 500            -- events kept in memory (how far back you can scroll)
 local REDRAW_SECS = 1            -- the box is redrawn at most once per this many seconds
@@ -85,8 +85,22 @@ local function regionText(r)
     return string.format("%d,%d %dx%d", r.x or 0, r.y or 0, r.w or 0, r.h or 0)
 end
 
+-- "file.lua:line". For a plugin, the plugin name goes first ("bookends:main.lua:1166"), because
+-- every plugin has a main.lua and the bare file name says nothing. If the stack info carries
+-- the function name (getinfo "n"), it is added at the end.
 local function frameText(fi)
-    return (fi.short_src:match("[^/]+$") or fi.short_src) .. ":" .. tostring(fi.currentline or "?")
+    local src = fi.short_src
+    local file = src:match("[^/]+$") or src
+    local plugin = src:match("([^/]+)%.koplugin/")
+    local text = (plugin and (plugin .. ":") or "") .. file .. ":" .. tostring(fi.currentline or "?")
+    if fi.name and fi.name ~= "" then text = text .. " " .. fi.name .. "()" end
+    return text
+end
+
+-- Frames of the UIManager main loop (scheduler, event dispatch): they only say "it ran from the
+-- loop", so they are left out of the extra lines to leave room for the callers that matter.
+local function isLoopFrame(fi)
+    return (fi.short_src:match("[^/]+$") or fi.short_src) == "uimanager.lua"
 end
 
 -- info is the call stack (array of getinfo tables, caller first). C frames carry no
@@ -109,8 +123,12 @@ end
 -- Extra lines with the next callers after the first Lua frame
 local function stackLines(info)
     local out, fr = {}, luaFrames(info)
-    for i = 2, math.min(#fr, 1 + STACK_FRAMES) do
-        out[#out + 1] = "      < " .. frameText(fr[i])
+    if STACK_FRAMES <= 0 then return out end
+    for i = 2, #fr do
+        if not isLoopFrame(fr[i]) then
+            out[#out + 1] = "      < " .. frameText(fr[i])
+            if #out >= STACK_FRAMES then break end
+        end
     end
     return out
 end
