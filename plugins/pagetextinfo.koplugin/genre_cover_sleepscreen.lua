@@ -130,9 +130,10 @@ function UIManager:show(widget, ...)
         dbg("[genre-cover-sleepscreen] not used: wallpaper type", ss_type, "(only with Leave screen as-is)")
         return og_uiMan_show(self, widget, ...)
     end
-    local main_frame, content
+    local main_frame, content, card_pti
     local ok, err = pcall(function()
         local pti, snap = getPlugin()
+        card_pti = pti
         if not pti then
             dbg("[genre-cover-sleepscreen] not used:", snap)
             return
@@ -168,6 +169,10 @@ function UIManager:show(widget, ...)
         logger.warn("[genre-cover-sleepscreen] could not build the card:", err)
     end
     local res = og_uiMan_show(self, widget, ...)
+    -- the dogear and the marks of the corner of the page (it is seen through the card) are not painted while the card is on
+    if content and card_pti and card_pti.setCardWidget then
+        pcall(card_pti.setCardWidget, card_pti, widget)
+    end
     -- Another patch (2-kobo-style-sleepscreen.lua) draws its banner inside the call above, over what we put: when it
     -- ran first it replaces our card. The widget is not painted yet, so the card is put back (it paints after this)
     if content and main_frame and main_frame[1] ~= content then

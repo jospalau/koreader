@@ -2014,6 +2014,26 @@ function PageTextInfo:syncCoverFrameRefresh()
     if not ok then logger.warn("pagetextinfo: cover frame refresh setup failed:", err) end
 end
 
+-- The cover card (east swipe, sleep screen) leaves the page visible through the empty middle of its frame; the dogear and
+-- the marks of the corner (and the white halo around them) belong to that page and showed next to the card. While the
+-- widget of the card is on screen they are not painted. The widget is looked for in the stack of UIManager, so nothing has
+-- to be undone when it closes (any way of closing it)
+function PageTextInfo:isCardShowing()
+    local w = self._card_widget
+    if not w then return false end
+    for _i, entry in ipairs(UIManager._window_stack or {}) do
+        if entry.widget == w then return true end
+    end
+    self._card_widget = nil
+    return false
+end
+
+-- widget: the popup / sleep screen widget that shows the card. The page is painted again (without the marks)
+function PageTextInfo:setCardWidget(widget)
+    self._card_widget = widget
+    if self.ui then pcall(UIManager.setDirty, UIManager, self.ui) end
+end
+
 -- The frame is painted as part of the page, like a background: right after the text of the page is drawn and before
 -- everything else (highlights, dogear, footer, top bar marks). Wrapped on this ReaderView instance only
 function PageTextInfo:installCoverFramePaint()
@@ -2042,7 +2062,11 @@ function PageTextInfo:installCoverFramePaint()
     local orig_paintTo = view.paintTo
     if orig_paintTo then
         view.paintTo = function(v, ...)
+            -- the dogear is not painted while the cover card is on screen (see isCardShowing)
+            local hide_dogear = v.dogear_visible and pti:isCardShowing()
+            if hide_dogear then v.dogear_visible = false end
             orig_paintTo(v, ...)
+            if hide_dogear then v.dogear_visible = true end
             if pti._cover_framed and Screen.hw_dithering and v.dialog then
                 v.dialog.dithered = true
             end
@@ -2176,6 +2200,7 @@ function PageTextInfo:installTopBarHiddenPaint()
     -- In the hidden mode only the corner mark is painted (striped triangle: vocabulary highlight, solid triangle:
     -- double tap off, nothing: normal), at the same place as the first block of TopBar:paintToDisabled.
     local function paintCornerMark(tb, bb, x, y)
+        if pti:isCardShowing() then return end -- nothing in the corner next to the cover card
         local framed = pti._cover_framed -- set when the page was drawn (installCoverFramePaint)
         if framed then pti:paintIndicatorHalo(tb, bb, x, y) end
         local c = tb.ignore_corners_widget_container
@@ -7237,6 +7262,8 @@ function PageTextInfo:showCoverCardPopup()
     UIManager:show(popup, function()
         return "flashui", getRefreshDimen(), true
     end)
+    -- the page below is painted again without the dogear and the corner marks
+    self:setCardWidget(popup)
 end
 
 -- ===== Función principal =====
