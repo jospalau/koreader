@@ -470,7 +470,7 @@ end
 -- If an image has too much content (a real full-page picture) the classic full-page background is used for it.
 -- ======================================================================
 local ffi = require("ffi")
-local OVERLAY_BLEND_KEY = "custombg_overlay_blend"   -- "multiply" (default: the text stays visible over the pieces) or "cover" (as before: the pieces cover the text)
+local OVERLAY_BLEND_KEY = "custombg_overlay_blend"   -- "cover" (default: the pieces are opaque and cover the text, fast) or "multiply" (the text stays visible over the pieces, slow)
 local OVERLAY_KEY = "custombg_overlay"       -- true = pieces mode, default OFF (classic full-page background)
 local OVERLAY_MAX_AREA = 0.45                -- more than this fraction of the screen covered by pieces -> classic background
 local OVERLAY_MAX_AREA_FRAME = 0.65          -- same limit when the image is a frame (empty centre found): a frame covers a lot of the screen but the page stays free inside
@@ -784,7 +784,7 @@ function CustomBg:_setOverlay(source_path)
     -- The pieces are painted AFTER the page, so they must not cover the text. Turn each one into a "multiply" layer:
     -- colour 0 with alpha = 255 - gray, painted with a premultiplied-alpha blit: result = page * gray / 255.
     -- White paper takes the gray of the picture, black text stays black (anti-aliased text only gets slightly darker).
-    local multiply = CFG:readSetting(OVERLAY_BLEND_KEY) ~= "cover"
+    local multiply = CFG:readSetting(OVERLAY_BLEND_KEY) == "multiply"
     self._overlay_multiply = multiply
     self._overlay_color = overlayIsColor()
     -- A "-night" image is made as the picture to be SHOWN at night (already negative): it is painted as it is, not negated again
@@ -4825,19 +4825,19 @@ function CustomBg:addToMainMenu(menu_items)
                     table.insert(sub, {
                         text_func = function()
                             return _("Pieces over the text") .. ": " ..
-                                (CFG:readSetting(OVERLAY_BLEND_KEY) == "cover" and _("cover it (as before)") or _("text stays visible (now)"))
+                                (CFG:readSetting(OVERLAY_BLEND_KEY) == "multiply" and _("text stays visible (slow)") or _("cover it"))
                         end,
                         help_text = _(
                             "Only for \"Draw as pieces\".\n\n" ..
-                            "Text stays visible (now, default): the pieces are blended with the page like a transparent layer " ..
+                            "Text stays visible (slow): the pieces are blended with the page like a transparent layer " ..
                             "(multiply). White paper takes the gray of the picture and the text stays black on top of it, so the " ..
                             "picture may overlap the text.\n\n" ..
-                            "Cover it (as before): the pieces are opaque and are painted over the text. Only white parts of the " ..
+                            "Cover it (default, fast): the pieces are opaque and are painted over the text. Only white parts of the " ..
                             "image let the text through, so the picture has to stay inside the page margin."),
                         enabled_func = function() return isOverlayMode() end,
                         keep_menu_open = true,
                         callback = function(touchmenu_instance)
-                            CFG:saveSetting(OVERLAY_BLEND_KEY, CFG:readSetting(OVERLAY_BLEND_KEY) == "cover" and "multiply" or "cover")
+                            CFG:saveSetting(OVERLAY_BLEND_KEY, CFG:readSetting(OVERLAY_BLEND_KEY) == "multiply" and "cover" or "multiply")
                             self:_invalidateBgDedup()
                             self:loadBackgroundByName(nil, true)
                             if touchmenu_instance then touchmenu_instance:updateItems() end
