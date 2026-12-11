@@ -6825,8 +6825,11 @@ local CoverBandFrame = require("ui/widget/widget"):extend{
     bb = nil,
     w = 0,
     h = 0,
-    band_w = 0, -- thickness of the left and right bands (what is left around the card)
-    band_h = 0, -- thickness of the top and bottom bands
+    -- the hole in the middle, where the card goes (set by buildCoverCardContent once the size of the card is known)
+    hole_x = 0,
+    hole_y = 0,
+    hole_w = 0,
+    hole_h = 0,
 }
 
 function CoverBandFrame:getSize()
@@ -6835,7 +6838,8 @@ end
 
 function CoverBandFrame:paintTo(bb, x, y)
     self.dimen = Geom:new{ x = x, y = y, w = self.w, h = self.h }
-    local src, bw, bh = self.bb, self.band_w, self.band_h
+    local src = self.bb
+    local hx, hy, hw, hh = self.hole_x, self.hole_y, self.hole_w, self.hole_h
     local function piece(px, py, w, h)
         if w <= 0 or h <= 0 then return end
         if Screen.sw_dithering and bb.ditherblitFrom then
@@ -6844,10 +6848,11 @@ function CoverBandFrame:paintTo(bb, x, y)
             bb:blitFrom(src, x + px, y + py, px, py, w, h)
         end
     end
-    piece(0, 0, self.w, bh)
-    piece(0, self.h - bh, self.w, bh)
-    piece(0, bh, bw, self.h - 2 * bh)
-    piece(self.w - bw, bh, bw, self.h - 2 * bh)
+    -- the four pieces end exactly where the hole begins and begin exactly where it ends (even when the sizes are odd)
+    piece(0, 0, self.w, hy)
+    piece(0, hy + hh, self.w, self.h - hy - hh)
+    piece(0, hy, hx, hh)
+    piece(hx + hw, hy, self.w - hx - hw, hh)
 end
 
 function CoverBandFrame:free() end
@@ -6885,7 +6890,7 @@ function PageTextInfo:getCoverBandFrameWidget(cover_bb, file, w, h)
             bb = c.bb,
             w = w,
             h = h,
-            -- band_w / band_h: set by buildCoverCardContent when the size of the card is known
+            -- hole_x / hole_y / hole_w / hole_h: set by buildCoverCardContent when the size of the card is known
         }
     end)
     if not ok then
@@ -7141,8 +7146,19 @@ function PageTextInfo:buildCoverCardContent(opaque, hollow, snap, cover_as_frame
     if band_frame then
         local cs = card:getSize()
         local pad = Screen:scaleBySize(self.cover_band_pad)
-        frame_widget.band_w = math.max(0, math.floor((screen_w - cs.w) / 2) - pad)
-        frame_widget.band_h = math.max(0, math.floor((screen_h - cs.h) / 2) - pad)
+        -- CenterContainer puts the card at floor((screen - card) / 2): the hole starts at the same place, and ends where the
+        -- card ends (the right / bottom band is one pixel wider when the difference is odd, no white line is left there)
+        local x0 = math.max(0, math.floor((screen_w - cs.w) / 2) - pad)
+        local y0 = math.max(0, math.floor((screen_h - cs.h) / 2) - pad)
+        local w0 = math.min(screen_w - x0, cs.w + 2 * pad)
+        local h0 = math.min(screen_h - y0, cs.h + 2 * pad)
+        -- Without a gap, the frame is painted 2 pixels under the edges of the card (the card is opaque and is painted
+        -- after it): what the card reports and what it really paints can differ by a pixel, which left a white line
+        local ov = pad == 0 and 2 or 0
+        frame_widget.hole_x = x0 + ov
+        frame_widget.hole_y = y0 + ov
+        frame_widget.hole_w = math.max(0, w0 - 2 * ov)
+        frame_widget.hole_h = math.max(0, h0 - 2 * ov)
     end
     -- Night mode (negative, like the page) and black and white (gray when color rendering is off): see
     -- bookshelf_hero_core.dayModePaint. card itself stays the container that keeps the dimen for the refresh.
