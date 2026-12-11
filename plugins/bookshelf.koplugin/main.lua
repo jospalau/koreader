@@ -2625,6 +2625,11 @@ function Bookshelf:onShowingReader()
     if _live_widget then
         _live_widget._tree_fresh = nil
         _live_widget.dithered = nil
+        -- Leaving the shelf for a book: its place is written now, a natural
+        -- boundary, not by the nav timer, which would fire in the book.
+        if _live_widget._flushNavStateNow then
+            pcall(_live_widget._flushNavStateNow, _live_widget)
+        end
     end
     if _live_widget and UIManager:isWidgetShown(_live_widget) then
         _live_widget._suppress_transition_paint = true
@@ -3812,6 +3817,12 @@ function Bookshelf:onBookMetadataChanged(prop_updated)
         UIManager:nextTick(function()
             self._metadata_rebuild_pending = false
             if _live_widget and self:_isShowing() and _live_widget._rebuild then
+                -- Shown but under another window (a book, a browser): no
+                -- refresh through it (BookshelfWidget:_holdBackgroundUpdate).
+                if _live_widget._holdBackgroundUpdate
+                        and _live_widget:_holdBackgroundUpdate() then
+                    return
+                end
                 _live_widget:_rebuild()
                 UIManager:setDirty(_live_widget, "ui")
             end

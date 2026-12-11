@@ -111,9 +111,55 @@ local POSITION_KEYS = {
     drill_path = true, orn_resume = true, home_expanded = true,
 }
 local _pos
+-- What position.lua holds on disk: its keys as last read or written. A flush
+-- with nothing different from it is skipped: paging there and back between
+-- two saves, or a full flush after no paging, rewrote the file unchanged.
+local _pos_written
+local function _copy(v)
+    if type(v) ~= "table" then return v end
+    local t = {}
+    for k, x in pairs(v) do t[k] = _copy(x) end
+    return t
+end
+local function _same(a, b)
+    if a == b then return true end
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for k, x in pairs(a) do if not _same(x, b[k]) then return false end end
+    for k in pairs(b) do if a[k] == nil then return false end end
+    return true
+end
+local function _posNow()
+    local t = {}
+    for k in pairs(POSITION_KEYS) do t[k] = _copy(_pos.read(k)) end
+    return t
+end
 local function pos()
-    _pos = _pos or require("lib/bookshelf_file_store").new(Paths.settingsFile("position.lua"))
+    if not _pos then
+        _pos = require("lib/bookshelf_file_store").new(Paths.settingsFile("position.lua"))
+        _pos_written = _posNow()
+    end
     return _pos
+end
+-- _written(path) -> true when the file at path is a whole settings file.
+-- LuaSettings:flush reports nothing (a full disk is logged, not raised), and
+-- the file it writes always ends in the table's closing "}\n", which no
+-- nested table is followed by: its last two bytes say the write finished.
+local function _written(path)
+    local f = path and io.open(path, "rb")
+    if not f then return false end
+    local ok = f:seek("end", -2) and f:read(2) == "}\n"
+    f:close()
+    return ok and true or false
+end
+-- _flushPos(): the place's file, written only when it holds something new.
+-- Recorded as written only when the write finished, so a failed one is
+-- tried again at the next flush rather than skipped as unchanged.
+local function _flushPos()
+    if not _pos then return end
+    local now = _posNow()
+    if _same(now, _pos_written) then return end
+    _pos.flush()
+    if _written(_pos.path()) then _pos_written = now end
 end
 -- Device-local layout. How many rows and columns fit, and how many rows the top
 -- panel has taken, depend on THIS screen: a phone and an e-reader want different
@@ -143,15 +189,26 @@ local function _dropOldPlace(s, key)
     end
 end
 
+-- Where each key lives depends on its name alone, so it is worked out once
+-- per key: every read asks (some 1,200-1,500 a page turn on the rig with a
+-- PW5's settings), and the name test made a new string each time.
+local SUB_STORES = { pos = pos, loc = loc, od = od, mm = mm, hc = hc, opds = opds }
+local _route = {}       -- key -> a SUB_STORES name, or false (the main file)
 local function subStoreFor(key)
     if type(key) ~= "string" then return nil end
-    if POSITION_KEYS[key] then return pos() end
-    if LOCAL_KEYS[key] then return loc() end
-    if key == "ornament_decks" then return od() end
-    if key:sub(1, 12) == "micromodule_" then return mm() end
-    if key == "hardcover_links" then return hc() end
-    if key == "opds_cache" then return opds() end
-    return nil
+    local r = _route[key]
+    if r == nil then
+        if POSITION_KEYS[key] then r = "pos"
+        elseif LOCAL_KEYS[key] then r = "loc"
+        elseif key == "ornament_decks" then r = "od"
+        elseif key:sub(1, 12) == "micromodule_" then r = "mm"
+        elseif key == "hardcover_links" then r = "hc"
+        elseif key == "opds_cache" then r = "opds"
+        else r = false end
+        _route[key] = r
+    end
+    if not r then return nil end
+    return SUB_STORES[r]()
 end
 
 function Store.wasPresent() return _file_present_at_load end
@@ -315,6 +372,9 @@ function Store.save(key, value)
     local s = _open()
     local sub = subStoreFor(key)
     if sub then _dropOldPlace(s, key) end
+    if sub ~= nil and sub == _pos then
+        sub.saveDeferred(key, value); _flushPos(); _generation = _generation + 1; return
+    end
     if sub then sub.save(key, value); _generation = _generation + 1; return end
     s:saveSetting(key, value)
     _main_pending = false   -- flushed just below, with anything deferred
@@ -416,6 +476,9 @@ function Store.delete(key)
     local s = _open()
     local sub = subStoreFor(key)
     if sub then _dropOldPlace(s, key) end
+    if sub ~= nil and sub == _pos then
+        sub.saveDeferred(key, nil); _flushPos(); _generation = _generation + 1; return
+    end
     if sub then sub.delete(key); _generation = _generation + 1; return end
     s:delSetting(key)
     s:flush()
@@ -425,7 +488,7 @@ end
 function Store.flush()
     if _settings then _settings:flush() end
     _main_pending = false
-    if _pos then _pos.flush() end
+    _flushPos()
     if _loc then _loc.flush() end
 end
 
@@ -433,7 +496,7 @@ end
 -- and the main file only when a deferred main key is waiting. The shelf's
 -- paging save (a pinch's columns ride it too).
 function Store.flushPending()
-    if _pos then _pos.flush() end
+    _flushPos()
     if _loc then _loc.flush() end
     if _main_pending and _settings then
         _settings:flush()

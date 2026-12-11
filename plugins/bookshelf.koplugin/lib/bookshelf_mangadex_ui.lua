@@ -1056,7 +1056,7 @@ function M.downloadAndOpen(book, open)
             on_progress = function(fraction)
                 if state.foreground then pcall(function() bar:reportProgress(math.floor((fraction or 0) * 100)) end) end
             end,
-            on_done = function(path, err)
+            on_done = function(path, err, detail)
                 if not state.foreground then
                     if path then Src.notify(T(_("Downloaded %1"), name)) end
                     return
@@ -1068,7 +1068,16 @@ function M.downloadAndOpen(book, open)
                     Src.downloadAhead(book)
                     if open then open(path) end
                 elseif err ~= "cancelled" then
-                    Src.notify(T(_("%1: %2"), name, Src.errorText(err)))
+                    -- The reader is waiting on this one: a folder that could
+                    -- not be made stays up, with which folder and why (with
+                    -- a book on screen, the brief note as a toast).
+                    local brief = T(_("%1: %2"), name, Src.errorText(err))
+                    if err == "no_dir" then
+                        Src.notify(T(_("%1: %2"), name, Src.errorText(err, detail)),
+                                   { stay = true, brief = brief })
+                    else
+                        Src.notify(brief)
+                    end
                 end
             end,
         })
@@ -1171,6 +1180,13 @@ function M.openSearch(_source, ctx)
     UIManager():show(dlg)
     dlg:onShowKeyboard()
     return true
+end
+
+-- searchAnywhere(query, ctx) -> true. "Search MangaDex" in the library search
+-- on any shelf, MangaDex shelf or not: the same results list as the search
+-- on a MangaDex shelf, opened on the shelf on screen.
+function M.searchAnywhere(query, ctx)
+    return openList(ctx, query, { list = "search", query = query })
 end
 
 -- How a title is related, in the order a reader wants them: the story's own
