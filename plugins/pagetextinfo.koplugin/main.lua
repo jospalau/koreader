@@ -2085,8 +2085,10 @@ function PageTextInfo:installCoverFramePaint()
             -- the dogear is not painted while the cover card is on screen (see isCardShowing)
             local hide_dogear = v.dogear_visible and pti:isCardShowing()
             if hide_dogear then v.dogear_visible = false end
-            orig_paintTo(v, ...)
+            -- protected: the dogear is shown again even if the painting fails half way (the error goes on as it was)
+            local paint_ok, paint_err = pcall(orig_paintTo, v, ...)
             if hide_dogear then v.dogear_visible = true end
+            if not paint_ok then error(paint_err, 0) end
             if pti._cover_framed and Screen.hw_dithering and v.dialog then
                 v.dialog.dithered = true
                 ditherLog("reader cover frame (hint)", hintPath())
