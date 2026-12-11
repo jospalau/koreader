@@ -3358,7 +3358,7 @@ local ReadingStatsTable = (function()
         for _, d in ipairs(durations) do
             if d > longest then longest = d end
         end
-        return formatMinutesSeconds(longest)
+        return formatDurationCompact(longest)
     end
 
     -- Average stable pages per session (only sessions that have stored reference pages).
