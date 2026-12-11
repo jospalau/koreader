@@ -4910,6 +4910,7 @@ function PageTextInfo:onCloseDocument()
     self:saveCardSnapshot()
     self:freeCoverFrame()
     self:freeHollowFrame()
+    self:freeCoverBand()
     -- legibility: pending checks of this book
     if self._legibility_check then
         UIManager:unschedule(self._legibility_check)
@@ -6804,6 +6805,86 @@ function PageTextInfo:freeHollowFrame()
     self._hollow_frame = nil
 end
 
+-- The cover of the book as the frame of the cover card (option of the sleep screen patch): the cover is stretched to the
+-- whole screen and only a band along the four edges is painted, the middle stays transparent (the page shows through it)
+-- like the middle of a genre frame. Same dithering as the cover frame of the reader (paintCoverFrame).
+PageTextInfo.cover_band_pad = 0 -- white gap between the card and the cover that frames it (dp); 0 = the frame touches the card
+PageTextInfo.cover_band_card_percent = 0.40 -- size of the card inside it (genre frame: 0.62 at most)
+
+local CoverBandFrame = require("ui/widget/widget"):extend{
+    bb = nil,
+    w = 0,
+    h = 0,
+    band_w = 0, -- thickness of the left and right bands (what is left around the card)
+    band_h = 0, -- thickness of the top and bottom bands
+}
+
+function CoverBandFrame:getSize()
+    return Geom:new{ w = self.w, h = self.h }
+end
+
+function CoverBandFrame:paintTo(bb, x, y)
+    self.dimen = Geom:new{ x = x, y = y, w = self.w, h = self.h }
+    local src, bw, bh = self.bb, self.band_w, self.band_h
+    local function piece(px, py, w, h)
+        if w <= 0 or h <= 0 then return end
+        if Screen.sw_dithering and bb.ditherblitFrom then
+            bb:ditherblitFrom(src, x + px, y + py, px, py, w, h)
+        else
+            bb:blitFrom(src, x + px, y + py, px, py, w, h)
+        end
+    end
+    piece(0, 0, self.w, bh)
+    piece(0, self.h - bh, self.w, bh)
+    piece(0, bh, bw, self.h - 2 * bh)
+    piece(self.w - bw, bh, bw, self.h - 2 * bh)
+end
+
+function CoverBandFrame:free() end
+
+function PageTextInfo:freeCoverBand()
+    local c = rawget(self, "_cover_band")
+    if c and c.bb then c.bb:free() end
+    self._cover_band = nil
+end
+
+-- cover_bb is only read here (the card still uses it): it is not freed. Returns the widget or nil
+function PageTextInfo:getCoverBandFrameWidget(cover_bb, file, w, h)
+    local ok, widget = pcall(function()
+        local gray = isGrayscaleScreen()
+        local key = tostring(file) .. "|" .. w .. "x" .. h .. (gray and "|g" or "")
+        -- rawget: an instance must not use (and later free) the cache that is kept in the class
+        local c = rawget(self, "_cover_band")
+        if not (c and c.key == key and c.bb) then
+            self:freeCoverBand()
+            local scaled = require("ui/renderimage"):scaleBlitBuffer(cover_bb, w, h, false)
+            local src
+            if gray then
+                src = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
+                src:fill(Blitbuffer.COLOR_WHITE) -- transparent parts of the cover stay white
+                src:blitFrom(scaled, 0, 0, 0, 0, w, h)
+                if scaled ~= cover_bb then scaled:free() end
+            else
+                -- the cover already had this size: scaleBlitBuffer gave the same buffer, which the card owns
+                src = (scaled == cover_bb) and cover_bb:copy() or scaled
+            end
+            c = { key = key, bb = src }
+            self._cover_band = c
+        end
+        return CoverBandFrame:new{
+            bb = c.bb,
+            w = w,
+            h = h,
+            -- band_w / band_h: set by buildCoverCardContent when the size of the card is known
+        }
+    end)
+    if not ok then
+        logger.warn("pagetextinfo: cover as frame failed:", widget)
+        return nil
+    end
+    return widget
+end
+
 -- The frame of the genre stretched to w x h as a widget, or nil. hollow: the empty middle of the picture is
 -- transparent (what is under the widget shows through it); that picture is kept for the next time
 -- What the cover card needs of the open book, as plain data (it can be saved): so the card can also be built when
@@ -6929,7 +7010,7 @@ end
 -- opaque: white background behind everything. hollow: the empty middle of the frame is transparent, so the page that is
 -- under it shows through (the sleep screen). Used by the
 -- east swipe (showCoverCardPopup) and by the sleep screen patch (patches/2-genre-cover-sleepscreen.lua)
-function PageTextInfo:buildCoverCardContent(opaque, hollow, snap)
+function PageTextInfo:buildCoverCardContent(opaque, hollow, snap, cover_as_frame)
     -- snap: the card of the last book read, when no book is open (see getCardSnapshot); else the open book
     local doc = not snap and self.ui and self.ui.document or nil
     if not snap then
@@ -6964,8 +7045,18 @@ function PageTextInfo:buildCoverCardContent(opaque, hollow, snap)
     local percent = tonumber(G_reader_settings:readSetting("bookloadcover_card_size_percent")) or 70
     percent = math.max(30, math.min(95, math.floor(percent))) / 100
     -- Frame of the genre of the book (settings/custombg): the cover and the box go in the empty middle of it
-    local frame_widget = self:getGenreFrameWidget(screen_w, screen_h, hollow, snap.genre or false)
-    if frame_widget then percent = math.min(percent, 0.62) end
+    -- cover_as_frame (sleep screen option): the cover of the book itself, stretched, as the frame instead of the genre one
+    local frame_widget
+    if cover_as_frame then
+        frame_widget = self:getCoverBandFrameWidget(cover_bb, snap.file, screen_w, screen_h)
+    end
+    local band_frame = frame_widget ~= nil
+    frame_widget = frame_widget or self:getGenreFrameWidget(screen_w, screen_h, hollow, snap.genre or false)
+    if band_frame then
+        percent = math.min(percent, self.cover_band_card_percent) -- smaller: wider side margins around the card
+    elseif frame_widget then
+        percent = math.min(percent, 0.62)
+    end
     local cfg = PageTextInfo.banner_cfg
     local line_h = math.floor(screen_h * 0.07) -- height of the text under the cover
     local box_h = line_h + 2 * cfg.line
@@ -7036,6 +7127,13 @@ function PageTextInfo:buildCoverCardContent(opaque, hollow, snap)
             box,
         },
     }
+    -- cover as frame: the hole of the frame is just the size of the card (plus a small gap), the cover fills the rest
+    if band_frame then
+        local cs = card:getSize()
+        local pad = Screen:scaleBySize(self.cover_band_pad)
+        frame_widget.band_w = math.max(0, math.floor((screen_w - cs.w) / 2) - pad)
+        frame_widget.band_h = math.max(0, math.floor((screen_h - cs.h) / 2) - pad)
+    end
     -- Night mode (negative, like the page) and black and white (gray when color rendering is off): see
     -- bookshelf_hero_core.dayModePaint. card itself stays the container that keeps the dimen for the refresh.
     local shown = card
@@ -7076,7 +7174,9 @@ end
 -- East swipe: the cover card over the page. Any tap, swipe or key closes it.
 function PageTextInfo:showCoverCardPopup()
     -- hollow: with a genre frame its empty middle is transparent, so the page stays visible in it
-    local content, getRefreshDimen = self:buildCoverCardContent(false, true)
+    -- the option "Cover of the book as frame" of the sleep screen menu also applies here
+    local content, getRefreshDimen = self:buildCoverCardContent(false, true, nil,
+        G_reader_settings:isTrue("genre_cover_cover_as_frame"))
     if not content then
         UIManager:show(Notification:new{ text = _("No cover for this book") })
         return

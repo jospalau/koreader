@@ -25,6 +25,13 @@ local SETTING = "genre_cover_sleepscreen"
 -- picture (file name in settings/custombg) used as frame for every book, instead of the one of its genre. nil = the genre
 local FIXED = "genre_cover_fixed_frame"
 
+-- the cover of the book itself, stretched, as the frame (instead of the picture of the genre)
+local COVER_FRAME = "genre_cover_cover_as_frame"
+
+local function coverAsFrame()
+    return G_reader_settings:isTrue(COVER_FRAME)
+end
+
 local function getFixedFrame()
     local f = G_reader_settings:readSetting(FIXED)
     return type(f) == "string" and f ~= "" and f or nil
@@ -67,7 +74,10 @@ local function getPlugin()
             if not (p.buildCoverCardContent and p.getGenreFrameFile) then
                 return nil, "main.lua of the plugin is old: no buildCoverCardContent / getGenreFrameFile"
             end
-            if not p:getGenreFrameFile() then return nil, "no frame picture for the genre of this book" end
+            -- with the cover as frame there is no need of a picture for the genre
+            if not coverAsFrame() and not p:getGenreFrameFile() then
+                return nil, "no frame picture for the genre of this book"
+            end
             return p
         end
         -- no book open: the last book read
@@ -88,7 +98,9 @@ local function getPlugin()
         if not require("libs/libkoreader-lfs").attributes(saved.file, "mode") then
             return nil, "the file of the last book is gone"
         end
-        if not P:getGenreFrameFile(saved.genre or false) then return nil, "no frame picture for the genre of the last book" end
+        if not coverAsFrame() and not P:getGenreFrameFile(saved.genre or false) then
+            return nil, "no frame picture for the genre of the last book"
+        end
         return P, saved
     end)
     if not ok then return nil, tostring(pti) end
@@ -132,7 +144,7 @@ function UIManager:show(widget, ...)
         end
         local reason
         -- no white background and a frame with a transparent middle: the reader is seen as it was
-        content, reason = pti:buildCoverCardContent(false, true, snap)
+        content, reason = pti:buildCoverCardContent(false, true, snap, coverAsFrame())
         if not content then
             dbg("[genre-cover-sleepscreen] not used: no card (" .. tostring(reason) .. ")")
             return
@@ -264,6 +276,15 @@ local function addWallpaperItems(ss_items)
         checked_func = isOn,
         callback = function()
             G_reader_settings:saveSetting(SETTING, not isOn())
+        end,
+    })
+    table.insert(wallpaper.sub_item_table, {
+        text = _("Cover of the book as frame (instead of the genre one)"),
+        help_text = _("On the sleep screen, the frame around the card is the cover of the book itself, stretched to the screen (only its edges are shown), instead of the picture of its genre. It needs no picture in settings/custombg. Also used by the east swipe."),
+        enabled_func = isOn,
+        checked_func = coverAsFrame,
+        callback = function()
+            G_reader_settings:saveSetting(COVER_FRAME, not coverAsFrame())
         end,
     })
     table.insert(wallpaper.sub_item_table, {

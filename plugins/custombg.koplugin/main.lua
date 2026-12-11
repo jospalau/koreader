@@ -2753,8 +2753,12 @@ function CustomBg:clearBottomImage()
     if self._bottom_color_image then
         pcall(function() self._bottom_color_image:free() end)
     end
+    if self._bottom_dither_image then
+        pcall(function() self._bottom_dither_image:free() end)
+    end
     self._bottom_image = nil
     self._bottom_color_image = nil
+    self._bottom_dither_image = nil
 end
 
 function CustomBg:hasBottomImage()
@@ -2951,7 +2955,43 @@ function CustomBg:_paintBottomImage(bb, x, y)
         logger.warn("CustomBg: color bottom picture failed, using the mask: " .. tostring(err))
     end
     local ok_m, err_m
-    if self._bottom_is_mask then
+    if self._bottom_is_mask and Screen.sw_dithering and not Screen.night_mode
+       and bb:getType() == Blitbuffer.TYPE_BB8 and img:getType() == Blitbuffer.TYPE_BB8 then
+        -- Software dithering (Kindle): the mask as black with an alpha, blended with the page and dithered. colorblitFrom
+        -- has no dithering, so the picture (a gray cover or hero) came out flat. The copy is made once per picture.
+        local dimg = self._bottom_dither_image
+        if dimg == nil then
+            dimg = false
+            local okd, errd = pcall(function()
+                local copy = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8A)
+                local inverted = img:getInverse() == 1
+                local src = ffi.cast("uint8_t*", img.data)
+                local dst = ffi.cast("uint8_t*", copy.data)
+                local sstride, dstride = tonumber(img.stride), tonumber(copy.stride)
+                for yy = 0, h - 1 do
+                    local so, d = yy * sstride, yy * dstride
+                    for _ = 0, w - 1 do
+                        local v = src[so]
+                        dst[d] = 0                                   -- black
+                        dst[d + 1] = inverted and (255 - v) or v     -- the mask value is the opacity
+                        so = so + 1
+                        d = d + 2
+                    end
+                end
+                dimg = copy
+            end)
+            if not okd then
+                logger.warn("CustomBg: dithered copy of the bottom picture failed: " .. tostring(errd))
+                dimg = false
+            end
+            self._bottom_dither_image = dimg
+        end
+        if dimg then
+            ok_m, err_m = pcall(bb.ditheralphablitFrom, bb, dimg, dx, dy, 0, 0, w, h)
+        else
+            ok_m, err_m = pcall(bb.colorblitFrom, bb, img, dx, dy, 0, 0, w, h, Blitbuffer.COLOR_BLACK)
+        end
+    elseif self._bottom_is_mask then
         ok_m, err_m = pcall(bb.colorblitFrom, bb, img, dx, dy, 0, 0, w, h, Blitbuffer.COLOR_BLACK)
     else
         ok_m, err_m = pcall(bb.blitFrom, bb, img, dx, dy, 0, 0, w, h)
