@@ -6772,10 +6772,20 @@ end
 function HollowFrame:paintTo(bb, x, y)
     self.dimen = Geom:new{ x = x, y = y, w = self.w, h = self.h }
     local src, runs, w = self.bb, self.runs, self.w
+    -- Devices with software dithering (Kindle PW12): the frame is a gray picture here, drawn with the same dithering as
+    -- the cover of the card (a plain blit leaves it flat). Not on a color screen: the picture is RGB32 there
+    local dither = Screen.sw_dithering and bb.ditherblitFrom and src:getType() == Blitbuffer.TYPE_BB8
+    local function put(dx, dy, sx, sy, pw, ph)
+        if dither then
+            bb:ditherblitFrom(src, dx, dy, sx, sy, pw, ph)
+        else
+            bb:blitFrom(src, dx, dy, sx, sy, pw, ph)
+        end
+    end
     local block_from -- first row of the rows without empty areas that wait to be painted together
     local function flushBlock(upto)
         if block_from then
-            bb:blitFrom(src, x, y + block_from, 0, block_from, w, upto - block_from)
+            put(x, y + block_from, 0, block_from, w, upto - block_from)
             block_from = nil
         end
     end
@@ -6788,10 +6798,10 @@ function HollowFrame:paintTo(bb, x, y)
             local pos = 0
             for i = 1, #list, 2 do
                 local l, r = list[i], list[i + 1]
-                if l > pos then bb:blitFrom(src, x + pos, y + row, pos, row, l - pos, 1) end
+                if l > pos then put(x + pos, y + row, pos, row, l - pos, 1) end
                 pos = r + 1
             end
-            if pos < w then bb:blitFrom(src, x + pos, y + row, pos, row, w - pos, 1) end
+            if pos < w then put(x + pos, y + row, pos, row, w - pos, 1) end
         end
     end
     flushBlock(self.h)

@@ -3895,6 +3895,28 @@ function CustomBg:_paintLines(bb)
     end
 end
 
+-- ===== Hardware dithering hint (Kobo) =====
+-- With hardware dithering the panel dithers what is refreshed with the "dithered" hint of the widget. ReaderView only asks
+-- for it when crengine reports images on the page, and this plugin keeps its picture out of those statistics on purpose
+-- (so a background does not force a flashing refresh), so the picture (background, pieces, hero or cover at the bottom)
+-- came out without dithering. It is set again at the end of ReaderView:paintTo (that is where the view sets it, after the
+-- view modules), only while a picture is showing. It asks for no flashing refresh, only the hint.
+-- Wrapped on this ReaderView instance only.
+function CustomBg:installHwDitherHint(view)
+    if not view or rawget(view, "_custombg_hw_dither") then return end
+    view._custombg_hw_dither = true
+    local orig_paintTo = view.paintTo
+    if not orig_paintTo then return end
+    local cbg = self
+    view.paintTo = function(v, ...)
+        orig_paintTo(v, ...)
+        if Screen.hw_dithering and v.dialog and not Screen.night_mode then
+            local ok, on = pcall(cbg.isPictureOn, cbg)
+            if ok and on then v.dialog.dithered = true end
+        end
+    end
+end
+
 -- ==================== Initialization ====================
 function CustomBg:init()
     self.ui.custombg = self
@@ -3910,6 +3932,7 @@ function CustomBg:init()
     self:loadLineSettings()
     if self.ui.view then
         self.ui.view:registerViewModule("custombg_lines", self)
+        self:installHwDitherHint(self.ui.view)
     end
     self:applyVerticalEnginePatch()
     self.ui.menu:registerToMainMenu(self)
