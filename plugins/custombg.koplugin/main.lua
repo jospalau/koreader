@@ -15,6 +15,19 @@ local ConfirmBox = require("ui/widget/confirmbox")
 local InputDialog = require("ui/widget/inputdialog")
 local Size = require("ui/size")
 local Screen = require("device").screen
+
+-- Debug: which dithering path was used for what (software, hardware or none). One line each time it changes, in the log
+-- (logger.dbg: needs the debug log on) and in the refresh overlay (lines "DIT ..."). Nothing is done when both are off.
+local function ditherLog(what, path)
+    local last = UIManager._dither_last
+    if not last then last = {}; UIManager._dither_last = last end
+    local key = "cbg|" .. what
+    if last[key] == path then return end
+    last[key] = path
+    logger.dbg("[dither] " .. what .. ": " .. path)
+    local f = UIManager.dither_logger
+    if f then pcall(f, what, path) end
+end
 local bit = require("bit")
 local T = require("ffi/util").template
 
@@ -923,7 +936,21 @@ function CustomBg:_paintOverlay(bb, x, y)
             local ok, err = pcall(self._multiplyGrayPieceInverse, self, bb, p, (x or 0) + p.x, (y or 0) + p.y)
             if not ok then logger.warn("CustomBg: gray piece failed in night mode: " .. tostring(err)) end
         else
-            pcall(self._overlay_multiply and (bb.pmulalphablitFrom or bb.alphablitFrom) or bb.alphablitFrom, bb, p.bb, (x or 0) + p.x, (y or 0) + p.y, 0, 0, p.w, p.h)
+            -- Software dithering (Kindle): the gray piece (BB8A) is blended with the page and dithered, like the bottom picture.
+            -- Not in night mode (the buffer is inverted there) nor with colour pieces / a colour screen (nothing to dither)
+            local dither_fn
+            if Screen.sw_dithering and bb:getType() == Blitbuffer.TYPE_BB8 and p.bb:getType() == Blitbuffer.TYPE_BB8A
+               and bb:getInverse() ~= 1 then
+                dither_fn = self._overlay_multiply and bb.ditherpmulalphablitFrom or bb.ditheralphablitFrom
+            end
+            if dither_fn then
+                ditherLog("pieces of the background", "software: " .. (self._overlay_multiply and "ditherpmulalphablitFrom" or "ditheralphablitFrom"))
+                pcall(dither_fn, bb, p.bb, (x or 0) + p.x, (y or 0) + p.y, 0, 0, p.w, p.h)
+            else
+                ditherLog("pieces of the background", Screen.hw_dithering and "no dithering in the code (hardware hint decides)"
+                    or (Screen.sw_dithering and "none: night mode, colour or no dither function" or "none: plain blit"))
+                pcall(self._overlay_multiply and (bb.pmulalphablitFrom or bb.alphablitFrom) or bb.alphablitFrom, bb, p.bb, (x or 0) + p.x, (y or 0) + p.y, 0, 0, p.w, p.h)
+            end
         end
     end
 end
@@ -1275,6 +1302,22 @@ function CustomBg:_backgroundRefresh()
     UIManager:setDirty("all", self:isNoFlashEnabled() and "ui" or "full")
 end
 
+-- Debug: every time a background is applied (menu, option, opening a book...) the dithering lines of this plugin are said
+-- again, with a summary of what was applied: the repeated ones are not logged when nothing changes, so a change of option
+-- would otherwise leave no trace.
+function CustomBg:_logDitherState(name)
+    local last = UIManager._dither_last
+    if last then
+        for k in pairs(last) do
+            if type(k) == "string" and k:sub(1, 4) == "cbg|" then last[k] = nil end
+        end
+    end
+    local mode = self._overlay_active and "pieces" or ((name and name ~= "") and "classic full page" or "no background")
+    ditherLog("custombg applied", string.format("%s [%s] sw_dithering=%s hw_dithering=%s%s", tostring(name or "-"), mode,
+        tostring(Screen.sw_dithering), tostring(Screen.hw_dithering),
+        self._dither_suspended and " (sw switched off by the option)" or ""))
+end
+
 function CustomBg:loadBackgroundByName(name, from_menu)
     if not self.ui or not self.ui.document then return end
     self:invalidateLineCache()
@@ -1324,6 +1367,7 @@ function CustomBg:loadBackgroundByName(name, from_menu)
     self._bg_last_sw = Screen:getWidth()
     self._bg_last_sh = Screen:getHeight()
     self:_syncNoFlash()
+    self:_logDitherState(use_name)
     if from_menu then
         self:toggleRepaint("all")   -- picked in the menu: light repaint, the menu stays open
     else
@@ -1541,6 +1585,7 @@ function CustomBg:_syncDither()
         if Screen.sw_dithering and not self._dither_suspended then
             self._dither_suspended = true
             Screen.sw_dithering = false
+            ditherLog("software dithering", "OFF: switched off by the option 'No dithering of the background'")
         end
     else
         self:_releaseDither()
@@ -1551,6 +1596,7 @@ function CustomBg:_releaseDither()
     if self._dither_suspended then
         self._dither_suspended = nil
         Screen.sw_dithering = true
+        ditherLog("software dithering", "ON again")
     end
 end
 
@@ -2165,6 +2211,8 @@ function CustomBg:applyVerticalEnginePatch()
                     if not self_doc.buffer then
                         self_doc.buffer = Blitbuffer.new(rect.w, rect.h, self_doc.render_color and Blitbuffer.TYPE_BBRGB32 or nil)
                     end
+                    ditherLog("page background (full page)", Screen.sw_dithering and "software: crengine dithers the page (drawCurrentPage dither=true)"
+                        or (Screen.hw_dithering and "no dithering in the code (hardware hint decides)" or "none: dithering is off"))
                     self_doc._drawn_images_count, self_doc._drawn_images_surface_ratio =
                         self_doc._document:drawCurrentPage(self_doc.buffer, self_doc.render_color, Screen.night_mode and self_doc._nightmode_images, self_doc._smooth_scaling, Screen.sw_dithering)
                     -- Rotate back to screen orientation and blit, then convert the buffer back to engine orientation for reuse next time
@@ -2230,6 +2278,7 @@ function CustomBg:_reapplyBackgroundImage(doc)
     end
     if doc.setBackgroundColor then doc:setBackgroundColor(0xFFFFFF) end
     self:_syncNoFlash()
+    self:_logDitherState(name)
     return true   -- a re-apply was actually performed
 end
 
@@ -2951,7 +3000,10 @@ function CustomBg:_paintBottomImage(bb, x, y)
     if cimg and bb:getType() == Blitbuffer.TYPE_BBRGB32
        and cimg:getWidth() == w and cimg:getHeight() == h then
         local ok, err = pcall(self._paintBottomColor, self, bb, cimg, dx, dy)
-        if ok then return end
+        if ok then
+            ditherLog("bottom picture", "none: colour picture, multiplied per channel (no dithering)")
+            return
+        end
         logger.warn("CustomBg: color bottom picture failed, using the mask: " .. tostring(err))
     end
     local ok_m, err_m
@@ -2987,13 +3039,18 @@ function CustomBg:_paintBottomImage(bb, x, y)
             self._bottom_dither_image = dimg
         end
         if dimg then
+            ditherLog("bottom picture", "software: ditheralphablitFrom")
             ok_m, err_m = pcall(bb.ditheralphablitFrom, bb, dimg, dx, dy, 0, 0, w, h)
         else
+            ditherLog("bottom picture", "none: the dithered copy could not be made")
             ok_m, err_m = pcall(bb.colorblitFrom, bb, img, dx, dy, 0, 0, w, h, Blitbuffer.COLOR_BLACK)
         end
     elseif self._bottom_is_mask then
+        ditherLog("bottom picture", Screen.hw_dithering and "no dithering in the code (hardware hint decides)"
+            or (Screen.sw_dithering and "none: night mode or not a gray buffer" or "none: plain blit"))
         ok_m, err_m = pcall(bb.colorblitFrom, bb, img, dx, dy, 0, 0, w, h, Blitbuffer.COLOR_BLACK)
     else
+        ditherLog("bottom picture", "none: plain blit (not a mask)")
         ok_m, err_m = pcall(bb.blitFrom, bb, img, dx, dy, 0, 0, w, h)
     end
     if not ok_m and self._bottom_mask_err ~= tostring(err_m) then
@@ -3912,7 +3969,10 @@ function CustomBg:installHwDitherHint(view)
         orig_paintTo(v, ...)
         if Screen.hw_dithering and v.dialog and not Screen.night_mode then
             local ok, on = pcall(cbg.isPictureOn, cbg)
-            if ok and on then v.dialog.dithered = true end
+            if ok and on then
+                v.dialog.dithered = true
+                ditherLog("reader hint (custombg picture)", "hardware: hint dithered=true, the panel dithers the refresh")
+            end
         end
     end
 end
@@ -4824,6 +4884,7 @@ function CustomBg:addToMainMenu(menu_items)
                         callback = function(touchmenu_instance)
                             CFG:saveSetting(NODITHER_KEY, not CustomBg._noDitherOn())
                             self:_syncDither()
+                            self:_logDitherState(self._bg_last_name)
                             self:repaintView()
                             if touchmenu_instance then touchmenu_instance:updateItems() end
                         end,

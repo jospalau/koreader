@@ -23,6 +23,11 @@
 --   REF  a refresh that UIManager really sends to the screen (after merging the queue)
 --          mode      the final mode, after merging, downgrades and the partial -> full promotion
 --          c=n/N     refresh_count / FULL_REFRESH_COUNT (the flash promotion counter)
+--   DIT  which dithering path a drawing used (software, hardware or none), one line each time it changes:
+--          14:10:42 DIT reader cover frame: software: ditherblitFrom
+--          14:10:43 DIT east swipe card: hardware: hint dithered=true, the panel dithers the refresh
+--        The lines come from pagetextinfo, custombg and the genre sleep screen patch (UIManager.dither_logger); they are
+--        also in the log with the debug log on ("[dither] ..."). This does not need the uimanager.lua patch.
 --   Identical consecutive lines are folded into one with " xN".
 --   Events caused by the overlays themselves (this one and the memory one) are not shown.
 --
@@ -710,6 +715,14 @@ local function onRefreshEvent(kind, mode, widget, region, info, dither, count, t
     end
 end
 
+-- Called by the plugins (pagetextinfo, custombg, genre sleep screen) when they draw with / without dithering
+local function onDitherEvent(what, path)
+    if not overlay or in_own then return end
+    if overlay:addEvent("DIT " .. tostring(what) .. ": " .. tostring(path)) then
+        scheduleRedraw()
+    end
+end
+
 local function apply()
     if desired then
         if overlay then return end
@@ -721,6 +734,9 @@ local function apply()
         UIManager:show(overlay)
         installSendHook()
         UIManager.refresh_logger = onRefreshEvent
+        -- the dithering lines: the callers only say it again when something changes, so they are asked to say it all again
+        UIManager._dither_last = {}
+        UIManager.dither_logger = onDitherEvent
         if not UIManager._has_refresh_logger then
             overlay:addEvent("uimanager.lua is not patched: no events will arrive")
         elseif UIManager._has_refresh_logger ~= 2 then
@@ -731,6 +747,7 @@ local function apply()
         scheduleRedraw()
     elseif overlay then
         UIManager.refresh_logger = nil
+        UIManager.dither_logger = nil
         UIManager:unschedule(flush)
         redraw_pending = false
         local o = overlay
@@ -767,6 +784,7 @@ closeSelf = function()
             logger.warn("refresh overlay (close):", err)
             overlay = nil
             UIManager.refresh_logger = nil
+            UIManager.dither_logger = nil
         end
         if on_close_cb then
             local ok2, err2 = pcall(on_close_cb)
@@ -784,6 +802,7 @@ local function setEnabled(enable)
             logger.warn("refresh overlay:", err)
             overlay = nil   -- leave a clean state; KOReader keeps running
             UIManager.refresh_logger = nil
+            UIManager.dither_logger = nil
         end
     end)
 end

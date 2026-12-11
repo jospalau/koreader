@@ -16,6 +16,19 @@
 local UIManager = require("ui/uimanager")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local logger = require("logger")
+local Screen = require("device").screen
+
+-- Debug: how the sleep screen card ends up dithered on this device (log with the debug log on, and the refresh overlay)
+local function ditherLog(what, path)
+    local last = UIManager._dither_last
+    if not last then last = {}; UIManager._dither_last = last end
+    local key = "sleep|" .. what
+    if last[key] == path then return end
+    last[key] = path
+    logger.dbg("[dither] " .. what .. ": " .. path)
+    local f = UIManager.dither_logger
+    if f then pcall(f, what, path) end
+end
 local _ = require("gettext")
 
 local dbg = logger.dbg
@@ -172,6 +185,12 @@ function UIManager:show(widget, ...)
     -- the dogear and the marks of the corner of the page (it is seen through the card) are not painted while the card is on
     if content and card_pti and card_pti.setCardWidget then
         pcall(card_pti.setCardWidget, card_pti, widget)
+    end
+    if content then
+        -- KOReader sets dithered = true on its sleep screen widget and shows it with a "full" refresh
+        ditherLog("sleep screen card", Screen.hw_dithering and "hardware: the widget has dithered = true, the panel dithers the refresh"
+            or (Screen.sw_dithering and "software: the cover is drawn dithered by the code (ImageWidget / frame ditherblitFrom)"
+            or "none: this screen has neither hardware nor software dithering"))
     end
     -- Another patch (2-kobo-style-sleepscreen.lua) draws its banner inside the call above, over what we put: when it
     -- ran first it replaces our card. The widget is not painted yet, so the card is put back (it paints after this)

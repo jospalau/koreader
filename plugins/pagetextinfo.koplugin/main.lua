@@ -38,6 +38,26 @@ local datetime = require("datetime")
 local Device = require("device")
 local ConfirmBox = require("ui/widget/confirmbox")
 local logger = require("logger")
+
+-- Debug: which dithering path was used for what (software, hardware or none). One line each time it changes, in the log
+-- (logger.dbg: needs the debug log on) and in the refresh overlay (lines "DIT ..."). Nothing is done when both are off.
+local function ditherLog(what, path)
+    local last = UIManager._dither_last
+    if not last then last = {}; UIManager._dither_last = last end
+    local key = "pti|" .. what
+    if last[key] == path then return end
+    last[key] = path
+    logger.dbg("[dither] " .. what .. ": " .. path)
+    local f = UIManager.dither_logger
+    if f then pcall(f, what, path) end
+end
+
+-- the way a widget that only gives the hint (dithered = true) ends up dithered on this device
+local function hintPath()
+    if Screen.hw_dithering then return "hardware: hint dithered=true, the panel dithers the refresh" end
+    if Screen.sw_dithering then return "software: hint has no effect, the pictures are drawn dithered by the code" end
+    return "none: this screen has neither hardware nor software dithering"
+end
 local util = require("util")
 -- splitToWords2 only exists in my util.lua: with the stock one, splitToWords
 local splitToWords2 = util.splitToWords2 or util.splitToWords
@@ -2069,6 +2089,7 @@ function PageTextInfo:installCoverFramePaint()
             if hide_dogear then v.dogear_visible = true end
             if pti._cover_framed and Screen.hw_dithering and v.dialog then
                 v.dialog.dithered = true
+                ditherLog("reader cover frame (hint)", hintPath())
             end
         end
     end
@@ -2105,8 +2126,10 @@ function PageTextInfo:paintCoverFrame(bb, x, y)
         -- Devices with software dithering (Kindle PW12): the cover is a gray picture, drawn with the same dithering as
         -- the images of the book (a plain blit leaves it flat)
         if Screen.sw_dithering and bb.ditherblitFrom then
+            ditherLog("reader cover frame", "software: ditherblitFrom")
             bb:ditherblitFrom(img.bb, x + px, y + py, px, py, w, h)
         else
+            ditherLog("reader cover frame", Screen.hw_dithering and "no dithering in the code (hardware hint decides)" or "none: plain blit")
             bb:blitFrom(img.bb, x + px, y + py, px, py, w, h)
         end
     end
@@ -6800,6 +6823,9 @@ function HollowFrame:paintTo(bb, x, y)
     -- Devices with software dithering (Kindle PW12): the frame is a gray picture here, drawn with the same dithering as
     -- the cover of the card (a plain blit leaves it flat). Not on a color screen: the picture is RGB32 there
     local dither = Screen.sw_dithering and bb.ditherblitFrom and src:getType() == Blitbuffer.TYPE_BB8
+    ditherLog("genre frame", dither and "software: ditherblitFrom"
+        or (Screen.hw_dithering and "no dithering in the code (hardware hint decides)"
+        or (Screen.sw_dithering and "none: the picture is not gray (RGB32)" or "none: plain blit")))
     local function put(dx, dy, sx, sy, pw, ph)
         if dither then
             bb:ditherblitFrom(src, dx, dy, sx, sy, pw, ph)
@@ -6868,8 +6894,10 @@ function CoverBandFrame:paintTo(bb, x, y)
     local function piece(px, py, w, h)
         if w <= 0 or h <= 0 then return end
         if Screen.sw_dithering and bb.ditherblitFrom then
+            ditherLog("cover as frame", "software: ditherblitFrom")
             bb:ditherblitFrom(src, x + px, y + py, px, py, w, h)
         else
+            ditherLog("cover as frame", Screen.hw_dithering and "no dithering in the code (hardware hint decides)" or "none: plain blit")
             bb:blitFrom(src, x + px, y + py, px, py, w, h)
         end
     end
@@ -7242,6 +7270,7 @@ function PageTextInfo:showCoverCardPopup()
     -- the cover is a gray image: dithered, and a flashing refresh of the card only (the whole screen when it has a
     -- frame), so nothing of the page stays in it
     popup.dithered = true
+    ditherLog("east swipe card", hintPath())
     popup.ges_events = {
         TapClose = { GestureRange:new{ ges = "tap", range = full } },
         SwipeClose = { GestureRange:new{ ges = "swipe", range = full } },
@@ -7355,6 +7384,7 @@ function PageTextInfo:onShowReadingMotive()
     }
     screensaver_widget.modal = true
     screensaver_widget.dithered = not transparent
+    ditherLog("reading motive screensaver", transparent and "none: transparent, the page below is shown" or hintPath())
     screensaver_widget.name = "ReadingMotive"
     screensaver_widget.onCloseWidget = function() end
     -- ScreenSaverWidget:onShow() requests its own "full" refresh whatever UIManager:show() is
