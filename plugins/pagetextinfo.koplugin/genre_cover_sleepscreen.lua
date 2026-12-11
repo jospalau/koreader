@@ -120,6 +120,21 @@ local function getPlugin()
     return pti, snap
 end
 
+-- Prepares the frame picture right when it is chosen in the menu. The plugin only prepares the frame when a book opens
+-- (onReaderReady); a picture chosen later was decoded, scaled and analysed (seconds) on the first east swipe or sleep
+-- screen. Here it is done at once and left in the memory cache of the plugin (and in the disk cache), so that first card
+-- is as fast as the next ones. With the cover as frame there is no picture to prepare.
+local function warmFrame()
+    pcall(function()
+        if coverAsFrame() then return end
+        local pti, snap = getPlugin()
+        if not pti then return end
+        local ok, err = pcall(pti.getGenreFrameWidget, pti, Screen:getWidth(), Screen:getHeight(), true,
+            snap and (snap.genre or false) or nil)
+        if not ok then logger.warn("[genre-cover-sleepscreen] could not prepare the frame:", err) end
+    end)
+end
+
 --SLEEP SCREEN WIDGET: its content is replaced by the card
 local og_uiMan_show = UIManager.show
 
@@ -324,7 +339,7 @@ local function addWallpaperItems(ss_items)
                     text = _("Main genre of the book"),
                     radio = true,
                     checked_func = function() return getFixedFrame() == nil end,
-                    callback = function() G_reader_settings:delSetting(FIXED) end,
+                    callback = function() G_reader_settings:delSetting(FIXED); warmFrame() end,
                 },
             }
             for _i, name in ipairs(listFrames()) do
@@ -332,7 +347,7 @@ local function addWallpaperItems(ss_items)
                     text = (name:gsub("%.%w+$", "")),
                     radio = true,
                     checked_func = function() return getFixedFrame() == name end,
-                    callback = function() G_reader_settings:saveSetting(FIXED, name) end,
+                    callback = function() G_reader_settings:saveSetting(FIXED, name); warmFrame() end,
                 }
             end
             return items
