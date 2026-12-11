@@ -5881,7 +5881,14 @@ function BookshelfWidget:_heroReuse(sig)
         local old = table.remove(kept)
         if old.card and old.card.free then pcall(function() old.card:free() end) end
     end
-    if found then self._hero_card = found end
+    if found then
+        self._hero_card = found
+        -- A card kept from an earlier switch carries the status line it was
+        -- drawn with, %sort_label included. The label is compared with the
+        -- last one set, not with this card's, so a shelf left with a sort on
+        -- and come back to would show it again: repaint the line.
+        if found ~= card then self._sort_label_stale = true end
+    end
     return found
 end
 
