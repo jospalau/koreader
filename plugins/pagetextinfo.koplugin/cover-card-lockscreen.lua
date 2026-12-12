@@ -1,9 +1,8 @@
 -- cover-card-lockscreen.lua
--- Saves the cover card (PageTextInfo:buildCoverCardContent) as a PNG image when a book is closed,
+-- Saves the cover of the book with its page line as a PNG image when a book is closed,
 -- on every device. On Android it is also saved on suspend (screen off or leaving KOReader) and set as the lock
 -- screen wallpaper (needs a KOReader built with the android.permission.SET_WALLPAPER permission).
--- On Android the image is the cover over the whole screen with the page / read / today line; on the other
--- devices it is the cover card.
+-- On every device the image is the cover over the whole screen with the page / read / today line.
 -- Goes in plugins/pagetextinfo.koplugin/ (loaded by main.lua). The image is koreader/settings/lockscreen_card.png
 
 local userpatch = require("userpatch")
@@ -11,7 +10,7 @@ local userpatch = require("userpatch")
 -- PNG on every device (lossless). The sync app pulls this same file
 local FILE_NAME = "lockscreen_card.png"
 
--- Android lock screen, cover over the whole screen: true shows the whole cover (stretched to the screen),
+-- Cover over the whole screen: true shows the whole cover (stretched to the screen),
 -- false keeps its proportions and cuts what does not fit
 local STRETCH_COVER = true
 
@@ -109,7 +108,7 @@ local function setLockScreen(path)
 end
 
 local function saveCard(pti)
-    if not (pti.ui and pti.ui.document and pti.buildCoverCardContent) then return end
+    if not (pti.ui and pti.ui.document and pti.getCardSnapshot) then return end
 
     local Blitbuffer = require("ffi/blitbuffer")
     local DataStorage = require("datastorage")
@@ -125,24 +124,15 @@ local function saveCard(pti)
     Screen.night_mode = false
     package.loaded["bookshelf_hero_core"] = {}
 
-    local content, bb
+    local bb
     local ok = pcall(function()
         -- gray on screens without color (also needed for software dithering)
         bb = Blitbuffer.new(Screen:getWidth(), Screen:getHeight(),
             Device:hasColorScreen() and Blitbuffer.TYPE_BBRGB24 or Blitbuffer.TYPE_BB8)
         bb:fill(Blitbuffer.COLOR_WHITE)
-        if Device:isAndroid() then
-            paintFullCover(bb, pti.ui.document)
-            -- a failure in the line must not leave the old wallpaper: the cover is still saved
-            pcall(function() paintInfo(bb, pti:getCardSnapshot().page_text) end)
-        else
-            local reason
-            -- white background (opaque); hollow frame: reuses the one the plugin already has cached (faster)
-            content, reason = pti:buildCoverCardContent(true, true, nil,
-                G_reader_settings:isTrue("genre_cover_cover_as_frame"))
-            if not content then error(reason, 0) end
-            content:paintTo(bb, 0, 0)
-        end
+        paintFullCover(bb, pti.ui.document)
+        -- a failure in the line must not leave the old image: the cover is still saved
+        pcall(function() paintInfo(bb, pti:getCardSnapshot().page_text) end)
         local written, write_err = bb:writePNG(tmp)
         if not written then error(write_err or "writePNG failed", 0) end
         assert(os.rename(tmp, path))
@@ -151,7 +141,6 @@ local function saveCard(pti)
     -- always restored, whether it failed or not
     Screen.night_mode = night_mode
     package.loaded["bookshelf_hero_core"] = core
-    if content and content.free then content:free() end
     if bb then bb:free() end
 
     if ok and Device:isAndroid() then
