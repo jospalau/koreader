@@ -7,7 +7,6 @@
 -- Goes in plugins/pagetextinfo.koplugin/ (loaded by main.lua). The image is koreader/settings/lockscreen_card.jpg
 
 local userpatch = require("userpatch")
-local logger = require("logger")
 
 -- JPG on every device (much faster to encode than PNG). The sync app pulls this same file
 local FILE_NAME = "lockscreen_card.jpg"
@@ -15,19 +14,6 @@ local FILE_NAME = "lockscreen_card.jpg"
 -- Android lock screen, cover over the whole screen: true shows the whole cover (stretched to the screen),
 -- false keeps its proportions and cuts what does not fit
 local STRETCH_COVER = true
-
--- KOReader on Android does not write crash.log, so what happens is written to settings/lockscreen_card.log
-local function trace(...)
-    local parts = {}
-    for i = 1, select("#", ...) do parts[#parts + 1] = tostring((select(i, ...))) end
-    local line = table.concat(parts, " ")
-    logger.info("[card-lockscreen]", line)
-    local f = io.open(require("datastorage"):getSettingsDir() .. "/lockscreen_card.log", "a")
-    if f then
-        f:write(os.date("%Y-%m-%d %H:%M:%S "), line, "\n")
-        f:close()
-    end
-end
 
 -- space under the page / read / today box, as a fraction of the screen height (the lock screen has its own
 -- buttons at the bottom)
@@ -94,7 +80,6 @@ local function setLockScreen(path)
         -- a Java exception that is not cleared crashes the app
         local function failed()
             if env[0].ExceptionCheck(env) == 0 then return false end
-            env[0].ExceptionDescribe(env)
             env[0].ExceptionClear(env)
             return true
         end
@@ -123,8 +108,7 @@ local function setLockScreen(path)
     end)
 end
 
-local function saveCard(pti, event)
-    trace("event:", event)
+local function saveCard(pti)
     if not (pti.ui and pti.ui.document and pti.buildCoverCardContent) then return end
 
     local Blitbuffer = require("ffi/blitbuffer")
@@ -141,10 +125,8 @@ local function saveCard(pti, event)
     Screen.night_mode = false
     package.loaded["bookshelf_hero_core"] = {}
 
-    local time = require("ui/time")
-    local t0 = time.now()
     local content, bb
-    local ok, err = pcall(function()
+    local ok = pcall(function()
         -- gray on screens without color (also needed for software dithering)
         bb = Blitbuffer.new(Screen:getWidth(), Screen:getHeight(),
             Device:hasColorScreen() and Blitbuffer.TYPE_BBRGB24 or Blitbuffer.TYPE_BB8)
@@ -152,8 +134,7 @@ local function saveCard(pti, event)
         if Device:isAndroid() then
             paintFullCover(bb, pti.ui.document)
             -- a failure in the line must not leave the old wallpaper: the cover is still saved
-            local info_ok, info_err = pcall(function() paintInfo(bb, pti:getCardSnapshot().page_text) end)
-            if not info_ok then trace("could not paint the page line:", info_err) end
+            pcall(function() paintInfo(bb, pti:getCardSnapshot().page_text) end)
         else
             local reason
             -- white background (opaque); hollow frame: reuses the one the plugin already has cached (faster)
@@ -180,18 +161,8 @@ local function saveCard(pti, event)
     if content and content.free then content:free() end
     if bb then bb:free() end
 
-    if ok then
-        trace("saved", path, "ms:", math.floor(time.to_ms(time.since(t0))))
-        if Device:isAndroid() then
-            local called, done, why = pcall(setLockScreen, path)
-            if called and done then
-                trace("lock screen set, total ms:", math.floor(time.to_ms(time.since(t0))))
-            else
-                trace("could not set the lock screen:", called and why or done)
-            end
-        end
-    else
-        trace("could not save the card:", err)
+    if ok and Device:isAndroid() then
+        pcall(setLockScreen, path)
     end
 end
 
@@ -201,7 +172,7 @@ userpatch.registerPatchPluginFunc("pagetextinfo", function(plugin)
 
     local og_close = plugin.onCloseDocument
     plugin.onCloseDocument = function(self, ...)
-        saveCard(self, "CloseDocument") -- with the page where you leave the book
+        saveCard(self) -- with the page where you leave the book
         return og_close(self, ...)
     end
 
@@ -210,7 +181,7 @@ userpatch.registerPatchPluginFunc("pagetextinfo", function(plugin)
     if require("device"):isAndroid() then
         local og_suspend = plugin.onRequestSuspend
         plugin.onRequestSuspend = function(self, ...)
-            saveCard(self, "RequestSuspend") -- with the current page, book still open
+            saveCard(self) -- with the current page, book still open
             if og_suspend then return og_suspend(self, ...) end
         end
     end
