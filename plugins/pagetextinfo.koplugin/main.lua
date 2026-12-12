@@ -3355,6 +3355,17 @@ function PageTextInfo:onReaderReady()
     -- frame of the genre cover card (east swipe, sleep screen) ready now, while the book opens: from the cache in the
     -- data dir (a few ms) or, the very first time of this picture and screen size, prepared here and saved
     pcall(self.getGenreFrameWidget, self, Screen:getWidth(), Screen:getHeight(), true)
+    -- and the whole card once, in this same call (cover of the book, genre, fonts, picture on the cover): it is thrown
+    -- away, so that the first east swipe finds everything already loaded
+    local card_time = require("ui/time")
+    local card_t0 = card_time.now()
+    local card_ok, card_err = pcall(function()
+        local content = self:buildCoverCardContent(false, true, nil,
+            G_reader_settings:isTrue("genre_cover_cover_as_frame"))
+        if content and content.free then content:free() end
+    end)
+    if not card_ok then logger.warn("pagetextinfo: could not prepare the cover card:", card_err) end
+    logger.dbg("pagetextinfo: cover card prepared (ms)", card_time.to_ms(card_time.since(card_t0)))
     PageTextInfo.closeReadingMotive()
     local _time = require("ui/time")
     local _t_ready = _time.now()
@@ -7071,6 +7082,55 @@ function PageTextInfo:getGenreFrameWidget(w, h, hollow, genre)
     return widget
 end
 
+-- Optional picture on top of the cover of the card (a dogear, a ribbon, anything): chosen in the sleep screen menu
+-- (patches/2-genre-cover-sleepscreen.lua), from settings/custombg/sleep or settings/dogears. It goes on the top right
+-- corner of the cover, its width being a percentage of the width of the cover. Without picture (or if it fails): the cover
+function PageTextInfo:addCoverCardOverlay(cover_widget, cover_w, cover_h)
+    local name = G_reader_settings:readSetting("genre_cover_overlay")
+    if type(name) ~= "string" or name == "" then return cover_widget end
+    local path = DataStorage:getSettingsDir() .. "/" .. name
+    if lfs.attributes(path, "mode") ~= "file" then return cover_widget end
+    local ok, overlay = pcall(function()
+        local ImageWidget = require("ui/widget/imagewidget")
+        local percent = tonumber(G_reader_settings:readSetting("genre_cover_overlay_size")) or 50
+        -- it never goes out of the cover
+        local max_w = math.floor(cover_w * math.max(10, math.min(100, percent)) / 100)
+        local widget
+        if path:lower():match("%.svg$") then
+            local side = math.min(max_w, cover_h)
+            widget = ImageWidget:new{ file = path, width = side, height = side, scale_factor = 0, alpha = true }
+        else
+            -- decoded and scaled only once: kept (in the class, for every book) until the picture or the size change
+            local key = table.concat({ path, lfs.attributes(path, "modification") or 0, max_w, cover_h }, "|")
+            local c = PageTextInfo._overlay_cache
+            if not (c and c.key == key) then
+                local RenderImage = require("ui/renderimage")
+                local bb = RenderImage:renderImageFile(path, false)
+                if not bb then return nil end
+                local scale = math.min(max_w / bb:getWidth(), cover_h / bb:getHeight())
+                local w = math.max(1, math.floor(bb:getWidth() * scale))
+                local h = math.max(1, math.floor(bb:getHeight() * scale))
+                c = { key = key, bb = RenderImage:scaleBlitBuffer(bb, w, h, true) }
+                PageTextInfo._overlay_cache = c
+            end
+            -- the picture belongs to the cache: the widget does not free it
+            widget = ImageWidget:new{ image = c.bb, image_disposable = false, alpha = true }
+        end
+        widget.overlap_offset = { cover_w - widget:getSize().w, 0 }
+        return widget
+    end)
+    if not (ok and overlay) then
+        logger.warn("pagetextinfo: cover card overlay failed:", path, overlay)
+        return cover_widget
+    end
+    return OverlapGroup:new{
+        dimen = Geom:new{ w = cover_w, h = cover_h },
+        allow_mirroring = false,
+        cover_widget,
+        overlay,
+    }
+end
+
 -- East swipe: the cover of the open book centered, without frame, and under it (not over it) the page, the part of
 -- the book read and the part read today. Size: the "Centered card" one of BookLoadCover Plus
 -- (patches/2-bookloadcover.lua). Any tap, swipe or key closes it.
@@ -7193,7 +7253,7 @@ function PageTextInfo:buildCoverCardContent(opaque, hollow, snap, cover_as_frame
         padding = 0,
         VerticalGroup:new{
             align = "center",
-            image,
+            self:addCoverCardOverlay(image, img_w, img_h),
             box,
         },
     }

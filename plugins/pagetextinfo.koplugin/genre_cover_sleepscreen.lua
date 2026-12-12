@@ -68,6 +68,69 @@ local function listFrames()
     return names
 end
 
+-- picture on top of the cover ("folder/file" inside settings, drawn by PageTextInfo:addCoverCardOverlay) and its size
+local OVERLAY = "genre_cover_overlay"
+local OVERLAY_SIZE = "genre_cover_overlay_size"
+local OVERLAY_DIRS = { "custombg/sleep", "dogears", "dogear" }
+
+local function getOverlay()
+    local f = G_reader_settings:readSetting(OVERLAY)
+    return type(f) == "string" and f ~= "" and f or nil
+end
+
+local function listOverlays()
+    local lfs = require("libs/libkoreader-lfs")
+    local root = require("datastorage"):getSettingsDir() .. "/"
+    local names = {}
+    for _i, folder in ipairs(OVERLAY_DIRS) do
+        pcall(function()
+            for name in lfs.dir(root .. folder) do
+                local ext = name:match("%.(%w+)$")
+                ext = ext and ext:lower()
+                if (ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "svg") and not name:match("^%._")
+                        and lfs.attributes(root .. folder .. "/" .. name, "mode") == "file" then
+                    names[#names + 1] = folder .. "/" .. name
+                end
+            end
+        end)
+    end
+    table.sort(names, function(a, b) return a:lower() < b:lower() end)
+    return names
+end
+
+-- assigned below (it needs getPlugin)
+local warmCard
+
+local function overlayMenuItems()
+    local items = {
+        {
+            text = _("None"),
+            radio = true,
+            checked_func = function() return getOverlay() == nil end,
+            callback = function() G_reader_settings:delSetting(OVERLAY) end,
+        },
+    }
+    for _i, name in ipairs(listOverlays()) do
+        items[#items + 1] = {
+            text = name,
+            radio = true,
+            checked_func = function() return getOverlay() == name end,
+            callback = function() G_reader_settings:saveSetting(OVERLAY, name); UIManager:nextTick(warmCard) end,
+        }
+    end
+    items[#items].separator = true
+    for _i, size in ipairs({ 25, 35, 50, 70, 100 }) do
+        items[#items + 1] = {
+            text = _("Size: ") .. size .. _("% of the cover width"),
+            radio = true,
+            enabled_func = function() return getOverlay() ~= nil end,
+            checked_func = function() return (G_reader_settings:readSetting(OVERLAY_SIZE) or 50) == size end,
+            callback = function() G_reader_settings:saveSetting(OVERLAY_SIZE, size); UIManager:nextTick(warmCard) end,
+        }
+    end
+    return items
+end
+
 local function isOn()
     local saved = G_reader_settings:readSetting(SETTING)
     if saved == nil then return true end
@@ -132,6 +195,17 @@ local function warmFrame()
         local ok, err = pcall(pti.getGenreFrameWidget, pti, Screen:getWidth(), Screen:getHeight(), true,
             snap and (snap.genre or false) or nil)
         if not ok then logger.warn("[genre-cover-sleepscreen] could not prepare the frame:", err) end
+    end)
+end
+
+-- Prepares the picture on the cover right when it (or its size) is chosen: the card is built once and thrown away, so
+-- the plugin keeps the scaled picture in memory and the next card does not have to load it
+warmCard = function()
+    pcall(function()
+        local pti, snap = getPlugin()
+        if not pti then return end
+        local content = pti:buildCoverCardContent(false, true, snap, coverAsFrame())
+        if content and content.free then content:free() end
     end)
 end
 
@@ -352,6 +426,15 @@ local function addWallpaperItems(ss_items)
             end
             return items
         end,
+    })
+    -- no enabled_func: the picture is also on the card of the east swipe
+    table.insert(wallpaper.sub_item_table, {
+        text_func = function()
+            local f = getOverlay()
+            return _("Picture on the cover: ") .. (f and f:match("([^/]+)%.%w+$") or _("none"))
+        end,
+        help_text = _("A picture (dogear, ribbon...) on the top right corner of the cover of the card, from settings/custombg/sleep or settings/dogears. Also used by the east swipe."),
+        sub_item_table_func = overlayMenuItems,
     })
 end
 
