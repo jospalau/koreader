@@ -101,6 +101,68 @@ end
 -- assigned below (it needs getPlugin)
 local warmCard
 
+-- The card of the east swipe from the menu: everything that is over the reader (the menu) is taken out of the window
+-- stack (not closed) while the card is shown, and put back as it was when the card closes (tap, swipe, Escape...)
+-- try: settings used only for this card (false = not set), e.g. another picture; the saved ones are not changed
+local function previewCard(try)
+    UIManager:nextTick(function()
+        local rui = require("apps/reader/readerui").instance
+        local pti = rui and rui.document and rui.pagetextinfo
+        if not (pti and pti.showCoverCardPopup) then return end
+        local stack = UIManager._window_stack
+        local base
+        for i = #stack, 1, -1 do
+            if stack[i].widget == rui then base = i break end
+        end
+        if not base then return end
+        local hidden = {}
+        while #stack > base do table.insert(hidden, 1, table.remove(stack)) end
+        local function restore()
+            for _i, entry in ipairs(hidden) do table.insert(stack, entry) end
+            hidden = {}
+            UIManager:setDirty("all", "full")
+        end
+        -- the popup of the card is caught when it is shown, to know when it closes
+        local popup
+        local own_show = rawget(UIManager, "show")
+        local show = UIManager.show
+        UIManager.show = function(um, widget, ...)
+            if widget and widget.ges_events and widget.ges_events.TapClose then popup = widget end
+            return show(um, widget, ...)
+        end
+        -- the card is built inside this call, so the saved settings come back right after it
+        local saved = {}
+        for key, value in pairs(try or {}) do
+            saved[key] = { G_reader_settings:readSetting(key) }
+            if value == false then
+                G_reader_settings:delSetting(key)
+            else
+                G_reader_settings:saveSetting(key, value)
+            end
+        end
+        local ok, err = pcall(pti.showCoverCardPopup, pti)
+        for key, old in pairs(saved) do
+            if old[1] == nil then
+                G_reader_settings:delSetting(key)
+            else
+                G_reader_settings:saveSetting(key, old[1])
+            end
+        end
+        UIManager.show = own_show
+        if not ok then logger.warn("[genre-cover-sleepscreen] preview failed:", err) end
+        if not popup then
+            restore() -- no card (a book without cover)
+            return
+        end
+        UIManager:setDirty("all", "full")
+        local on_close = popup.onCloseWidget
+        popup.onCloseWidget = function(this, ...)
+            UIManager:nextTick(restore) -- once the card is out of the stack
+            if on_close then return on_close(this, ...) end
+        end
+    end)
+end
+
 local function overlayMenuItems()
     local items = {
         {
@@ -108,6 +170,8 @@ local function overlayMenuItems()
             radio = true,
             checked_func = function() return getOverlay() == nil end,
             callback = function() G_reader_settings:delSetting(OVERLAY) end,
+            hold_keep_menu_open = true,
+            hold_callback = function() previewCard({ [OVERLAY] = false }) end,
         },
     }
     for _i, name in ipairs(listOverlays()) do
@@ -116,6 +180,8 @@ local function overlayMenuItems()
             radio = true,
             checked_func = function() return getOverlay() == name end,
             callback = function() G_reader_settings:saveSetting(OVERLAY, name); UIManager:nextTick(warmCard) end,
+            hold_keep_menu_open = true,
+            hold_callback = function() previewCard({ [OVERLAY] = name }) end,
         }
     end
     items[#items].separator = true
@@ -126,6 +192,8 @@ local function overlayMenuItems()
             enabled_func = function() return getOverlay() ~= nil end,
             checked_func = function() return (G_reader_settings:readSetting(OVERLAY_SIZE) or 50) == size end,
             callback = function() G_reader_settings:saveSetting(OVERLAY_SIZE, size); UIManager:nextTick(warmCard) end,
+            hold_keep_menu_open = true,
+            hold_callback = function() previewCard({ [OVERLAY_SIZE] = size }) end,
         }
     end
     return items
@@ -414,6 +482,8 @@ local function addWallpaperItems(ss_items)
                     radio = true,
                     checked_func = function() return getFixedFrame() == nil end,
                     callback = function() G_reader_settings:delSetting(FIXED); warmFrame() end,
+                    hold_keep_menu_open = true,
+                    hold_callback = function() previewCard({ [FIXED] = false, [COVER_FRAME] = false }) end,
                 },
             }
             for _i, name in ipairs(listFrames()) do
@@ -422,6 +492,8 @@ local function addWallpaperItems(ss_items)
                     radio = true,
                     checked_func = function() return getFixedFrame() == name end,
                     callback = function() G_reader_settings:saveSetting(FIXED, name); warmFrame() end,
+                    hold_keep_menu_open = true,
+                    hold_callback = function() previewCard({ [FIXED] = name, [COVER_FRAME] = false }) end,
                 }
             end
             return items
@@ -435,6 +507,17 @@ local function addWallpaperItems(ss_items)
         end,
         help_text = _("A picture (dogear, ribbon...) on the top right corner of the cover of the card, from settings/custombg/sleep or settings/dogears. Also used by the east swipe."),
         sub_item_table_func = overlayMenuItems,
+    })
+    -- the card of the east swipe, to try the frame and the picture without leaving the settings. Only with a book open
+    table.insert(wallpaper.sub_item_table, {
+        text = _("Preview cover card"),
+        help_text = _("Shows the cover card of the east swipe over the page. Tap or swipe to close it."),
+        enabled_func = function()
+            local rui = require("apps/reader/readerui").instance
+            return rui ~= nil and rui.document ~= nil and rui.pagetextinfo ~= nil
+        end,
+        keep_menu_open = true,
+        callback = function() previewCard() end,
     })
 end
 
