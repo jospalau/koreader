@@ -49,6 +49,7 @@ local MAX_CHARS  = 280 -- long quotes truncated on a word boundary
 local _cache    -- { key = <string>, data = <quote table> | false }
 local _nonce    = 0   -- session nonce; reroll() bumps it (in-memory only)
 local _last_text      -- untruncated text of the last shown quote
+local _last_fp        -- book of the last shown quote
 -- Per-book %quote token (issue #174): a separate cache so the token's random
 -- per-book pick is independent of the module's daily all-books pick. Keyed by
 -- "<filepath>:<book_nonce>"; rerollBook() bumps the nonce so a re-selection of
@@ -622,6 +623,7 @@ function Quotes.ofTheDay()
                 and type(stored.data) == "table" then
             _cache = { key = key, data = stored.data }
             _last_text = stored.data.text
+            _last_fp = stored.data.filepath
             return stored.data
         end
     end
@@ -643,6 +645,24 @@ function Quotes.ofTheDay()
         end
         local all = total + #files
         if all == 0 then return nil end
+        -- After a tap (reroll): jump to a random quote from a DIFFERENT book
+        if _nonce > 0 then
+            local others, before = {}, 0
+            for _i, b in ipairs(pool) do
+                if b.fp ~= _last_fp then
+                    others[#others + 1] = { before = before, n = b.n }
+                end
+                before = before + b.n
+            end
+            -- quotes files count as one more "book"
+            if #files > 0 and (_last_fp ~= nil or total == 0) then
+                others[#others + 1] = { before = total, n = #files }
+            end
+            if #others > 0 then
+                local o = others[math.random(#others)]
+                return Quotes._pickAt(pool, total, files, o.before + math.random(o.n))
+            end
+        end
         local k
         if Quotes.readRefresh() == "open" then
             k = math.random(all)
@@ -657,6 +677,7 @@ function Quotes.ofTheDay()
     end
     if pick then
         _last_text = pick.text
+        _last_fp = pick.filepath
         data = {
             text = truncateQuote(pick.text), title = pick.title,
             -- The whole highlight, when text above is shortened: tapping a
