@@ -1,15 +1,15 @@
 -- cover-card-lockscreen.lua
--- Saves the cover card (PageTextInfo:buildCoverCardContent) as a JPG image when a book is closed,
+-- Saves the cover card (PageTextInfo:buildCoverCardContent) as a PNG image when a book is closed,
 -- on every device. On Android it is also saved on suspend (screen off or leaving KOReader) and set as the lock
 -- screen wallpaper (needs a KOReader built with the android.permission.SET_WALLPAPER permission).
 -- On Android the image is the cover over the whole screen with the page / read / today line; on the other
 -- devices it is the cover card.
--- Goes in plugins/pagetextinfo.koplugin/ (loaded by main.lua). The image is koreader/settings/lockscreen_card.jpg
+-- Goes in plugins/pagetextinfo.koplugin/ (loaded by main.lua). The image is koreader/settings/lockscreen_card.png
 
 local userpatch = require("userpatch")
 
--- JPG on every device (much faster to encode than PNG). The sync app pulls this same file
-local FILE_NAME = "lockscreen_card.jpg"
+-- PNG on every device (lossless). The sync app pulls this same file
+local FILE_NAME = "lockscreen_card.png"
 
 -- Android lock screen, cover over the whole screen: true shows the whole cover (stretched to the screen),
 -- false keeps its proportions and cuts what does not fit
@@ -143,15 +143,8 @@ local function saveCard(pti)
             if not content then error(reason, 0) end
             content:paintTo(bb, 0, 0)
         end
-        -- the JPG encoder does not take gray buffers (screens without color)
-        if not Device:hasColorScreen() then
-            local rgb = Blitbuffer.new(bb:getWidth(), bb:getHeight(), Blitbuffer.TYPE_BBRGB24)
-            rgb:blitFrom(bb, 0, 0, 0, 0, bb:getWidth(), bb:getHeight())
-            bb:free()
-            bb = rgb
-        end
-        local written, write_err = bb:writeToFile(tmp, "jpg", 90)
-        if not written then error(write_err or "could not write the JPG", 0) end
+        local written, write_err = bb:writePNG(tmp)
+        if not written then error(write_err or "writePNG failed", 0) end
         assert(os.rename(tmp, path))
     end)
 
