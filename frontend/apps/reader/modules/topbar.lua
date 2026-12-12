@@ -2244,7 +2244,7 @@ function TopBar:onFrontlightWarmthChanged() self:refreshWarmthIndicator() end
 -- TopBar.INDICATOR_SHIFT_LEFT = 4 -- before: MARGIN_SIDES - 4, so 6 dp, or 16 dp on Android
 TopBar.INDICATOR_LEFT = 6
 -- Android (curved screen): a bit further right so the curve does not hide the indicator
-TopBar.INDICATOR_LEFT_ANDROID = 16
+TopBar.INDICATOR_LEFT_ANDROID = 24
 TopBar.INDICATOR_TOP = 6 -- was 3, too close to the top edge
 -- With the bar enabled the indicator sits on the title line; this lowers it a little from there (dp)
 TopBar.INDICATOR_ENABLED_DOWN = 3
