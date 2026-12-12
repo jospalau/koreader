@@ -1932,9 +1932,16 @@ patchReloadDocument()
 patchReaderInit()
 patchReaderOnClose()
 
--- Exposed so that other menus (the "Page text info" menu of pagetextinfo.koplugin) can embed these settings too.
--- Needed because this patch registers its own menu entry by hooking FileManagerMenu.init, which is too late for
--- the first file manager of a session when the patch is loaded from a plugin.
-package.loaded["bookloadcover_menu"] = BookLoadCoverMenu
+-- Loaded from a plugin, this patch runs when the first file manager (or reader) of the session is already being
+-- built, too late for the init hooks above: its menu is registered here
+UIManager:nextTick(function()
+	local FileManager = safeRequire("apps/filemanager/filemanager")
+	if FileManager and FileManager.instance then
+		registerMenuToMainMenu(FileManager.instance.menu)
+	end
+	if ReaderUI.instance then
+		registerMenuToMainMenu(ReaderUI.instance.menu)
+	end
+end)
 
 info("initialized successfully")
