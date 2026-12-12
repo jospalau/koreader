@@ -101,6 +101,40 @@ end
 
 -- assigned below (it needs getPlugin)
 local warmCard
+-- defined below
+local getPlugin
+
+-- Preview with no book open (file manager): the card saved when the last book was closed
+local function showSavedCard()
+    local P, snap = getPlugin()
+    if not P then
+        logger.dbg("[genre-cover-sleepscreen] no preview:", snap)
+        return
+    end
+    local content = P:buildCoverCardContent(false, true, snap, coverAsFrame())
+    if not content then return end
+    local Geom = require("ui/geometry")
+    local GestureRange = require("ui/gesturerange")
+    local Device = require("device")
+    local full = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+    local popup = require("ui/widget/container/inputcontainer"):new{ dimen = full, content }
+    popup.dithered = true
+    popup.ges_events = {
+        TapClose = { GestureRange:new{ ges = "tap", range = full } },
+        SwipeClose = { GestureRange:new{ ges = "swipe", range = full } },
+    }
+    if Device:hasKeys() then
+        popup.key_events = { AnyKeyPressed = { { Device.input.group.Any } } }
+    end
+    local function close()
+        UIManager:close(popup, "full")
+        return true
+    end
+    popup.onTapClose = close
+    popup.onSwipeClose = close
+    popup.onAnyKeyPressed = close
+    UIManager:show(popup)
+end
 
 -- The card of the east swipe from the menu: everything that is over the reader (the menu) is taken out of the window
 -- stack (not closed) while the card is shown, and put back as it was when the card closes (tap, swipe, Escape...)
@@ -109,11 +143,17 @@ local function previewCard(try)
     UIManager:nextTick(function()
         local rui = require("apps/reader/readerui").instance
         local pti = rui and rui.document and rui.pagetextinfo
-        if not (pti and pti.showCoverCardPopup) then return end
+        local home = rui
+        if not rui then
+            home = require("apps/filemanager/filemanager").instance
+            if not home then return end
+        elseif not (pti and pti.showCoverCardPopup) then
+            return
+        end
         local stack = UIManager._window_stack
         local base
         for i = #stack, 1, -1 do
-            if stack[i].widget == rui then base = i break end
+            if stack[i].widget == home then base = i break end
         end
         if not base then return end
         local hidden = {}
@@ -141,7 +181,7 @@ local function previewCard(try)
                 G_reader_settings:saveSetting(key, value)
             end
         end
-        local ok, err = pcall(pti.showCoverCardPopup, pti)
+        local ok, err = pcall(pti and pti.showCoverCardPopup or showSavedCard, pti)
         for key, old in pairs(saved) do
             if old[1] == nil then
                 G_reader_settings:delSetting(key)
@@ -152,7 +192,12 @@ local function previewCard(try)
         UIManager.show = own_show
         if not ok then logger.warn("[genre-cover-sleepscreen] preview failed:", err) end
         if not popup then
-            restore() -- no card (a book without cover)
+            restore() -- no card (a book without cover, or no saved card)
+            if not pti then
+                UIManager:show(require("ui/widget/notification"):new{
+                    text = _("No saved cover card: open and close a book first"),
+                })
+            end
             return
         end
         UIManager:setDirty("all", "full")
@@ -229,7 +274,7 @@ end
 -- Where the card comes from. Book open: the plugin of the reader. Otherwise (file manager): the card saved when the last
 -- book was closed (main.lua of the plugin, PageTextInfo:saveCardSnapshot), if it is the last book of the history.
 -- Returns plugin, snapshot (nil when the book is open); or nil, why (it goes to the log)
-local function getPlugin()
+function getPlugin()
     local ok, pti, snap = pcall(function()
         local rui = require("apps/reader/readerui").instance
         if rui then
@@ -419,6 +464,73 @@ else
     logger.warn("[genre-cover-sleepscreen] could not hook ui/screensaver:", Screensaver)
 end
 
+-- The options of the card, for the Wallpaper menu and for the Page text info menu (some devices have no
+-- Screen > Sleep screen menu). 'enabled' greys out the frame options; nil: always enabled
+local function cardItems(enabled)
+    local items = {}
+    table.insert(items, {
+        text = _("Cover of the book as frame (instead of the genre one)"),
+        help_text = _("On the sleep screen, the frame around the card is the cover of the book itself, stretched to the screen (only its edges are shown), instead of the picture of its genre. It needs no picture in settings/custombg. Also used by the east swipe."),
+        enabled_func = enabled,
+        checked_func = coverAsFrame,
+        callback = function()
+            G_reader_settings:saveSetting(COVER_FRAME, not coverAsFrame())
+        end,
+    })
+    table.insert(items, {
+        text_func = function()
+            local fixed = getFixedFrame()
+            return _("Genre frame: ") .. (fixed and fixed:gsub("%.%w+$", "") or _("main genre of the book"))
+        end,
+        help_text = _("Which picture of settings/custombg is the frame: the one that matches the main genre of the book, or a fixed one for every book (the genre is then not used). Also used by the east swipe."),
+        enabled_func = enabled,
+        sub_item_table_func = function()
+            local items = {
+                {
+                    text = _("Main genre of the book"),
+                    radio = true,
+                    checked_func = function() return getFixedFrame() == nil end,
+                    callback = function() G_reader_settings:delSetting(FIXED); warmFrame() end,
+                    hold_keep_menu_open = true,
+                    hold_callback = function() previewCard({ [FIXED] = false, [COVER_FRAME] = false }) end,
+                },
+            }
+            for _i, name in ipairs(listFrames()) do
+                items[#items + 1] = {
+                    text = (name:gsub("%.%w+$", "")),
+                    radio = true,
+                    checked_func = function() return getFixedFrame() == name end,
+                    callback = function() G_reader_settings:saveSetting(FIXED, name); warmFrame() end,
+                    hold_keep_menu_open = true,
+                    hold_callback = function() previewCard({ [FIXED] = name, [COVER_FRAME] = false }) end,
+                }
+            end
+            return items
+        end,
+    })
+    -- no enabled_func: the picture is also on the card of the east swipe
+    table.insert(items, {
+        text_func = function()
+            local f = getOverlay()
+            return _("Picture on the cover: ") .. (f and f:match("([^/]+)%.%w+$") or _("none"))
+        end,
+        help_text = _("A picture (dogear, ribbon...) on the top right corner of the cover of the card, from settings/custombg/sleep or settings/dogears. Also used by the east swipe."),
+        sub_item_table_func = overlayMenuItems,
+    })
+    -- the card of the east swipe, to try the frame and the picture without leaving the settings
+    table.insert(items, {
+        text = _("Preview cover card"),
+        help_text = _("Shows the cover card of the east swipe over the page (in the file manager, the one of the last book). Tap or swipe to close it."),
+        enabled_func = function()
+            local rui = require("apps/reader/readerui").instance
+            return rui == nil or (rui.document ~= nil and rui.pagetextinfo ~= nil)
+        end,
+        keep_menu_open = true,
+        callback = function() previewCard() end,
+    })
+    return items
+end
+
 --MENU (Settings > Screen > Sleep screen > Wallpaper)
 local function addWallpaperItems(ss_items)
     if type(ss_items) ~= "table" then return end
@@ -480,66 +592,9 @@ local function addWallpaperItems(ss_items)
             G_reader_settings:saveSetting(SETTING, not isOn())
         end,
     })
-    table.insert(wallpaper.sub_item_table, {
-        text = _("Cover of the book as frame (instead of the genre one)"),
-        help_text = _("On the sleep screen, the frame around the card is the cover of the book itself, stretched to the screen (only its edges are shown), instead of the picture of its genre. It needs no picture in settings/custombg. Also used by the east swipe."),
-        enabled_func = isOn,
-        checked_func = coverAsFrame,
-        callback = function()
-            G_reader_settings:saveSetting(COVER_FRAME, not coverAsFrame())
-        end,
-    })
-    table.insert(wallpaper.sub_item_table, {
-        text_func = function()
-            local fixed = getFixedFrame()
-            return _("Genre frame: ") .. (fixed and fixed:gsub("%.%w+$", "") or _("main genre of the book"))
-        end,
-        help_text = _("Which picture of settings/custombg is the frame: the one that matches the main genre of the book, or a fixed one for every book (the genre is then not used). Also used by the east swipe."),
-        enabled_func = isOn,
-        sub_item_table_func = function()
-            local items = {
-                {
-                    text = _("Main genre of the book"),
-                    radio = true,
-                    checked_func = function() return getFixedFrame() == nil end,
-                    callback = function() G_reader_settings:delSetting(FIXED); warmFrame() end,
-                    hold_keep_menu_open = true,
-                    hold_callback = function() previewCard({ [FIXED] = false, [COVER_FRAME] = false }) end,
-                },
-            }
-            for _i, name in ipairs(listFrames()) do
-                items[#items + 1] = {
-                    text = (name:gsub("%.%w+$", "")),
-                    radio = true,
-                    checked_func = function() return getFixedFrame() == name end,
-                    callback = function() G_reader_settings:saveSetting(FIXED, name); warmFrame() end,
-                    hold_keep_menu_open = true,
-                    hold_callback = function() previewCard({ [FIXED] = name, [COVER_FRAME] = false }) end,
-                }
-            end
-            return items
-        end,
-    })
-    -- no enabled_func: the picture is also on the card of the east swipe
-    table.insert(wallpaper.sub_item_table, {
-        text_func = function()
-            local f = getOverlay()
-            return _("Picture on the cover: ") .. (f and f:match("([^/]+)%.%w+$") or _("none"))
-        end,
-        help_text = _("A picture (dogear, ribbon...) on the top right corner of the cover of the card, from settings/custombg/sleep or settings/dogears. Also used by the east swipe."),
-        sub_item_table_func = overlayMenuItems,
-    })
-    -- the card of the east swipe, to try the frame and the picture without leaving the settings. Only with a book open
-    table.insert(wallpaper.sub_item_table, {
-        text = _("Preview cover card"),
-        help_text = _("Shows the cover card of the east swipe over the page. Tap or swipe to close it."),
-        enabled_func = function()
-            local rui = require("apps/reader/readerui").instance
-            return rui ~= nil and rui.document ~= nil and rui.pagetextinfo ~= nil
-        end,
-        keep_menu_open = true,
-        callback = function() previewCard() end,
-    })
+    for _i, item in ipairs(cardItems(isOn)) do
+        table.insert(wallpaper.sub_item_table, item)
+    end
 end
 
 local function safely(fn, ...)
@@ -557,3 +612,22 @@ dofile = function(path, ...)
     end
     return res
 end
+
+--MENU (Page text info > Cover card): the same options, for the devices without the Sleep screen menu. They are not
+-- greyed out by 'Genre frame cover card' there: they are also used by the east swipe
+require("userpatch").registerPatchPluginFunc("pagetextinfo", function(plugin)
+    if plugin._genre_cover_menu_patched then return end
+    plugin._genre_cover_menu_patched = true
+
+    local og_add = plugin.addToMainMenu
+    plugin.addToMainMenu = function(self, menu_items)
+        og_add(self, menu_items)
+        local root = menu_items.pagetextinfo
+        if root and root.sub_item_table then
+            table.insert(root.sub_item_table, {
+                text = _("Cover card"),
+                sub_item_table = cardItems(),
+            })
+        end
+    end
+end)
