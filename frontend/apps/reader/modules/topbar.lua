@@ -200,11 +200,13 @@ local SQ3 = require("lua-ljsqlite3/init")
 -- CornerIcon
 -- ==========================================================================
 
--- Corner mark: a small triangle in the right corner of the screen (a dog-ear
--- look). setText() takes the mode:
---   "free_double_tap": a solid triangle
---   "vocabulary":      a triangle with a white diagonal stripe
---   "":                nothing
+-- Corner mark in the right corner of the screen. setText() takes the mode:
+--   "free_double_tap" / "vocabulary" / "" (nothing)
+-- and the setting "corner_mark_style" (Top bar menu) takes the design:
+--                 free_double_tap           vocabulary
+--   "classic":    solid triangle (dog-ear)  triangle with a white diagonal stripe
+--   "bracket":    an L in the corner        two nested L
+--   "symbols":    two dots (two taps)       the same two dots, underlined (highlight)
 -- It sits in the top right corner, or in the bottom right one when the caller
 -- paints it in the lower half of the screen (the bar is at the top or the
 -- bookmark dog-ear is showing). It is drawn with plain rectangles, so there are
@@ -221,6 +223,16 @@ end
 local CornerIcon = Widget:extend{
     kind = "",
 }
+
+-- Read once and kept in the class, so the marks of the file manager (which has no top bar settings
+-- loaded) use the same design. The menu changes CornerIcon.style directly
+local function cornerMarkStyle()
+    if CornerIcon.style == nil then
+        local settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/topbar.lua")
+        CornerIcon.style = settings:readSetting("corner_mark_style") or "classic"
+    end
+    return CornerIcon.style
+end
 
 function CornerIcon:init()
     self.dimen = Geom:new()
@@ -241,8 +253,16 @@ function CornerIcon:paintTo(bb, x, y)
     local size = cornerMarkSize()
     local width, height = Screen:getWidth(), Screen:getHeight()
     local top = y < height / 2
-    local stripe = math.max(2, math.floor(size * 0.25)) -- width of the stripe and of the gap
     self.dimen.x, self.dimen.y = x, y
+    local style = cornerMarkStyle()
+    if style == "bracket" then
+        self:paintBracket(bb, size, top)
+        return
+    elseif style == "symbols" then
+        self:paintSymbols(bb, size, top)
+        return
+    end
+    local stripe = math.max(2, math.floor(size * 0.25)) -- width of the stripe and of the gap
     -- One row at a time: a row is shorter the further it is from the corner
     for i = 0, size - 1 do
         local row_w = size - i
@@ -257,6 +277,57 @@ function CornerIcon:paintTo(bb, x, y)
             end
         else
             bb:paintRect(width - row_w, row_y, row_w, 1, Blitbuffer.COLOR_BLACK)
+        end
+    end
+end
+
+-- A black rectangle placed from the corner: "right" pixels away from the right edge and "edge" pixels away
+-- from the top (or bottom) edge, so every design mirrors itself in the lower corner
+local function paintFromCorner(bb, top, right, edge, w, h)
+    local x = Screen:getWidth() - right - w
+    local y = top and edge or (Screen:getHeight() - edge - h)
+    bb:paintRect(x, y, w, h, Blitbuffer.COLOR_BLACK)
+end
+
+-- L shaped frame of the corner
+function CornerIcon:paintBracket(bb, size, top)
+    local t = math.max(2, math.floor(size * 0.16)) -- thickness
+    local len = math.floor(size * 0.80)            -- length of the arms
+    local inset = math.floor(size * 0.12)          -- away from the edges (curved screens)
+    local count = self.kind == "vocabulary" and 2 or 1
+    for n = 0, count - 1 do
+        local o = inset + n * 2 * t -- the inner L leaves a white gap as wide as the line
+        local arm = len - n * 2 * t
+        paintFromCorner(bb, top, o, o, arm, t) -- horizontal
+        paintFromCorner(bb, top, o, o, t, arm) -- vertical
+    end
+end
+
+-- Two dots for the two taps; for the vocabulary the same dots, underlined like a highlighted word
+function CornerIcon:paintSymbols(bb, size, top)
+    local inset = math.floor(size * 0.12)
+    local r = math.max(2, math.floor(size * 0.17))
+    local gap = math.max(2, math.floor(size * 0.12))
+    local t = math.max(2, math.floor(size * 0.13))
+    local d = 2 * r + 1
+    local dots_edge = inset
+    if self.kind == "vocabulary" then
+        -- the line is under the dots in both corners, so in the lower one the dots move up
+        local line_edge = inset
+        if top then
+            line_edge = inset + d + t
+        else
+            dots_edge = inset + 2 * t
+        end
+        paintFromCorner(bb, top, inset, line_edge, 2 * d + gap, t)
+    end
+    for n = 0, 1 do
+        local right = inset + n * (d + gap)
+        -- a disc, one row at a time
+        for dy = -r, r do
+            -- r + 0.5: no single pixel sticking out at the top and bottom
+            local hw = math.floor(math.sqrt((r + 0.5) * (r + 0.5) - dy * dy))
+            paintFromCorner(bb, top, right + r - hw, dots_edge + r + dy, 2 * hw + 1, 1)
         end
     end
 end
@@ -2687,6 +2758,22 @@ function TopBar:onSetPageTopAndBottomMargin() self:refreshMarginIndicator() end
 -- Refresh events
 -- ==========================================================================
 
+-- A bookmark moves the corner mark between the top and the bottom corner, but ReaderBookmark:onToggleBookmark()
+-- only refreshes the dog-ear region (top right), so the lower corner was painted but not shown on screen.
+-- On the next tick, when view.dogear_visible is already updated, both corners are refreshed.
+-- Returns nothing so the event keeps going
+function TopBar:onAnnotationsModified()
+    UIManager:nextTick(function()
+        if not (self.ui and self.ui.document) then return end
+        local size = cornerMarkSize() + Screen:scaleBySize(2)
+        for __, corner_y in ipairs({ 0, Screen:getHeight() - size }) do
+            UIManager:setDirty(self.view.dialog, function()
+                return "ui", Geom:new{ x = Screen:getWidth() - size, y = corner_y, w = size, h = size }
+            end)
+        end
+    end)
+end
+
 function TopBar:onFrontlightStateChanged()
     local top_widget_container = UIManager:getTopmostVisibleWidget() or {}
     if not Device.screen_saver_mode and top_widget_container.name == "ReaderUI" then
@@ -4157,6 +4244,35 @@ cord (light), like a lamp pull cord, only with the light on: one bead per step (
                     UIManager:setDirty("all", "ui")
                     return true
                 end,
+            },
+            {
+                text_func = function()
+                    local names = { bracket = _("brackets"), symbols = _("symbols") }
+                    return T(_("Corner mark style: %1"), names[cornerMarkStyle()] or _("classic"))
+                end,
+                help_text = _([[Mark in the right corner for free double tap and for highlight vocabulary.]]),
+                sub_item_table = (function()
+                    local items = {}
+                    for __, style in ipairs({
+                        { "classic", _("Classic (triangle / striped triangle)") },
+                        { "bracket", _("Brackets (one L / two L)") },
+                        { "symbols", _("Symbols (two dots / underlined dots)") },
+                    }) do
+                        table.insert(items, {
+                            text = style[2],
+                            radio = true,
+                            checked_func = function() return cornerMarkStyle() == style[1] end,
+                            callback = function()
+                                CornerIcon.style = style[1]
+                                self.settings:saveSetting("corner_mark_style", style[1])
+                                self.settings:flush()
+                                self:toggleBar()
+                                UIManager:setDirty("all", "ui")
+                            end,
+                        })
+                    end
+                    return items
+                end)(),
             },
             {
                 text = _("Show battery and memory info"),
