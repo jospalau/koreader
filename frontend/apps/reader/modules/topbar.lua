@@ -2341,6 +2341,10 @@ function TopBar:paintLightAndMarginIndicator(bb, x, y)
         self:paintCompactIndicator(bb, text_x, center_y)
         return
     end
+    if self:getIndicatorStyle() == "badges" then
+        self:paintBadgesIndicator(bb, text_x, center_y)
+        return
+    end
     -- Hanging style: strips (see paintHangingIndicator). Minimal / hidden: they hang from the top edge of the
     -- screen. Bar enabled: they start where the ● of the classic indicator starts (the title line), a bit lower
     if self:getIndicatorStyle() == "hanging" then
@@ -2382,6 +2386,9 @@ function TopBar:getIndicatorWidth()
     end
     if self:getIndicatorStyle() == "hanging" then
         return self:getHangingIndicatorWidth()
+    end
+    if self:getIndicatorStyle() == "badges" then
+        return self:getBadgesIndicatorWidth()
     end
     return self.test_light_text:getSize().w + self:getWarmMarkWidth()
 end
@@ -2744,6 +2751,113 @@ function TopBar:paintHangingIndicator(bb, left, top)
         end
         local cx = left + m.w + m.gap + m.r
         self:paintHangingCord(bb, cx, top, m, step, self.warm_on)
+    end
+end
+
+-- ==========================================================================
+-- Badges indicator: a square for the page (margins) and a circle for the light, each with its number
+-- ==========================================================================
+--
+--    square: number = margin preset ("-" no preset). Solid = margins of the preset, outline = they are not
+--    circle: only with the light on. Number = frontlight step (a small dot: another level).
+--            Solid = warm light, outline = not warm
+--
+-- Drawn with paintRect only: the digits are a 3x5 pixel font, so no fonts are needed
+TopBar.BADGE_SIZE = 14 -- side of the square and diameter of the circle, in dp
+TopBar.BADGE_GAP = 3   -- between both
+
+-- Rows of each glyph, 3 bits per row (4 = left, 2 = middle, 1 = right)
+local BADGE_GLYPHS = {
+    ["1"] = { 2, 6, 2, 2, 7 },
+    ["2"] = { 7, 1, 7, 4, 7 },
+    ["3"] = { 7, 1, 7, 1, 7 },
+    ["4"] = { 5, 5, 7, 1, 1 },
+    ["-"] = { 0, 0, 7, 0, 0 },
+}
+
+function TopBar:getBadgeMetrics()
+    local m = {}
+    -- odd size, so the circle and the glyph have a middle pixel
+    m.side = math.floor(Screen:scaleBySize(TopBar.BADGE_SIZE) / 2) * 2 + 1
+    m.t = math.max(1, math.floor(Screen:scaleBySize(1.5) + 0.5)) -- outline
+    m.cell = math.max(1, math.floor(m.side * 0.6 / 5))         -- one pixel of the glyph
+    m.gap = Screen:scaleBySize(TopBar.BADGE_GAP)
+    return m
+end
+
+function TopBar:getBadgesIndicatorWidth()
+    local m = self:getBadgeMetrics()
+    if self.frontlight and self.frontlight ~= "" then
+        return 2 * m.side + m.gap
+    end
+    return m.side
+end
+
+-- A glyph centered in the badge whose top left corner is (left, top)
+function TopBar:paintBadgeGlyph(bb, left, top, m, glyph, color)
+    local rows = BADGE_GLYPHS[glyph]
+    if not rows then return end
+    local x0 = left + math.floor((m.side - 3 * m.cell) / 2)
+    local y0 = top + math.floor((m.side - 5 * m.cell) / 2)
+    for row, bits in ipairs(rows) do
+        for col = 0, 2 do
+            if math.floor(bits / 2 ^ (2 - col)) % 2 == 1 then
+                bb:paintRect(x0 + col * m.cell, y0 + (row - 1) * m.cell, m.cell, m.cell, color)
+            end
+        end
+    end
+end
+
+function TopBar:paintBadgesIndicator(bb, left, center_y)
+    local m = self:getBadgeMetrics()
+    local black, white = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
+    local side, t = m.side, m.t
+    local half = math.floor(side / 2)
+    local top = center_y - half
+
+    -- margins
+    local preset = self:getCurrentPresetText()
+    local match = self:marginsMatchTopBar()
+    if match then
+        bb:paintRect(left, top, side, side, black)
+    else
+        bb:paintRect(left, top, side, t, black)
+        bb:paintRect(left, top + side - t, side, t, black)
+        bb:paintRect(left, top, t, side, black)
+        bb:paintRect(left + side - t, top, t, side, black)
+    end
+    self:paintBadgeGlyph(bb, left, top, m, preset ~= "" and preset or "-", match and white or black)
+
+    -- light
+    if not (self.frontlight and self.frontlight ~= "") then return end
+    local cleft = left + side + m.gap
+    local cx = cleft + half
+    if self.warm_on then
+        for dy = -half, half do
+            local hw = math.floor(math.sqrt((half + 0.5) * (half + 0.5) - dy * dy))
+            bb:paintRect(cx - hw, center_y + dy, 2 * hw + 1, 1, black)
+        end
+    else
+        local ri = half - t
+        for dy = -half, half do
+            local hw = math.floor(math.sqrt((half + 0.5) * (half + 0.5) - dy * dy))
+            if math.abs(dy) > ri then
+                bb:paintRect(cx - hw, center_y + dy, 2 * hw + 1, 1, black)
+            else
+                local ihw = math.floor(math.sqrt((ri + 0.5) * (ri + 0.5) - dy * dy))
+                bb:paintRect(cx - hw, center_y + dy, hw - ihw, 1, black)
+                bb:paintRect(cx + ihw + 1, center_y + dy, hw - ihw, 1, black)
+            end
+        end
+    end
+    local color = self.warm_on and white or black
+    local step = self:getLightLevelText()
+    if BADGE_GLYPHS[step] then
+        self:paintBadgeGlyph(bb, cleft, top, m, step, color)
+    else
+        -- another level (or "Show frontlight step" off): a dot in the middle
+        local d = m.cell + 2 * math.floor(m.cell / 2)
+        bb:paintRect(cx - math.floor(d / 2), center_y - math.floor(d / 2), d, d, color)
     end
 end
 
@@ -4163,7 +4277,7 @@ Drawn by the top bar itself, it does not need a modified TextWidget.]]),
             {
                 text_func = function()
                     local style = self:getIndicatorStyle()
-                    local names = { compact = _("compact drawing"), hanging = _("hanging strips") }
+                    local names = { compact = _("compact drawing"), hanging = _("hanging strips"), badges = _("badges") }
                     return T(_("Indicator style: %1"), names[style] or _("classic"))
                 end,
                 enabled_func = function()
@@ -4192,6 +4306,20 @@ pips under the page: the margin presets, the long one is the current one
 sun next to it with the light on: 4 rays step 1, 8 rays step 2, half filled disc = warm light]]),
                         callback = function()
                             self.settings:saveSetting("indicator_style", "compact")
+                            self.settings:flush()
+                            self:toggleBar()
+                            UIManager:setDirty("all", "ui")
+                        end,
+                    },
+                    {
+                        text = _("Badges"),
+                        radio = true,
+                        checked_func = function() return self:getIndicatorStyle() == "badges" end,
+                        help_text = _([[A square for the margins and a circle for the light:
+square: the margin preset number (- none); solid = margins of the preset, outline = they are not
+circle, only with the light on: the frontlight step (a dot: another level); solid = warm light]]),
+                        callback = function()
+                            self.settings:saveSetting("indicator_style", "badges")
                             self.settings:flush()
                             self:toggleBar()
                             UIManager:setDirty("all", "ui")
