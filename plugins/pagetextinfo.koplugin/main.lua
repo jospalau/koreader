@@ -7084,7 +7084,7 @@ end
 
 -- Optional picture on top of the cover of the card (a dogear, a ribbon, anything): chosen in the sleep screen menu
 -- (patches/2-genre-cover-sleepscreen.lua), from settings/custombg/sleep or settings/dogears. It goes on the top right
--- corner of the cover, its width being a percentage of the width of the cover. Without picture (or if it fails): the cover
+-- corner of the cover (the bottom right one for a photo cut at its bottom), its width being a percentage of the width of the cover. Without picture (or if it fails): the cover
 function PageTextInfo:addCoverCardOverlay(cover_widget, cover_w, cover_h)
     local name = G_reader_settings:readSetting("genre_cover_overlay")
     if type(name) ~= "string" or name == "" then return cover_widget end
@@ -7095,7 +7095,7 @@ function PageTextInfo:addCoverCardOverlay(cover_widget, cover_w, cover_h)
         local percent = tonumber(G_reader_settings:readSetting("genre_cover_overlay_size")) or 50
         -- it never goes out of the cover
         local max_w = math.floor(cover_w * math.max(10, math.min(100, percent)) / 100)
-        local widget
+        local widget, at_bottom, mid, mid_y
         if path:lower():match("%.svg$") then
             local side = math.min(max_w, cover_h)
             widget = ImageWidget:new{ file = path, width = side, height = side, scale_factor = 0, alpha = true }
@@ -7110,13 +7110,47 @@ function PageTextInfo:addCoverCardOverlay(cover_widget, cover_w, cover_h)
                 local scale = math.min(max_w / bb:getWidth(), cover_h / bb:getHeight())
                 local w = math.max(1, math.floor(bb:getWidth() * scale))
                 local h = math.max(1, math.floor(bb:getHeight() * scale))
-                c = { key = key, bb = RenderImage:scaleBlitBuffer(bb, w, h, true) }
+                local scaled = RenderImage:scaleBlitBuffer(bb, w, h, true)
+                -- a picture cut at its bottom (a photo) has that edge painted; a ribbon or a corner does not
+                local sw, sh, painted = scaled:getWidth(), scaled:getHeight(), 0
+                for x = 0, sw - 1 do
+                    if scaled:getPixel(x, sh - 1):getColorRGB32().alpha > 127 then painted = painted + 1 end
+                end
+                -- where the painted part is: a ribbon or a photo only fills a part of its transparent picture
+                local function isPainted(x, y) return scaled:getPixel(x, y):getColorRGB32().alpha > 20 end
+                local left, right, top, bottom = sw, -1, sh, -1
+                for x = 0, sw - 1 do
+                    for y = 0, sh - 1 do
+                        if isPainted(x, y) then
+                            left, right, top = math.min(left, x), x, math.min(top, y)
+                            for y2 = sh - 1, y, -1 do
+                                if isPainted(x, y2) then bottom = math.max(bottom, y2) break end
+                            end
+                            break
+                        end
+                    end
+                end
+                if right < 0 then left, right, top, bottom = 0, sw - 1, 0, sh - 1 end
+                c = { key = key, bb = scaled, at_bottom = painted > sw * 0.25,
+                    mid = (left + right + 1) / 2, mid_y = (top + bottom + 1) / 2 }
                 PageTextInfo._overlay_cache = c
             end
             -- the picture belongs to the cache: the widget does not free it
             widget = ImageWidget:new{ image = c.bb, image_disposable = false, alpha = true }
+            at_bottom, mid, mid_y = c.at_bottom, c.mid, c.mid_y
         end
-        widget.overlap_offset = { cover_w - widget:getSize().w, 0 }
+        local size = widget:getSize()
+        local x, y = cover_w - size.w, at_bottom and cover_h - size.h or 0
+        -- "center": what is painted goes to the middle from left to right (top or bottom as before);
+        -- "middle": to the middle of the cover in both directions
+        local position = G_reader_settings:readSetting("genre_cover_overlay_position")
+        if position == "center" or position == "middle" then
+            x = math.floor(cover_w / 2 - (mid or size.w / 2))
+        end
+        if position == "middle" then
+            y = math.floor(cover_h / 2 - (mid_y or size.h / 2))
+        end
+        widget.overlap_offset = { x, y }
         return widget
     end)
     if not (ok and overlay) then
@@ -7212,12 +7246,17 @@ function PageTextInfo:buildCoverCardContent(opaque, hollow, snap, cover_as_frame
     local max_text_h = math.floor(line_h * cfg.height_fill)
     -- the biggest size at which the line fits the width of the cover and the height of the box
     local size = cfg.font_size
-    while size > cfg.min_font_size do
+    local function fits()
         local w = TextWidget:new{ text = page_text, face = SessionOverlay.getFace(face_source, size), padding = 0 }
         local sz = w:getSize()
         w:free()
-        if sz.w <= max_text_w and sz.h <= max_text_h then break end
-        size = size - 1
+        return sz.w <= max_text_w and sz.h <= max_text_h
+    end
+    while size > cfg.min_font_size and not fits() do size = size - 1 end
+    -- still too long (it would be cut with "..."): shorter text, "102/559  ·  18%  ·  2.1% today", and smaller if needed
+    if not fits() then
+        page_text = page_text:gsub("^Page (.-) of (.-)  ·  (%d+%%) read", "%1/%2  ·  %3")
+        while size > 8 and not fits() do size = size - 1 end
     end
 
     local line_widget = TextWidget:new{

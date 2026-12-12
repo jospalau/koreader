@@ -71,6 +71,7 @@ end
 -- picture on top of the cover ("folder/file" inside settings, drawn by PageTextInfo:addCoverCardOverlay) and its size
 local OVERLAY = "genre_cover_overlay"
 local OVERLAY_SIZE = "genre_cover_overlay_size"
+local OVERLAY_POS = "genre_cover_overlay_position" -- "center", "middle", or not set: on the right
 local OVERLAY_DIRS = { "custombg/sleep", "dogears", "dogear" }
 
 local function getOverlay()
@@ -182,6 +183,26 @@ local function overlayMenuItems()
             callback = function() G_reader_settings:saveSetting(OVERLAY, name); UIManager:nextTick(warmCard) end,
             hold_keep_menu_open = true,
             hold_callback = function() previewCard({ [OVERLAY] = name }) end,
+        }
+    end
+    items[#items].separator = true
+    for _i, position in ipairs({ { text = _("Position: right"), value = false },
+            { text = _("Position: centered"), value = "center" },
+            { text = _("Position: centered middle"), value = "middle" } }) do
+        items[#items + 1] = {
+            text = position.text,
+            radio = true,
+            enabled_func = function() return getOverlay() ~= nil end,
+            checked_func = function() return (G_reader_settings:readSetting(OVERLAY_POS) or false) == position.value end,
+            callback = function()
+                if position.value then
+                    G_reader_settings:saveSetting(OVERLAY_POS, position.value)
+                else
+                    G_reader_settings:delSetting(OVERLAY_POS)
+                end
+            end,
+            hold_keep_menu_open = true,
+            hold_callback = function() previewCard({ [OVERLAY_POS] = position.value }) end,
         }
     end
     items[#items].separator = true
