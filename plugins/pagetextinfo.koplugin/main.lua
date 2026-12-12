@@ -8875,7 +8875,7 @@ end
 -- ============================================================================
 for _, name in ipairs({
     "kobo-style-sleepscreen-banner",
-    "genre_cover_sleepscreen",
+    "genre-cover-sleepscreen",
     "touchmenu-icon-warmup",
     "bookloadcover-plus",
     "bookshelf-overlay",
