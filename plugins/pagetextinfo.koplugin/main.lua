@@ -608,6 +608,7 @@ function PageTextInfo:initGesListener()
                 "readerhighlight_swipe",
                 "two_finger_swipe_north",
                 "two_finger_swipe_south",
+                "two_finger_swipe_west",
             },
             screen_zone = {
                 ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1,
@@ -2456,9 +2457,22 @@ function PageTextInfo:onTwoFingerSwipe(arg, ges)
         self:turnOffLights()
         return true
     end
+    if direction == "west" then
+        -- Two fingers left: the bookmarks screen
+        return self:onShowBookmarksScreen()
+    end
     -- The other directions are not ours: false, so the gesture goes on to the next zone (the action
     -- set in KOReader's gestures for them)
     return false
+end
+
+-- Bookmarks of the book as cards (bookmarks-screen.lua)
+function PageTextInfo:onShowBookmarksScreen()
+    if self.ui and self.ui.document and self.ui.bookmark then
+        local BookmarksScreen = require("bookmarks-screen")
+        UIManager:show(BookmarksScreen:new{ ui = self.ui })
+    end
+    return true
 end
 
 function PageTextInfo:toggleHighlightAllWordsVocabulary(toggle)
