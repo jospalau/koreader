@@ -1,14 +1,16 @@
--- Bookmarks screen as cards, the most recent first, opened with a two finger swipe to the left.
+-- Bookmarks screen as cards, opened with a two finger swipe to the left.
 -- Goes in plugins/pagetextinfo.koplugin/ (used by main.lua: gesture and event).
 --
 --   tap on a card ......... go there
 --   hold on a card ........ KOReader's details window (edit note, edit text, remove)
 --   swipe left / right .... next / previous page
 --   two fingers right ..... close
+--   "Recent" / "By page" ......... order of the list (it is remembered)
 --   "•••" ......................... KOReader's own list (search, select, export...)
 
 local BD = require("ui/bidi")
 local Blitbuffer = require("ffi/blitbuffer")
+local BookmarkBrowser = require("ui/widget/bookmarkbrowser")
 local Device = require("device")
 local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
@@ -42,6 +44,7 @@ local TABS = {
 
 local TEXT_LINES = 4 -- lines of highlighted text on a card
 local NOTE_LINES = 3 -- lines of the note
+local BY_PAGE = "pagetextinfo_bookmarks_by_page" -- setting: list in page order instead of by date
 
 local function S(n) return Screen:scaleBySize(n) end
 
@@ -69,6 +72,31 @@ local function formatDate(datetime)
     local text = tonumber(d) .. " " .. os.date("%b", t)
     if y ~= os.date("%Y") then text = text .. " " .. y end
     return text
+end
+
+local function dayOf(offset)
+    local now = os.date("*t")
+    return os.date("%Y-%m-%d", os.time({ year = now.year, month = now.month, day = now.day - offset, hour = 12 }))
+end
+
+-- Name of the date group of an entry
+local function dateGroup(datetime)
+    local y, m, d = tostring(datetime or ""):match("^(%d+)-(%d+)-(%d+)")
+    if not y then return _("Older") end
+    local day = y .. "-" .. m .. "-" .. d
+    if day >= dayOf(0) then return _("Today") end
+    if day == dayOf(1) then return _("Yesterday") end
+    if day > dayOf(7) then return _("Last 7 days") end
+    local t = os.time({ year = tonumber(y), month = tonumber(m), day = 1, hour = 12 })
+    local text = os.date("%B", t)
+    if y ~= os.date("%Y") then text = text .. " " .. y end
+    return text
+end
+
+-- Same rule as KOReader
+local function bookmarkType(annotation)
+    if not annotation.drawer then return "bookmark" end
+    return annotation.note and "note" or "highlight"
 end
 
 -- The colored strip on the left of a card
@@ -129,47 +157,62 @@ function BookmarksScreen:init()
         }
     end
 
-    -- ReaderBookmark's details window expects its own list to be open: this stands in for it
-    local bookmark = self.ui.bookmark
-    bookmark.sorting_mode = "date" -- the list is not in page order: entries are looked up one by one
-    bookmark.is_reverse_sorting = false
-    bookmark.match_table, bookmark.show_edited_only, bookmark.show_drawer_only = nil, nil, nil
-    self.proxy = {
-        item_table = {},
-        switchItemTable = function() self:reload() end,
-        close_callback = function() self:onClose() end,
-    }
-    bookmark.bookmark_menu = { self.proxy }
-
-    self:loadItems()
-    self.first = 1
-    self:build()
+    self.by_page = G_reader_settings:isTrue(BY_PAGE)
+    self:openList()
 end
 
--- Reads the annotations of the book, the most recent first
+-- Loads the list and shows its first page: the newest entries, or the current position in page order
+function BookmarksScreen:openList()
+    self:loadItems()
+    if not self.by_page then
+        self.first = 1
+        self:build()
+        return
+    end
+    -- with the entry before the current position above it
+    self.first = math.max(1, math.min(self.current_index - 1, #self.items))
+    self:build()
+    -- near the end: fill the page backwards
+    if self.last == #self.items and self.first > 1 then
+        self.first = self:pageStartBefore(#self.items + 1)
+        self:build()
+    end
+end
+
+-- Reads the annotations of the book: the most recent first, or in page order (as they are kept)
 function BookmarksScreen:loadItems()
     local bookmark = self.ui.bookmark
     local all, shown = {}, {}
     local count = { all = 0, highlight = 0, note = 0, bookmark = 0 }
-    for _i, annotation in ipairs(self.ui.annotation.annotations) do
+    for i, annotation in ipairs(self.ui.annotation.annotations) do
         local item = util.tableDeepCopy(annotation)
         item.text_orig = item.text or ""
-        item.type = bookmark.getBookmarkType(item)
-        item.text = bookmark:getBookmarkItemText(item)
+        item.type = bookmarkType(item)
+        item.text = item.text_orig
+        item.anno_idx = i -- position among the annotations of the book (page order)
+        item.datetime_updated = item.datetime_updated or item.datetime
         item.mandatory = bookmark:getBookmarkPageString(item.page)
         count.all = count.all + 1
         count[item.type] = count[item.type] + 1
         table.insert(all, item)
     end
-    table.sort(all, function(a, b) return (a.datetime or "") > (b.datetime or "") end)
+    if not self.by_page then
+        table.sort(all, function(a, b) return (a.datetime or "") > (b.datetime or "") end)
+    end
+    local here = self.by_page
+        and self.ui.annotation:getInsertionIndex({ page = bookmark:getCurrentPageNumber() })
+    local current_index
     for i, item in ipairs(all) do
-        item.idx = i -- position in the list, for the "1 / N" of the details window
+        item.idx = i -- position in the list, for the previous / next of the details window
+        item.bookmark_idx = i
         if self.filter == "all" or self.filter == item.type then
             table.insert(shown, item)
+            if here and not current_index and i >= here then current_index = #shown end
         end
     end
-    self.proxy.item_table = all
+    self.all_items = all
     self.items, self.count = shown, count
+    self.current_index = here and (current_index or #shown + 1)
 end
 
 function BookmarksScreen:buildCard(item, width)
@@ -183,8 +226,15 @@ function BookmarksScreen:buildCard(item, width)
     if (not chapter or chapter == "") and self.ui.toc then
         chapter = self.ui.toc:getTocTitleByPage(item.page)
     end
+    if chapter == "" then chapter = nil end
     local chapter_w = line(chapter or "", small, inner - page_w:getSize().w - pad, BLACK, true)
 
+    local compact = item.type == "bookmark" and not item.note
+    if compact then
+        -- a page bookmark alone takes a single line
+        chapter_w = line("\u{F097}  " .. (chapter or _("Page bookmark")), small,
+            inner - page_w:getSize().w - pad, MUTED)
+    end
     local body = VerticalGroup:new{
         align = "left",
         HorizontalGroup:new{
@@ -192,12 +242,12 @@ function BookmarksScreen:buildCard(item, width)
             HorizontalSpan:new{ width = math.max(0, inner - chapter_w:getSize().w - page_w:getSize().w) },
             page_w,
         },
-        VerticalSpan:new{ width = S(4) },
     }
+    if not compact then
+        table.insert(body, VerticalSpan:new{ width = S(4) })
+    end
     if item.type ~= "bookmark" then
         table.insert(body, paragraph(item.text_orig, Font:getFace("NotoSerif-Regular.ttf", 18), inner, TEXT_LINES))
-    elseif not item.note then
-        table.insert(body, line("\u{F097}  " .. _("Page bookmark"), small, inner, MUTED))
     end
     if item.note then
         local note_pad = S(6)
@@ -226,9 +276,28 @@ function BookmarksScreen:buildCard(item, width)
             },
         },
         on_tap = function() self:goTo(item) end,
-        on_hold = function() self.ui.bookmark:showBookmarkDetails(item) end,
+        on_hold = function() self:showDetails(item) end,
     }
     return card
+end
+
+-- "You are here": between the entries before and after the current page (page order)
+function BookmarksScreen:buildMarker(width)
+    local label = line("  " .. _("you are here") .. "  ", Font:getFace("cfont", 14), nil, MUTED)
+    local side = math.floor((width - label:getSize().w) / 2)
+    local function rule()
+        return LineWidget:new{ background = MUTED, dimen = Geom:new{ w = side, h = Size.line.thin } }
+    end
+    return HorizontalGroup:new{ rule(), label, rule() }
+end
+
+-- Title of a date group
+function BookmarksScreen:buildGroupTitle(i, width)
+    return line(dateGroup(self.items[i].datetime), Font:getFace("NotoSerif-Bold.ttf", 17), width)
+end
+
+function BookmarksScreen:startsGroup(i)
+    return i == 1 or dateGroup(self.items[i].datetime) ~= dateGroup(self.items[i - 1].datetime)
 end
 
 function BookmarksScreen:buildHeader(width)
@@ -247,13 +316,21 @@ function BookmarksScreen:buildHeader(width)
         self.ui.bookmark:onShowBookmark()
     end)
     local close = button("×", function() self:onClose() end)
-    local buttons_w = more:getSize().w + close:getSize().w
+    local order = Touchable:new{
+        FrameContainer:new{
+            bordersize = Size.border.thin, margin = 0, padding = S(5), radius = S(5),
+            TextWidget:new{ text = self.by_page and _("By page") or _("Recent"), face = Font:getFace("cfont", 16) },
+        },
+        on_tap = function() self:toggleOrder() end,
+    }
+    local buttons_w = order:getSize().w + more:getSize().w + close:getSize().w
     local title = line(props.display_title or _("Bookmarks"), Font:getFace("NotoSerif-Bold.ttf", 22),
         width - buttons_w)
     local header = HorizontalGroup:new{
         align = "center",
         title,
         HorizontalSpan:new{ width = math.max(0, width - buttons_w - title:getSize().w) },
+        order,
         more,
         close,
     }
@@ -314,14 +391,34 @@ end
 -- Room left for the cards, set by build()
 function BookmarksScreen:cardGap() return S(18) end
 
+-- Height taken by an entry: its card, and the "you are here" line when it goes above it
+function BookmarksScreen:entryHeight(card, i)
+    local h = card:getSize().h + self:cardGap()
+    if i == self.current_index then
+        h = h + self:buildMarker(self.width):getSize().h + S(8)
+    end
+    return h
+end
+
+function BookmarksScreen:titleHeight(i)
+    return self:buildGroupTitle(i, self.width):getSize().h + S(8)
+end
+
 -- First entry of the page that ends just before "stop"
 function BookmarksScreen:pageStartBefore(stop)
     local used, first = S(10), stop
     for i = stop - 1, 1, -1 do
         local card = self:buildCard(self.items[i], self.width)
-        used = used + card:getSize().h + self:cardGap()
+        used = used + self:entryHeight(card, i)
         card:free()
-        if used > self.avail_h and first < stop then break end
+        local top = 0
+        if not self.by_page then
+            if i + 1 < stop and self:startsGroup(i + 1) then
+                used = used + self:titleHeight(i + 1)
+            end
+            top = self:titleHeight(i) -- a page always begins with the title of its group
+        end
+        if used + top > self.avail_h and first < stop then break end
         first = i
     end
     return math.max(1, first)
@@ -340,10 +437,19 @@ function BookmarksScreen:build()
     local used, last = S(10), self.first - 1
     for i = self.first, #self.items do
         local card = self:buildCard(self.items[i], width)
-        local h = card:getSize().h + self:cardGap()
+        local title = not self.by_page and (i == self.first or self:startsGroup(i))
+        local h = self:entryHeight(card, i) + (title and self:titleHeight(i) or 0)
         if used + h > self.avail_h and i > self.first then
             card:free()
             break
+        end
+        if title then
+            table.insert(list, self:buildGroupTitle(i, width))
+            table.insert(list, VerticalSpan:new{ width = S(8) })
+        end
+        if i == self.current_index then
+            table.insert(list, self:buildMarker(width))
+            table.insert(list, VerticalSpan:new{ width = S(8) })
         end
         table.insert(list, card)
         table.insert(list, VerticalSpan:new{ width = self:cardGap() })
@@ -355,6 +461,12 @@ function BookmarksScreen:build()
         table.insert(list, VerticalSpan:new{ width = S(40) })
         table.insert(list, empty)
         used = used + S(40) + empty:getSize().h
+    elseif self.current_index == #self.items + 1 and self.last == #self.items then
+        local marker = self:buildMarker(width)
+        if used + marker:getSize().h <= self.avail_h then
+            table.insert(list, marker)
+            used = used + marker:getSize().h
+        end
     end
     table.insert(list, VerticalSpan:new{ width = math.max(0, self.avail_h - used) })
 
@@ -383,6 +495,44 @@ function BookmarksScreen:setFilter(filter)
     self:loadItems()
     self.first = 1
     self:redraw()
+end
+
+function BookmarksScreen:toggleOrder()
+    self.by_page = not self.by_page
+    G_reader_settings:saveSetting(BY_PAGE, self.by_page)
+    self:openList()
+    UIManager:setDirty(self, "ui")
+end
+
+-- KOReader's details window (BookmarkBrowser), standing in for its list so it works on our cards
+function BookmarksScreen:showDetails(item)
+    local browser = BookmarkBrowser:new{ ui = self.ui }
+    browser.books = browser:getBookList() -- the current book
+    browser.filter_table = {}
+    browser.sorting_mode = self.by_page and "page" or "date"
+    browser.sorting_date_key = not self.by_page and "datetime" or nil
+    -- with these two it asks for a refresh after changing the color or the style
+    browser.bookmarks_items_show_color = true
+    browser.bookmarks_items_show_color_side_line = true
+    browser.bookmarks_items_show_style = true
+    browser.getItemColor = function() end
+    browser.getItemText = function(_self, entry) return entry.text_orig end
+
+    local function refresh()
+        self:reload()
+        browser.books[1].bookmarks_nb = #self.all_items
+        browser.bm_list.item_table = self.all_items
+    end
+    browser.bm_list = {
+        item_table = self.all_items,
+        onClose = function() self:onClose() end, -- "Go to bookmark"
+    }
+    browser.books[1].bookmarks_nb = #self.all_items
+    browser.updateBookmarkList = function(_self, number)
+        if number == nil or number == -1 then refresh() end -- a number only moves their list
+    end
+    browser.refreshBookmarkList = refresh
+    browser:showBookmarkDetails(item)
 end
 
 function BookmarksScreen:goTo(item)
@@ -427,10 +577,6 @@ function BookmarksScreen:onTwoFingerSwipe(_arg, ges)
 end
 
 function BookmarksScreen:onClose()
-    local bookmark = self.ui.bookmark
-    if bookmark.bookmark_menu and bookmark.bookmark_menu[1] == self.proxy then
-        bookmark.bookmark_menu = nil
-    end
     UIManager:close(self)
     return true
 end
