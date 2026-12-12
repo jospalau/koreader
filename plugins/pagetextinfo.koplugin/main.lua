@@ -6439,15 +6439,24 @@ function PageTextInfo:_buildBottomHero(mode, opts)
         if not plain then
             -- Bottom edge of the hero: the card paints things below its own size (the shadow of the cover, its
             -- soft lower edge), and they land in the bottom padding of the frame, where in the mask they show as a
-            -- noisy line. Everything from the end of the card down to the bottom border is cleared to white
-            -- (transparent), and the bottom border is painted again, solid.
+            -- noisy line. That is cleared to white (transparent) ONLY under the cover: on some devices (Android) the
+            -- text of the card also reaches below the card size, and clearing the whole width cut it.
             local border = style == "box" and Screen:scaleBySize(HERO_SETT.border) or 0
             local pad = Screen:scaleBySize(HERO_SETT.bottom_padding)
             local clear_from = top + border + pad + hero_h
             local clear_h = size.h - border - clear_from
+            -- width of the cover column: the same card size that buildBookshelfHero uses (width minus side column)
+            local clear_w = 0
+            pcall(function()
+                local width = math.floor(screen_w * HERO_SETT.width_pct / 100)
+                local card_w = width - math.floor(width * 0.40) - Screen:scaleBySize(8)
+                local cover_w, _h, card_pad = require("bookshelf_hero_core").coverSize(card_w,
+                    math.floor(screen_h * HERO_SETT.bottom_height_pct / 100))
+                clear_w = math.min(size.w - 2 * border, pad + (card_pad or 0) + cover_w)
+            end)
             for _b, buf in ipairs(bbc and { bb, bbc } or { bb }) do
-                if clear_h > 0 then
-                    buf:paintRect(border, clear_from, size.w - 2 * border, clear_h, Blitbuffer.COLOR_WHITE)
+                if clear_h > 0 and clear_w > 0 then
+                    buf:paintRect(border, clear_from, clear_w, clear_h, Blitbuffer.COLOR_WHITE)
                 end
                 if border > 0 then
                     buf:paintRect(0, size.h - border, size.w, border, Blitbuffer.COLOR_BLACK)
