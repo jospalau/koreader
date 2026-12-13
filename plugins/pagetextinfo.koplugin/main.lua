@@ -3331,6 +3331,13 @@ function PageTextInfo:init()
     --     FileManager.instance:setupLayout()
     -- end)
     if not self.settings then self:readSettingsFile() end
+    -- Always keep KOReader's "Disable double tap" unchecked: this plugin turns the double tap off
+    -- itself when a book opens, and sets the corner mark while doing it
+    if G_reader_settings:nilOrTrue("disable_double_tap") then
+        G_reader_settings:saveSetting("disable_double_tap", false)
+        -- the reader has already read the old value when KOReader starts straight into a book
+        if self.ui.document then self.ui.disable_double_tap = false end
+    end
     self.is_enabled = self.settings:isTrue("is_enabled")
     self.translations = {}
     -- if PageTextInfo.preserved_hightlight_all_notes then
