@@ -4041,6 +4041,11 @@ local function getBookLoadCoverMenuItem()
 end
 
 function PageTextInfo:addToMainMenu(menu_items)
+    -- In books the double tap is disabled by this plugin at every open: grey out KOReader's own setting
+    local double_tap = menu_items.screen_disable_double_tap
+    if double_tap and self.ui.document then
+        double_tap.enabled_func = function() return false end
+    end
     -- If we don't want this being called for the filemanager, better to call self.ui.menu:registerToMainMenu(self) in the onReaderReady() event handler function
     -- Although we can set in the init() function and skip it like this:
     local FileManager = require("apps/filemanager/filemanager")
