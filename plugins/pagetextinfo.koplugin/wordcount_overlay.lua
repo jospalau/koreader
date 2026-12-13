@@ -47,7 +47,7 @@ local MIN_WPM_MINUTES = 0.1                -- only for the fallback wpm (stock s
 
 local HYPHEN_FIX = true   -- a word split by a hyphen at the end of a line counts once
 local WORDS_FROM = "engine" -- banner's "Words": "engine" (KOReader's count) or "own" (this module's)
-local DEBUG = true        -- log, once per page, own vs engine word counts and hyphenated lines
+local DEBUG = false        -- log, once per page, own vs engine word counts and hyphenated lines
                           -- (set to false once the figures look right)
 
 -- ─── counting words ──────────────────────────────────────────────────────────
