@@ -2655,7 +2655,7 @@ function PageTextInfo:onSwipe(arg, ges)
             self:setDoubleTapDisabled(true)
             -- leaving the vocabulary mode is silent (the top bar mark changes); only the plain double tap on says it
             if not in_vocabulary then
-                UIManager:show(Notification:new{ text = _("Double tap off") })
+                self:showSessionOverlay({ _("Double tap off") })
             end
         end
         return true
