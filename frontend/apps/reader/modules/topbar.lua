@@ -2878,7 +2878,8 @@ end
 function TopBar:getNumberBadgeWidth(m, text)
     local text_w = #text * 4 * m.cell - m.cell -- 3 columns per glyph and 1 between them
     local pad = math.max(2 * m.t, math.floor((m.side - 5 * m.cell) / 2))
-    return math.max(m.side, text_w + 2 * pad), text_w
+    local w = math.max(m.side, text_w + 2 * pad)
+    return w + (w - text_w) % 2, text_w
 end
 
 -- A number in a box, or in a circle (a pill when wider) with round = true. Outline, or solid with white digits.
@@ -2915,28 +2916,129 @@ function TopBar:paintNumberBadge(bb, left, center_y, m, text, solid, round)
     return w
 end
 
-TopBar.BADGE_SMALL = 0.75 -- size of the chapter badge compared with the page one
+TopBar.PAGE_BADGE_FRAME = true -- true: box around the page number and circle around the chapter pages
 
--- Metrics of a smaller badge: lower, and with smaller digits
+-- Metrics of the bottom badges: the ones of the indicator
+function TopBar:getNumberBadgeMetrics()
+    return self:getBadgeMetrics()
+end
+
+-- Metrics of the chapter badge: same size and outline as the page one, smaller digits
 function TopBar:getSmallBadgeMetrics()
     local m = self:getBadgeMetrics()
-    m.side = math.floor(m.side * TopBar.BADGE_SMALL / 2) * 2 + 1
     m.cell = math.max(1, m.cell - 1)
     return m
 end
 
--- box: page number, centered on the screen
--- circle (smaller): pages left in the chapter, solid on its last page
+-- The number in the pixel digits of the indicator, on a white buffer of exactly its size
+function TopBar:getBadgeText(m, text)
+    local cell = m.cell
+    local w, h = #text * 4 * cell - cell, 5 * cell -- 3 columns per glyph and 1 between them
+    local buf = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
+    buf:fill(Blitbuffer.COLOR_WHITE)
+    -- paintBadgeGlyph() centers a glyph in a square badge: one as high as the glyph starts one cell to the left
+    local glyph = { side = h, cell = cell }
+    for i = 1, #text do
+        self:paintBadgeGlyph(buf, (i - 1) * 4 * cell - cell, 0, glyph, text:sub(i, i), Blitbuffer.COLOR_BLACK)
+    end
+    return { buf = buf, bw = w, bh = h, x = 0, y = 0, w = w, h = h }
+end
+
+-- Size of a number badge: a square side at least, wider when the digits need it. The parity follows the digits, so
+-- the blank is the same on opposite sides
+function TopBar:getNumberBadgeSize(m, ink, round)
+    local h = m.side + (m.side - ink.h) % 2
+    -- a true circle while the corners of the digits fit inside the outline, a pill when they do not
+    if round and math.sqrt(ink.w * ink.w + ink.h * ink.h) <= h - 2 * m.t then
+        return h, h
+    end
+    local w = math.max(h, ink.w + 2 * (m.t + Screen:scaleBySize(2)))
+    return w + (w - ink.w) % 2, h
+end
+
+-- A rounded shape (hard edges, like the indicator) with its top left corner at (left, top), only where it is drawn (a custombg picture is
+-- kept). radius 0: a box. filled(x, y) says which parts besides the outline are black. ink: digits on top of it,
+-- white when the shape is solid
+function TopBar:paintBadgeShape(bb, left, top, w, h, radius, t, filled, ink, solid)
+    local buf = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8A)
+    local tx = ink and math.floor((w - ink.w) / 2) - ink.x
+    local ty = ink and math.floor((h - ink.h) / 2) - ink.y
+    for yy = 0, h - 1 do
+        for xx = 0, w - 1 do
+            -- distance from the center of the pixel to the border (negative inside)
+            local qx = math.abs(xx + 0.5 - w / 2) - (w / 2 - radius)
+            local qy = math.abs(yy + 0.5 - h / 2) - (h / 2 - radius)
+            local ox, oy = math.max(qx, 0), math.max(qy, 0)
+            local d = math.sqrt(ox * ox + oy * oy) + math.min(math.max(qx, qy), 0) - radius
+            local outer = d <= 0 and 1 or 0
+            local inner = d <= -t and 1 or 0
+            local alpha = (solid or (filled and filled(xx, yy))) and outer or (outer - inner)
+            local digit = 0
+            if ink then
+                local ix, iy = xx - tx, yy - ty
+                if ix >= 0 and iy >= 0 and ix < ink.bw and iy < ink.bh then
+                    digit = 1 - ink.buf:getPixel(ix, iy):getColor8().a / 255
+                end
+            end
+            local gray = 0
+            if solid then
+                gray = digit * 255
+            else
+                alpha = math.max(alpha, digit)
+            end
+            buf:setPixel(xx, yy, Blitbuffer.Color8A(math.floor(gray + 0.5), math.floor(alpha * 255 + 0.5)))
+        end
+    end
+    bb:alphablitFrom(buf, left, top, 0, 0, w, h)
+    buf:free()
+end
+
+-- A number in a box, or in a circle (a pill when wider) with round = true. Outline, or solid with white digits.
+-- ink comes from getBadgeText() and is freed here. Returns the width and the height
+function TopBar:paintNumberBadge(bb, left, center_y, m, ink, solid, round)
+    local w, h = self:getNumberBadgeSize(m, ink, round)
+    self:paintBadgeShape(bb, left, center_y - math.floor(h / 2), w, h, round and h / 2 or 0, m.t, nil, ink, solid)
+    ink.buf:free()
+    return w, h
+end
+
+-- The same numbers without frames: both sit on the same bottom line and are centered as one group
+function TopBar:paintPlainNumbers(bb, center_x, center_y, page_ink, left_ink)
+    local gap = Screen:scaleBySize(5)
+    local total = page_ink.w + (left_ink and gap + left_ink.w or 0)
+    local left = center_x - math.floor(total / 2)
+    local bottom = center_y - math.floor(page_ink.h / 2) + page_ink.h
+    local function paint(ink, x)
+        -- 1 px of room around the dark pixels, for the soft edges of the digits (radius and outline 0: no shape)
+        self:paintBadgeShape(bb, x - 1, bottom - ink.h - 1, ink.w + 2, ink.h + 2, 0, 0, nil, ink, false)
+        ink.buf:free()
+    end
+    paint(page_ink, left)
+    if left_ink then paint(left_ink, left + page_ink.w + gap) end
+end
+
+-- box: page number. Box and circle are centered on the screen as one group
+-- circle (smaller number): pages left in the chapter
 function TopBar:paintPageBadges(bb, center_x, center_y)
     local page = self.current_page_text.text:match("%d+")
     if not page then return end -- empty with the status bar on
-    local m = self:getBadgeMetrics()
-    local left = center_x - math.floor(self:getNumberBadgeWidth(m, page) / 2)
-    local w = self:paintNumberBadge(bb, left, center_y, m, page, false, false)
+    local m, small = self:getNumberBadgeMetrics(), self:getSmallBadgeMetrics()
+    local page_ink = self:getBadgeText(m, page)
     local pages_left = self.chapter_pages_left_text.text:match("%d+")
-    if pages_left then
-        self:paintNumberBadge(bb, left + w + m.gap, center_y, self:getSmallBadgeMetrics(), pages_left,
-            tonumber(pages_left) == 0, true)
+    local left_ink = pages_left and self:getBadgeText(small, pages_left)
+    if not TopBar.PAGE_BADGE_FRAME then
+        self:paintPlainNumbers(bb, center_x, center_y, page_ink, left_ink)
+        return
+    end
+    -- both badges and the gap between them are centered together
+    local total = self:getNumberBadgeSize(m, page_ink)
+    if left_ink then
+        total = total + m.gap + self:getNumberBadgeSize(small, left_ink, true)
+    end
+    local left = center_x - math.floor(total / 2)
+    local w = self:paintNumberBadge(bb, left, center_y, m, page_ink, false, false)
+    if left_ink then
+        self:paintNumberBadge(bb, left + w + m.gap, center_y, small, left_ink, false, true)
     end
 end
 
@@ -2953,55 +3055,29 @@ end
 function TopBar:paintGoalBadges(bb, left, center_y)
     local done, goal = self.goal_done_minutes, self.daily_time_goal
     if not (done and goal) then return end
-    local m = self:getBadgeMetrics()
-    local black, white = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
-    local t = m.t
-    local half = math.floor(m.side / 2)
+    local m = self:getNumberBadgeMetrics()
     local reached = done >= goal
 
     -- box with the number
     local text = reached and ("+" .. (done - goal)) or tostring(goal - done)
-    local w = self:paintNumberBadge(bb, left, center_y, m, text, reached, false)
+    local w, h = self:paintNumberBadge(bb, left, center_y, m, self:getBadgeText(m, text), reached, false)
 
-    -- progress circle
-    local cx = left + w + m.gap + half
+    -- progress circle, filled clockwise from 12 o'clock
     local angle = 2 * math.pi * (reached and 1 or done / goal)
-    local r2 = (half + 0.5) * (half + 0.5)
-    local ri2 = (half - t + 0.5) * (half - t + 0.5)
-    for dy = -half, half do
-        for dx = -half, half do
-            local d2 = dx * dx + dy * dy
-            if d2 <= r2 then
-                -- clockwise from 12 o'clock
-                local a = math.atan2(dx, -dy) % (2 * math.pi)
-                if d2 > ri2 or (angle > 0 and a <= angle) then
-                    bb:paintRect(cx + dx, center_y + dy, 1, 1, black)
-                end
-            end
-        end
+    local function filled(xx, yy)
+        return angle > 0 and math.atan2(xx + 0.5 - h / 2, h / 2 - yy - 0.5) % (2 * math.pi) <= angle
     end
+    self:paintBadgeShape(bb, left + w + m.gap, center_y - math.floor(h / 2), h, h, h / 2, m.t, filled, nil, reached)
 end
 
--- Center line of the page number (bottom center), so the badges sit level with it. Measured on its ink once per
--- font: digits do not change their height
+TopBar.BOTTOM_LINE_UP = 6 -- dp between the screen bottom and the goal box; raise it to move the whole bottom line up
+
+-- Center line shared by the goal badges and the page numbers
 function TopBar:getGoalBadgesCenter()
-    local widget = self.current_page_widget_container[1]
-    local size = widget:getSize()
     local side = self:getBadgeMetrics().side
-    local half = math.floor(side / 2)
-    local lowest = Screen:getHeight() - Screen:scaleBySize(2) - (side - half)
-    local c = self._goal_center
-    if not (c and c.face == widget.face) then
-        local top, bottom = self:getInkRows(widget, 0, size.w)
-        if not top then return lowest end
-        c = { face = widget.face, row = math.floor((top + bottom) / 2 + 0.5) }
-        self._goal_center = c
-    end
-    return math.min(Screen:getHeight() - size.h + c.row, lowest)
+    return Screen:getHeight() - Screen:scaleBySize(TopBar.BOTTOM_LINE_UP) - (side - math.floor(side / 2))
 end
 
--- Daily goal badges (bottom left), only with the bar disabled. The page badges are not here: they are painted
--- by paintToDisabled(), so they do not show in minimal mode
 function TopBar:paintBottomBadges(bb, x)
     if TopBar.is_enabled or self.fm or self.status_bar then return end
     if self.ui and self.ui.bookends and self.ui.bookends.enabled then return end
@@ -4502,7 +4578,7 @@ cord (light), like a lamp pull cord, only with the light on: one bead per step (
                 checked_func = function() return self.settings:nilOrTrue("page_badges") end,
                 help_text = _([[Bottom center, with the bar disabled (not in minimal):
 box: page number
-circle: pages left in the chapter, solid on its last page
+circle: pages left in the chapter
 Off: the plain numbers]]),
                 callback = function()
                     self.settings:saveSetting("page_badges", not self.settings:nilOrTrue("page_badges"))
