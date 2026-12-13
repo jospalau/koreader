@@ -3609,6 +3609,12 @@ function ReaderStatistics:onPageUpdate(pageno)
     end
 
     self._nbwords_task = function()
+        -- Counting words replaces crengine's selection: wait while a highlight is in progress
+        local hl = self.ui.highlight
+        if hl and hl.hold_pos then
+            UIManager:scheduleIn(1.5, self._nbwords_task)
+            return
+        end
         self._nbwords_task = nil
         if not self.ui.searching then
             self._last_nbwords = select(2, self.ui.view:getCurrentPageLineWordCounts())
