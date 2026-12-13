@@ -8,7 +8,7 @@ previous view. The menu icon at the top left does not change the view: it shows,
 the current view measures.
 
 Books
-- One entry per book, the most recently read first: title, how far you got (furthest reference page),
+- One entry per book, the newest first (a finished book by the day finished, the others by the last read): title, how far you got (furthest reference page),
   author, last read (a finished book: the day started and the day finished), sessions, time and wpm. Tap on a book: its session map (session_book_map.lua,
   closing it comes back here) when it has sessions with reference pages, else a details card.
   Long press on a book: its details card (progress, sessions, time, pages, speed per session...).
@@ -164,10 +164,49 @@ local function monthKey(t) return t.year * 12 + (t.month - 1) end
 local MONTH_NAMES = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
 
 -- ===== Finished books =====
--- A book counts as finished when the furthest point reached in it (reference page, or the progress saved) is this
--- fraction of the book; the day it was finished is the day of its last session. Nothing is read from the books'
--- sidecar files, so opening the view stays fast.
+-- Which books are finished, and when, comes from _G.all_files (status "complete" and the date last modified): no
+-- sidecar file is read. A book that cannot be found there by its title counts as finished when the furthest point
+-- reached in it is this fraction of the book, on the day of the first session that got there.
 local FINISHED_PROGRESS = 0.98
+
+-- A title as compared with the file names: old entries of the statistics are called
+-- "Series [04] Title (424p - 117,998w)"
+local function plainTitle(title)
+    return (title:lower()
+        :gsub("\226\128\153", "'")
+        :gsub("^.-%[[%d%.]+%]%s+", "")
+        :gsub("%s*%([%d,]+p %- [%d,]+w%)%s*$", "")
+        :gsub("^%s+", "")
+        :gsub("%s+$", ""))
+end
+
+-- _G.all_files by title (the file name with and without " - Author"): the day finished, or false for a book
+-- there that is not finished
+local function finishedByTitle()
+    local by_title = {}
+    local all_files = rawget(_G, "all_files")
+    if type(all_files) ~= "table" then return by_title end
+    for file, entry in pairs(all_files) do
+        if type(entry) == "table" and entry.status ~= nil then
+            local name = (file:match("[^/]*$"):gsub("%.[^%.]*$", ""))
+            local finished = false
+            local year = tonumber(entry.last_modified_year)
+            if entry.status == "complete" and year then
+                finished = os.time{ year = year, month = tonumber(entry.last_modified_month) or 1,
+                                    day = tonumber(entry.last_modified_day) or 1, hour = 12 }
+            end
+            for _, key in ipairs({ plainTitle(name), plainTitle(name:match("^(.*) %- ") or name) }) do
+                -- with several files of a title, the finished one (the latest) wins
+                if finished then
+                    by_title[key] = math.max(by_title[key] or 0, finished)
+                elseif by_title[key] == nil then
+                    by_title[key] = false
+                end
+            end
+        end
+    end
+    return by_title
+end
 
 -- ===== Data =====
 
@@ -284,6 +323,10 @@ local function loadData()
                 pct = math.min(1, s.pct_end / 100)
             end
             if pct and (not book.progress or pct > book.progress) then book.progress = pct end
+            -- Sessions come oldest first: keep the first one that reached the end
+            if pct and pct >= FINISHED_PROGRESS and not book.reached_end then
+                book.reached_end = s.start_time + s.wall_duration
+            end
             if s.wpm > 0 and s.duration >= 300 then -- at least 5 minutes to count for the fastest / slowest
                 if s.wpm > book.max_wpm then book.max_wpm = s.wpm end
                 if not book.min_wpm or s.wpm < book.min_wpm then book.min_wpm = s.wpm end
@@ -317,14 +360,18 @@ local function loadData()
     data.min_wpm = data.min_wpm or 0
     total.wpm = accWpm(total)
     data.total = total
+    local by_title = finishedByTitle()
     for _, book in ipairs(data.book_list) do
         book.wpm = accWpm(book)
-        if book.progress and book.progress >= FINISHED_PROGRESS then
-            book.finished = book.last_time -- the day of its last session
-        end
+        local title = plainTitle(book.title)
+        local found = by_title[title]
+        local short = title:match("^([^:]-)%s*:") -- without the subtitle
+        if found == nil and short then found = by_title[short] end
+        if found == nil then found = book.reached_end end
+        book.finished = found or nil
     end
-    -- Most recently read first
-    table.sort(data.book_list, function(a, b) return a.last_time > b.last_time end)
+    -- Newest first: the day finished, or the last read for a book not finished
+    table.sort(data.book_list, function(a, b) return (a.finished or a.last_time) > (b.finished or b.last_time) end)
     -- Time read per day (sessions split at midnight)
     data.day_secs = {} -- [midnight timestamp] = seconds
     data.live = getLiveSession(data)
@@ -410,7 +457,9 @@ function LibraryBooks:paintTo(bb, x, y)
         -- Second line: author, last read, sessions, time, wpm
         local parts = {}
         if b.authors ~= "" then table.insert(parts, b.authors) end
-        if b.finished then -- started → finished
+        if b.finished and b.finished < midnight(b.first_time) then -- finished before the first saved session
+            table.insert(parts, os.date("%d/%m/%y", b.finished))
+        elseif b.finished then -- started → finished
             table.insert(parts, os.date("%d/%m/%y", b.first_time) .. " \xE2\x86\x92 " .. os.date("%d/%m/%y", b.finished))
         else
             table.insert(parts, os.date("%d/%m/%y", b.last_time))
