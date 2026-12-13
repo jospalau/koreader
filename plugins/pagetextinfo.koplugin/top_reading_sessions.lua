@@ -3144,59 +3144,21 @@ local function buildSummaryView(w_width, parent)
 end
 
 -- ── Finished books ───────────────────────────────────────────────────────────
--- The statistics database does not know which books are finished: that lives
--- in each book's sidecar file ("summary" status). So the books of the reading
--- history are checked, and the ones marked "complete" are matched to the
--- statistics database by their partial MD5 or, failing that, by title.
+-- The statistics database does not know which books are finished: _G.all_files
+-- does (status and date of every book). The books finished in a year are matched
+-- to the statistics by their file name; the sidecar file is only opened for a
+-- book that is not found that way (to try its MD5 and title).
 
 local BOOK_RANK_W = Screen:scaleBySize(30)
 
 -- What the last search for finished books found, for the "empty" message
 local finished_info = ""
 
--- Adds to `files` the books that have a sidecar folder (book.sdr) under `root`
-local function findBooksWithSidecar(root, files, seen)
-    local lfs = require("libs/libkoreader-lfs")
-    local budget = 20000  -- directory entries to look at, at most
-    local function walk(dir, depth)
-        if depth > 5 or budget <= 0 then return end
-        pcall(function()
-            for name in lfs.dir(dir) do
-                if name:sub(1, 1) ~= "." then
-                    budget = budget - 1
-                    local path = dir .. "/" .. name
-                    if name:match("%.sdr$") then
-                        for fname in lfs.dir(path) do
-                            local ext = fname:match("^metadata%.(.+)%.lua$")
-                            if ext then
-                                local book = path:sub(1, -5) .. "." .. ext
-                                if not seen[book] then
-                                    seen[book] = true
-                                    files[#files + 1] = book
-                                end
-                            end
-                        end
-                    elseif lfs.attributes(path, "mode") == "directory" then
-                        walk(path, depth + 1)
-                    end
-                end
-            end
-        end)
-    end
-    walk(root, 0)
-end
-
--- Opening every sidecar (and walking the home folder to find them) is slow,
--- so when _G.all_files exists it is used to know which books were finished
--- this year, and only the sidecars of those few books are opened (to get
--- their MD5 and title, which match them to the statistics database).
-
 -- Status that _G.all_files gives to a finished book (change it if yours differs)
 local ALL_FILES_FINISHED_STATUS = "complete"
 
 -- Returns the files finished in `year` according to _G.all_files, or nil when
--- it cannot be used (no such table, empty, or entries without a status), so
--- the caller falls back to the sidecar search.
+-- it cannot be used (no such table, empty, or entries without a status).
 local function getFinishedFilesFromAllFiles(year)
     local all_files = rawget(_G, "all_files")
     if type(all_files) ~= "table" then return nil end
@@ -3226,41 +3188,85 @@ local function plainTitle(title)
         :gsub("%s+$", ""))
 end
 
+-- The MD5 and the title saved in the sidecar of a book (nil when they cannot be read)
+local function readSidecar(file)
+    local md5, title
+    pcall(function()
+        local doc_settings = require("docsettings"):open(file)
+        md5 = doc_settings:readSetting("partial_md5_checksum")
+        local props = doc_settings:readSetting("doc_props")
+        title = props and props.title
+    end)
+    return md5, title
+end
+
 -- Leaves in `items` (the books read according to the statistics) exactly one row per finished book of
 -- `finished`: other books are removed, the entries of a same book are added up, and the books without an
 -- entry go at the end, marked as without data
 local function finishedRows(items, finished)
-    local books, by_md5, by_title = {}, {}, {}
+    local books, by_key = {}, {}
     for _i, file in ipairs(finished) do
-        local book = file.md5 and by_md5[file.md5]
-        for _k, key in ipairs(file.keys) do book = book or by_title[key] end
+        local book
+        for _k, key in ipairs(file.keys) do book = book or by_key[key] end
         if not book then
-            book = { title = file.title }
+            book = { title = file.title, file = file.file }
             books[#books + 1] = book
         end
-        if file.md5 then by_md5[file.md5] = book end
-        for _k, key in ipairs(file.keys) do by_title[key] = book end
+        for _k, key in ipairs(file.keys) do by_key[key] = by_key[key] or book end
     end
 
-    local rows = {}
-    for _i, item in ipairs(items) do
-        local title = plainTitle(item.title)
-        local book = (item.md5 and by_md5[item.md5]) or by_title[title] or by_title[title:match("^([^:]-)%s*:")]
-        if book and book.row then
-            for _k, field in ipairs({ "duration", "sessions", "words", "read_secs", "ref_pages", "ref_secs" }) do
-                book.row[field] = (book.row[field] or 0) + (item[field] or 0)
-            end
-            book.row.last = math.max(book.row.last, item.last)
-        elseif book then
+    local rows, rest, used_md5 = {}, {}, {}
+    local function give(book, item)
+        if item.md5 then used_md5[item.md5] = true end
+        if not book.row then
             book.row = item
             rows[#rows + 1] = item
+            return
         end
+        for _k, field in ipairs({ "duration", "sessions", "words", "read_secs", "ref_pages", "ref_secs" }) do
+            book.row[field] = (book.row[field] or 0) + (item[field] or 0)
+        end
+        book.row.last = math.max(book.row.last, item.last)
+    end
+    -- the title of a statistics entry, with and without its subtitle
+    local function titlesOf(item)
+        local title = plainTitle(item.title)
+        return title, title:match("^([^:]-)%s*:")
+    end
+
+    for _i, item in ipairs(items) do
+        local title, short = titlesOf(item)
+        local book = by_key[title] or (short and by_key[short])
+        if book then give(book, item) else rest[#rest + 1] = item end
     end
 
     local missing = {}
     for _i, book in ipairs(books) do
-        if not book.row then missing[#missing + 1] = book end
+        if not book.row then
+            local md5, title = readSidecar(book.file)
+            local key = type(title) == "string" and title ~= "" and plainTitle(title) or nil
+            for i, item in ipairs(rest) do
+                if item then
+                    local full, short = titlesOf(item)
+                    if (md5 and item.md5 == md5) or (key and (full == key or short == key)) then
+                        give(book, item)
+                        rest[i] = false
+                    end
+                end
+            end
+            -- unless it is another file of a book already listed
+            local other = key and by_key[key]
+            if not book.row and not (md5 and used_md5[md5]) and not (other and other ~= book and other.row) then
+                if key then
+                    book.title = title
+                    by_key[key] = other or book
+                end
+                if not other or other == book then missing[#missing + 1] = book end
+            end
+        end
     end
+
+    table.sort(rows, function(x, y) return x.last > y.last end)
     table.sort(missing, function(x, y) return x.title < y.title end)
     for _i, book in ipairs(missing) do
         rows[#rows + 1] = {
@@ -3276,102 +3282,28 @@ local function finishedRows(items, finished)
     end
 end
 
--- Returns the SQL condition that selects the books finished in `year` (nil: the current one), or "0" if none,
--- and the list of those books
-local function getFinishedBooksFilter(year)
-    year = year or os.date("*t").year
+-- The books finished in `year` according to _G.all_files: their file, title and the names they can have in
+-- the statistics
+local function getFinishedBooks(year)
     local t0 = Perf.start()
-    local DocSettings = require("docsettings")
-    local ReadHistory = require("readhistory")
     local util = require("util")
-    local md5s, titles = {}, {}
-    local read_books = {}
-    local finished = 0
-
-    local function addTitle(title)
-        if type(title) == "string" and title ~= "" then
-            titles[plainTitle(title)] = true
-        end
-    end
-
-    -- Fast path: the books finished in that year, straight from _G.all_files
     local files = getFinishedFilesFromAllFiles(year)
-    local from_all_files = files ~= nil
-
-    if not files then
-        -- Books to check: the reading history, plus every book with a sidecar
-        -- folder in the home folder (finished books may be gone from the history)
-        local seen
-        files, seen = {}, {}
-        for _i, item in ipairs(ReadHistory.hist or {}) do
-            if item.file and not seen[item.file] then
-                seen[item.file] = true
-                files[#files + 1] = item.file
-            end
-        end
-        pcall(function()
-            local root = G_reader_settings:readSetting("home_dir") or Device.home_dir
-            if root then findBooksWithSidecar(root, files, seen) end
-        end)
-    end
-
+    local books = {}
+    finished_info = files and string.format("%d finished in all_files", #files) or "all_files not available"
+    files = files or {}
+    table.sort(files)
     for _i, file in ipairs(files) do
-        pcall(function()
-            local doc_settings = DocSettings:open(file)
-            local summary = doc_settings:readSetting("summary")
-            if not (summary and summary.status == "complete") then return end
-            -- the sidecar search finds the books finished in any year
-            if not tostring(summary.modified or ""):match("^" .. year .. "%-") then return end
-            finished = finished + 1
-            local md5 = doc_settings:readSetting("partial_md5_checksum")
-            if not md5 then
-                local ok, sum = pcall(util.partialMD5, file)
-                md5 = ok and sum or nil
-            end
-            if md5 and md5:match("^%x+$") then md5s[md5] = true end
-            local props = doc_settings:readSetting("doc_props")
-            addTitle(props and props.title)
-            -- the statistics use the file name when the book has no title
-            local _path, name = util.splitFilePathName(file)
-            addTitle((util.splitFileNameSuffix(name)))
-            -- and without the " - Author" of the file name
-            addTitle((util.splitFileNameSuffix(name)):match("^(.*) %- "))
-
-            local file_name = (util.splitFileNameSuffix(name))
-            local short_name = file_name:match("^(.*) %- ") or file_name
-            local title = props and props.title
-            if type(title) ~= "string" or title == "" then title = short_name end
-            read_books[#read_books + 1] = {
-                title = title, md5 = md5,
-                keys = { plainTitle(title), plainTitle(file_name), plainTitle(short_name) },
-            }
-        end)
+        local _path, name = util.splitFilePathName(file)
+        local file_name = (util.splitFileNameSuffix(name))
+        -- without the " - Author" of the file name
+        local short_name = file_name:match("^(.*) %- ") or file_name
+        books[#books + 1] = {
+            file = file, title = short_name,
+            keys = { plainTitle(file_name), plainTitle(short_name) },
+        }
     end
-    finished_info = string.format("%d finished of %d books checked%s",
-        finished, #files, from_all_files and " (all_files)" or "")
-    logger.dbg("longest sessions: " .. finished_info)
-
-    local conditions = {}
-    local list = {}
-    for md5 in pairs(md5s) do list[#list + 1] = "'" .. md5 .. "'" end
-    if #list > 0 then
-        conditions[#conditions + 1] = "book.md5 IN (" .. table.concat(list, ",") .. ")"
-    end
-    list = {}
-    local books = queryAll("SELECT id, title FROM book", function(row)
-        return { id = tonumber(row[1]), title = row[2] or "" }
-    end)
-    for _i, book in ipairs(books or {}) do
-        local title = plainTitle(book.title)
-        -- also without the subtitle: "Demon in White: Book Three"
-        if titles[title] or titles[title:match("^([^:]-)%s*:")] then list[#list + 1] = book.id end
-    end
-    if #list > 0 then
-        conditions[#conditions + 1] = "book.id IN (" .. table.concat(list, ",") .. ")"
-    end
-    Perf.log("getFinishedBooksFilter (" .. finished_info .. ")", t0)
-    if #conditions == 0 then return "0", read_books end
-    return "(" .. table.concat(conditions, " OR ") .. ")", read_books
+    Perf.log("getFinishedBooks (" .. finished_info .. ")", t0)
+    return books
 end
 
 -- ── Today (hourly chart) ─────────────────────────────────────────────────────
@@ -4245,24 +4177,22 @@ local VIEWS = {
                 sql = function()
                     local year_start = os.time({ year = year, month = 1, day = 1, hour = 0 })
                     local year_end = os.time({ year = year + 1, month = 1, day = 1, hour = 0 })
-                    local filter
-                    filter, read_books = getFinishedBooksFilter(year)
+                    read_books = getFinishedBooks(year)
                     -- the columns may not be in the database yet: then that figure is left out
                     local have = {}
                     for _i, name in ipairs(queryAll("PRAGMA table_info(wpm_stat_data)",
                             function(row) return tostring(row[2]) end) or {}) do
                         have[name] = true
                     end
-                    -- sessions with words and reading time (wpm), and sessions with reference pages (stable p/h)
-                    local cw = (have.words and have.read_secs) and "w.words IS NOT NULL AND w.read_secs > 0" or "0"
-                    local cr = (have.ref_pages and have.read_secs) and "w.ref_pages IS NOT NULL AND w.read_secs > 0" or "0"
-                    -- last two: the wpm column of the table times the duration, and the duration, of the sessions that
+                    -- words and reading time (wpm), and reference pages (stable p/h), of the sessions that have them.
+                    -- Last two: the wpm column of the table times the duration, and the duration, of the sessions that
                     -- have a wpm: the fallback for books without words and reading time
-                    local sums = string.format(
-                        "SUM(CASE WHEN %s THEN w.words END), SUM(CASE WHEN %s THEN w.read_secs END), "
-                        .. "SUM(CASE WHEN %s THEN w.ref_pages END), SUM(CASE WHEN %s THEN w.read_secs END), "
+                    local sums = "SUM(CASE WHEN w.words IS NOT NULL AND w.read_secs > 0 THEN w.words END), "
+                        .. "SUM(CASE WHEN w.words IS NOT NULL AND w.read_secs > 0 THEN w.read_secs END), "
+                        .. "SUM(CASE WHEN w.ref_pages IS NOT NULL AND w.read_secs > 0 THEN w.ref_pages END), "
+                        .. "SUM(CASE WHEN w.ref_pages IS NOT NULL AND w.read_secs > 0 THEN w.read_secs END), "
                         .. "SUM(CASE WHEN w.wpm > 0 THEN w.wpm * w.duration END), "
-                        .. "SUM(CASE WHEN w.wpm > 0 THEN w.duration END)", cw, cw, cr, cr)
+                        .. "SUM(CASE WHEN w.wpm > 0 THEN w.duration END)"
                     -- A book without rows of wpm_stat_data in the year (read before that table existed) takes its time
                     -- from the page statistics of KOReader: a new session after 5 minutes without turning a page.
                     -- Those sessions have no words or reference pages.
@@ -4294,12 +4224,11 @@ local VIEWS = {
                         SELECT book.title, SUM(w.duration), COUNT(*), MAX(w.start_time), %s, book.md5
                         FROM (%s) w
                         INNER JOIN book ON w.id_book = book.id
-                        WHERE w.start_time >= %d AND w.start_time < %d AND %s
+                        WHERE w.start_time >= %d AND w.start_time < %d
                         GROUP BY book.id
                         HAVING SUM(w.duration) >= 60
                         ORDER BY MAX(w.start_time) DESC
-                        LIMIT 100
-                    ]], sums, source, year_start, year_end, filter)
+                    ]], sums, source, year_start, year_end)
                 end,
                 map = function(row, n)
                     local words, secs = tonumber(row[5]) or 0, tonumber(row[6]) or 0
