@@ -43,6 +43,7 @@ function Bar:init()
         FtPan = on("pan"),
         FtPanRelease = on("pan_release"),
         FtSwipe = on("swipe"),
+        FtMultiSwipe = on("multiswipe"),
         FtHold = on("hold"),
         FtHoldPan = on("hold_pan"),
         FtHoldRelease = on("hold_release"),
@@ -254,15 +255,22 @@ function Bar:onFtPanRelease(_, ges)
 end
 
 function Bar:onFtSwipe(_, ges)
-    -- A quick flick on a handle: move it straight to where it ended.
-    local grab = self.plugin:handleAt(ges.pos)
-    if grab and ges.end_pos then
+    -- LOCAL CHANGE: KOReader ends a drag lasting less than 0.9 s (default of the
+    -- ges_swipe_interval_ms setting) with a swipe (a multiswipe if it changed
+    -- direction), and a longer one with a pan_release. Both have to end the drag,
+    -- or the bar stays hidden after a quick one.
+    -- ges.pos is where the finger touched, ges.end_pos where it lifted.
+    if not self.dragging then
+        -- No pan before it: a flick on a handle.
+        local grab = self.grab or self.plugin:handleAt(ges.pos)
+        if not grab then return true end
         self:startDrag(grab)
-        self:moveDrag(ges.end_pos)
-        self:endDrag()
     end
+    if ges.end_pos then self:moveDrag(ges.end_pos) end
+    self:endDrag()
     return true
 end
+Bar.onFtMultiSwipe = Bar.onFtSwipe
 
 function Bar:onFtHold(_, ges)
     if self:insideBar(ges.pos) then return true end
