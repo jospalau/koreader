@@ -935,7 +935,11 @@ function PageTextInfo:isDoubleTapDisabled()
 end
 
 function PageTextInfo:setDoubleTapDisabled(disabled)
-    if self:isDoubleTapDisabled() == disabled then return end
+    -- Nothing to do only if the corner mark agrees too: KOReader may open the book with the detection already off
+    -- ("Disable double tap" setting) while "hold corners ignored", which draws the mark, is still off
+    local gestures = self.ui.gestures
+    local mark = gestures and gestures.ignore_hold_corners and true or false
+    if self:isDoubleTapDisabled() == disabled and (not gestures or mark == disabled) then return end
     self.ui.disable_double_tap = disabled
     -- We need also to change this, otherwise the toggle does not work just with self.ui.disable_double_tap
     Device.input.disable_double_tap = disabled
