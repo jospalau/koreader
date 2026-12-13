@@ -1766,11 +1766,84 @@ function PageTextInfo:onAboveBottomLeftTap()
     return self:toggleDoubleTapDetection()
 end
 
--- Tap in the middle strip of the screen: clock, time read today, session time and wpm, in a banner at the top
+-- Tap in the middle strip of the screen. What it shows is chosen in the menu (Page text info > Tap in the center
+-- strip): the top reading sessions (top_reading_sessions.lua), which close by themselves like the banner, or the
+-- banner with clock, time read today, session time and wpm.
+PageTextInfo.center_tap_default_seconds = 5  -- time the reading sessions stay on screen
+
+function PageTextInfo:getCenterTapAction()
+    return self.settings:readSetting("center_tap_action") or "sessions"
+end
+
+-- Seconds before the reading sessions close by themselves; 0 = only with a tap; "banner" = as long as the banner
+function PageTextInfo:getCenterTapSeconds()
+    local value = self.settings:readSetting("center_tap_seconds") or PageTextInfo.center_tap_default_seconds
+    if value == "banner" then
+        local fade_colors = self:getOverlayFadeColors(self:getOverlayColor())
+        return self:getOverlayHold() + #fade_colors * PageTextInfo.session_overlay_cfg.fade_interval
+    end
+    return tonumber(value) or PageTextInfo.center_tap_default_seconds
+end
+
+function PageTextInfo:showSessionsForAWhile()
+    self:closeSessionOverlay()
+    self:closeSessionBanner()
+    self:onShowLongestSessions()
+    local window = UIManager:getTopmostVisibleWidget()
+    if not window or window.name ~= "show_longest_sessions_window" then return end
+    local seconds = self:getCenterTapSeconds()
+    if seconds <= 0 then return end
+    UIManager:scheduleIn(seconds, function()
+        -- only if it is still the window on top: after a swipe to another view, a hold or a tap it is left alone
+        if UIManager:getTopmostVisibleWidget() == window then window:onClose() end
+    end)
+end
+
 function PageTextInfo:onCenterTap()
     if not self.initialized then return false end
-    self:showSessionBanner()
+    if self:getCenterTapAction() == "sessions" and self.onShowLongestSessions then
+        self:showSessionsForAWhile()
+    else
+        self:showSessionBanner()
+    end
     return true
+end
+
+-- Menu entry "Tap in the center strip"
+function PageTextInfo:getCenterTapMenuItem()
+    local function choice(text, key, value, current, separator)
+        return {
+            text = text,
+            radio = true,
+            separator = separator,
+            checked_func = function() return current() == value end,
+            callback = function()
+                self.settings:saveSetting(key, value)
+                self.settings:flush()
+            end,
+        }
+    end
+    local function action() return self:getCenterTapAction() end
+    local function duration()
+        return self.settings:readSetting("center_tap_seconds") or PageTextInfo.center_tap_default_seconds
+    end
+    return {
+        text = _("Tap in the center strip"),
+        sub_item_table = {
+            choice(_("Top reading sessions"), "center_tap_action", "sessions", action),
+            choice(_("Banner: clock, today, session, wpm"), "center_tap_action", "banner", action, true),
+            {
+                text = _("Reading sessions close after"),
+                enabled_func = function() return action() == "sessions" end,
+                sub_item_table = {
+                    choice(_("Same time as the banner"), "center_tap_seconds", "banner", duration),
+                    choice(_("5 seconds"), "center_tap_seconds", 5, duration),
+                    choice(_("10 seconds"), "center_tap_seconds", 10, duration),
+                    choice(_("Only with a tap"), "center_tap_seconds", 0, duration),
+                },
+            },
+        },
+    }
 end
 
 -- The topbar only reads footer_visible in its init (my readerfooter told it directly), so when the
@@ -4956,6 +5029,9 @@ This is to be active only if the option flash buttons and menu items or the opti
     local blc_item = getBookLoadCoverMenuItem()
     if blc_item and menu_items.pagetextinfo and menu_items.pagetextinfo.sub_item_table then
         table.insert(menu_items.pagetextinfo.sub_item_table, blc_item)
+    end
+    if menu_items.pagetextinfo and menu_items.pagetextinfo.sub_item_table then
+        table.insert(menu_items.pagetextinfo.sub_item_table, self:getCenterTapMenuItem())
     end
 end
 
