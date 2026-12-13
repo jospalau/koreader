@@ -482,6 +482,8 @@ local function buildRows(view, w_width, win)
     local sql = type(view.sql) == "function" and view.sql(win) or view.sql
     local items, err = queryAll(sql, view.map)
     if not items then return nil, err end
+    -- the view can change the list of the query (one row per finished book)
+    if view.append then view.append(items) end
     -- an item that goes above the ones of the query (the session in progress)
     local pinned = view.pinned and view.pinned(win)
     if pinned then table.insert(items, 1, pinned) end
@@ -526,7 +528,7 @@ local function buildRows(view, w_width, win)
             RightContainer:new{
                 dimen = Geom:new{ w = time_widget_width, h = row_height },
                 TextWidget:new{
-                    text = secondsToHMS(item.duration),
+                    text = item.no_data and "-" or secondsToHMS(item.duration),
                     face = getFace(FONT_TEXT),
                     bold = true,
                 },
@@ -3213,7 +3215,69 @@ local function getFinishedFilesFromAllFiles(year)
     return files
 end
 
--- Returns the SQL condition that selects the books finished in `year` (nil: the current one), or "0" if none
+-- A title as compared with the finished books: old entries of the statistics are called
+-- "Series [04] Title (424p - 117,998w)"
+local function plainTitle(title)
+    return (title:lower()
+        :gsub("\226\128\153", "'")
+        :gsub("^.-%[[%d%.]+%]%s+", "")
+        :gsub("%s*%([%d,]+p %- [%d,]+w%)%s*$", "")
+        :gsub("^%s+", "")
+        :gsub("%s+$", ""))
+end
+
+-- Leaves in `items` (the books read according to the statistics) exactly one row per finished book of
+-- `finished`: other books are removed, the entries of a same book are added up, and the books without an
+-- entry go at the end, marked as without data
+local function finishedRows(items, finished)
+    local books, by_md5, by_title = {}, {}, {}
+    for _i, file in ipairs(finished) do
+        local book = file.md5 and by_md5[file.md5]
+        for _k, key in ipairs(file.keys) do book = book or by_title[key] end
+        if not book then
+            book = { title = file.title }
+            books[#books + 1] = book
+        end
+        if file.md5 then by_md5[file.md5] = book end
+        for _k, key in ipairs(file.keys) do by_title[key] = book end
+    end
+
+    local rows = {}
+    for _i, item in ipairs(items) do
+        local title = plainTitle(item.title)
+        local book = (item.md5 and by_md5[item.md5]) or by_title[title] or by_title[title:match("^([^:]-)%s*:")]
+        if book and book.row then
+            for _k, field in ipairs({ "duration", "sessions", "words", "read_secs", "ref_pages", "ref_secs" }) do
+                book.row[field] = (book.row[field] or 0) + (item[field] or 0)
+            end
+            book.row.last = math.max(book.row.last, item.last)
+        elseif book then
+            book.row = item
+            rows[#rows + 1] = item
+        end
+    end
+
+    local missing = {}
+    for _i, book in ipairs(books) do
+        if not book.row then missing[#missing + 1] = book end
+    end
+    table.sort(missing, function(x, y) return x.title < y.title end)
+    for _i, book in ipairs(missing) do
+        rows[#rows + 1] = {
+            title = book.title, no_data = true, duration = 0, sessions = 0, last = 0,
+            words = 0, read_secs = 0, ref_pages = 0, ref_secs = 0,
+        }
+    end
+
+    for i = #items, 1, -1 do items[i] = nil end
+    for i, row in ipairs(rows) do
+        row.rank = i
+        items[i] = row
+    end
+end
+
+-- Returns the SQL condition that selects the books finished in `year` (nil: the current one), or "0" if none,
+-- and the list of those books
 local function getFinishedBooksFilter(year)
     year = year or os.date("*t").year
     local t0 = Perf.start()
@@ -3221,11 +3285,12 @@ local function getFinishedBooksFilter(year)
     local ReadHistory = require("readhistory")
     local util = require("util")
     local md5s, titles = {}, {}
+    local read_books = {}
     local finished = 0
 
     local function addTitle(title)
         if type(title) == "string" and title ~= "" then
-            titles[title:lower():gsub("^%s+", ""):gsub("%s+$", "")] = true
+            titles[plainTitle(title)] = true
         end
     end
 
@@ -3255,6 +3320,8 @@ local function getFinishedBooksFilter(year)
             local doc_settings = DocSettings:open(file)
             local summary = doc_settings:readSetting("summary")
             if not (summary and summary.status == "complete") then return end
+            -- the sidecar search finds the books finished in any year
+            if not tostring(summary.modified or ""):match("^" .. year .. "%-") then return end
             finished = finished + 1
             local md5 = doc_settings:readSetting("partial_md5_checksum")
             if not md5 then
@@ -3267,6 +3334,17 @@ local function getFinishedBooksFilter(year)
             -- the statistics use the file name when the book has no title
             local _path, name = util.splitFilePathName(file)
             addTitle((util.splitFileNameSuffix(name)))
+            -- and without the " - Author" of the file name
+            addTitle((util.splitFileNameSuffix(name)):match("^(.*) %- "))
+
+            local file_name = (util.splitFileNameSuffix(name))
+            local short_name = file_name:match("^(.*) %- ") or file_name
+            local title = props and props.title
+            if type(title) ~= "string" or title == "" then title = short_name end
+            read_books[#read_books + 1] = {
+                title = title, md5 = md5,
+                keys = { plainTitle(title), plainTitle(file_name), plainTitle(short_name) },
+            }
         end)
     end
     finished_info = string.format("%d finished of %d books checked%s",
@@ -3280,13 +3358,20 @@ local function getFinishedBooksFilter(year)
         conditions[#conditions + 1] = "book.md5 IN (" .. table.concat(list, ",") .. ")"
     end
     list = {}
-    for title in pairs(titles) do list[#list + 1] = "'" .. title:gsub("'", "''") .. "'" end
+    local books = queryAll("SELECT id, title FROM book", function(row)
+        return { id = tonumber(row[1]), title = row[2] or "" }
+    end)
+    for _i, book in ipairs(books or {}) do
+        local title = plainTitle(book.title)
+        -- also without the subtitle: "Demon in White: Book Three"
+        if titles[title] or titles[title:match("^([^:]-)%s*:")] then list[#list + 1] = book.id end
+    end
     if #list > 0 then
-        conditions[#conditions + 1] = "lower(trim(book.title)) IN (" .. table.concat(list, ",") .. ")"
+        conditions[#conditions + 1] = "book.id IN (" .. table.concat(list, ",") .. ")"
     end
     Perf.log("getFinishedBooksFilter (" .. finished_info .. ")", t0)
-    if #conditions == 0 then return "0" end
-    return "(" .. table.concat(conditions, " OR ") .. ")"
+    if #conditions == 0 then return "0", read_books end
+    return "(" .. table.concat(conditions, " OR ") .. ")", read_books
 end
 
 -- ── Today (hourly chart) ─────────────────────────────────────────────────────
@@ -4148,6 +4233,7 @@ local VIEWS = {
         build = function(w_width, parent)
             local year = (parent and parent.finished_year) or os.date("*t").year
             local empty_msg
+            local read_books = {}
             local def = {
                 row_height = ROW_HEIGHT_TALL,
                 bar_indent = BOOK_RANK_W,
@@ -4159,7 +4245,8 @@ local VIEWS = {
                 sql = function()
                     local year_start = os.time({ year = year, month = 1, day = 1, hour = 0 })
                     local year_end = os.time({ year = year + 1, month = 1, day = 1, hour = 0 })
-                    local filter = getFinishedBooksFilter(year)
+                    local filter
+                    filter, read_books = getFinishedBooksFilter(year)
                     -- the columns may not be in the database yet: then that figure is left out
                     local have = {}
                     for _i, name in ipairs(queryAll("PRAGMA table_info(wpm_stat_data)",
@@ -4176,17 +4263,43 @@ local VIEWS = {
                         .. "SUM(CASE WHEN %s THEN w.ref_pages END), SUM(CASE WHEN %s THEN w.read_secs END), "
                         .. "SUM(CASE WHEN w.wpm > 0 THEN w.wpm * w.duration END), "
                         .. "SUM(CASE WHEN w.wpm > 0 THEN w.duration END)", cw, cw, cr, cr)
+                    -- A book without rows of wpm_stat_data in the year (read before that table existed) takes its time
+                    -- from the page statistics of KOReader: a new session after 5 minutes without turning a page.
+                    -- Those sessions have no words or reference pages.
+                    local columns = {}
+                    for _i, name in ipairs({ "words", "read_secs", "ref_pages", "wpm" }) do
+                        columns[#columns + 1] = have[name] and name or ("NULL AS " .. name)
+                    end
+                    local source = string.format([[
+                        SELECT id_book, start_time, duration, %s FROM wpm_stat_data
+                        UNION ALL
+                        SELECT id_book, MIN(start_time), SUM(duration), NULL, NULL, NULL, NULL
+                        FROM (
+                            SELECT id_book, start_time, duration,
+                                   SUM(new_session) OVER (PARTITION BY id_book ORDER BY start_time) AS session
+                            FROM (
+                                SELECT id_book, start_time, duration,
+                                       CASE WHEN start_time - LAG(start_time + duration)
+                                           OVER (PARTITION BY id_book ORDER BY start_time) <= 300
+                                       THEN 0 ELSE 1 END AS new_session
+                                FROM page_stat_data
+                                WHERE start_time >= %d AND start_time < %d AND id_book NOT IN (
+                                    SELECT id_book FROM wpm_stat_data WHERE start_time >= %d AND start_time < %d)
+                            )
+                        )
+                        GROUP BY id_book, session
+                    ]], table.concat(columns, ", "), year_start, year_end, year_start, year_end)
                     -- books with less than a minute are accidental openings
                     return string.format([[
-                        SELECT book.title, SUM(w.duration), COUNT(*), MAX(w.start_time), %s
-                        FROM wpm_stat_data w
+                        SELECT book.title, SUM(w.duration), COUNT(*), MAX(w.start_time), %s, book.md5
+                        FROM (%s) w
                         INNER JOIN book ON w.id_book = book.id
                         WHERE w.start_time >= %d AND w.start_time < %d AND %s
                         GROUP BY book.id
                         HAVING SUM(w.duration) >= 60
                         ORDER BY MAX(w.start_time) DESC
                         LIMIT 100
-                    ]], sums, year_start, year_end, filter)
+                    ]], sums, source, year_start, year_end, filter)
                 end,
                 map = function(row, n)
                     local words, secs = tonumber(row[5]) or 0, tonumber(row[6]) or 0
@@ -4199,6 +4312,7 @@ local VIEWS = {
                     return {
                         rank = n,
                         title = row[1] or _("Unknown"),
+                        md5 = row[11],
                         duration = tonumber(row[2]),
                         sessions = tonumber(row[3]) or 0,
                         last = tonumber(row[4]) or 0,
@@ -4208,12 +4322,14 @@ local VIEWS = {
                         ref_secs = tonumber(row[8]) or 0,
                     }
                 end,
+                append = function(items) finishedRows(items, read_books) end,
                 -- rank number, then the title and "sessions · last read · wpm · stable pages per hour"
                 left = function(item, ctx)
                     local parts = {
                         string.format("%d %s", item.sessions, _("sessions")),
                         string.format("%s %s", _("last"), os.date("%d/%m", item.last)),
                     }
+                    if item.no_data then parts = { _("no data") } end
                     if item.read_secs > 0 then
                         parts[#parts + 1] = string.format("%d %s",
                             math.floor(item.words / (item.read_secs / 60) + 0.5), _("wpm"))
