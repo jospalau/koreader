@@ -1164,6 +1164,9 @@ function ReaderStatistics:checkNewDay()
         self._session_start_pct = nil
         self._pending_start_pct = nil
         self._ref_mode = nil
+        -- La nueva sesión empieza en la página que está en pantalla, no en la que quedó guardada al congelar la anterior
+        self._prev_ref = self:getCurrentRefPage()
+        self._prev_pct, self._prev_page = self:getCurrentProgress()
         -- The new session starts now, as when a book is opened: the page on screen counts in it, with its timer
         -- starting now (so the time before midnight is not counted, neither here nor in the live wpm).
         self._skip_first_turn = nil
