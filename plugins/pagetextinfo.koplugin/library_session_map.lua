@@ -1,6 +1,7 @@
 --[[
 Library session map
-The reading sessions of all the books (table wpm_stat_data of statistics.sqlite3), for the file manager.
+The reading sessions of all the books (table wpm_stat_data of statistics.sqlite3, and page_stat_data for the
+reading that is not there), for the file manager.
 It is the library-wide companion of session_book_map.lua (which is about the book open in the reader).
 
 Seven views: books -> calendar -> sessions -> months -> speed -> hours -> fonts. Swipe left / right: next /
@@ -249,14 +250,49 @@ local function loadData()
             return
         end
         local function col(name)
-            return columns[name] and ("w." .. name) or "NULL"
+            return (columns[name] and name or "NULL") .. " AS " .. name
         end
+        -- The same sessions as the Books Finished view of top_reading_sessions: a book without rows of
+        -- wpm_stat_data in a year takes that year from the page statistics of KOReader (a new session after 5
+        -- minutes without turning a page; no wpm, pages or font in those), and a book with less than a minute
+        -- in a year is an accidental opening
         local stmt = conn:prepare(string.format([[
-            SELECT w.id_book, w.start_time, w.duration, w.wpm, %s, %s, %s, %s, %s, %s, %s, %s,
-                   b.title, b.authors
-            FROM   wpm_stat_data w
+            WITH saved AS (
+                SELECT id_book, start_time, duration, wpm, %s, %s, %s, %s, %s, %s, %s, %s,
+                       CAST(strftime('%%Y', start_time, 'unixepoch', 'localtime') AS INTEGER) AS year
+                FROM wpm_stat_data
+            ),
+            pages AS (
+                SELECT id_book, year, start_time, duration,
+                       SUM(new_session) OVER (PARTITION BY id_book, year ORDER BY start_time) AS session
+                FROM (
+                    SELECT id_book, year, start_time, duration,
+                           CASE WHEN start_time - LAG(start_time + duration)
+                               OVER (PARTITION BY id_book, year ORDER BY start_time) <= 300
+                           THEN 0 ELSE 1 END AS new_session
+                    FROM (
+                        SELECT id_book, start_time, duration,
+                               CAST(strftime('%%Y', start_time, 'unixepoch', 'localtime') AS INTEGER) AS year
+                        FROM page_stat_data WHERE start_time > 0
+                    )
+                    WHERE (id_book, year) NOT IN (SELECT id_book, year FROM saved)
+                )
+            ),
+            all_sessions AS (
+                SELECT *, 0 AS from_pages FROM saved
+                UNION ALL
+                SELECT id_book, MIN(start_time), SUM(duration), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                       NULL, year, 1
+                FROM pages
+                GROUP BY id_book, year, session
+            )
+            SELECT w.id_book, w.start_time, w.duration, w.wpm, w.ref_start, w.ref_end, w.ref_total, w.words,
+                   w.read_secs, w.font_name, w.legibility, w.pct_end, b.title, b.authors, w.from_pages
+            FROM (
+                SELECT *, SUM(duration) OVER (PARTITION BY id_book, year) AS year_secs FROM all_sessions
+            ) w
             LEFT JOIN book b ON b.id = w.id_book
-            WHERE  w.duration > 0
+            WHERE  w.duration > 0 AND w.year_secs >= 60
             ORDER  BY w.start_time;
         ]], col("ref_start"), col("ref_end"), col("ref_total"), col("words"), col("read_secs"),
             col("font_name"), col("legibility"), col("pct_end")))
@@ -277,6 +313,7 @@ local function loadData()
                 font_name  = res[10][i],
                 legibility = tonumber(res[11][i]),
                 pct_end    = tonumber(res[12][i]),
+                from_pages = tonumber(res[15][i]) == 1,
             }
             -- Time of a session = the time really read (read_secs: pages counted as read), as in the session map of a
             -- book; the wall-clock time the plugin also saves (skipped pages and pauses included) stays in
@@ -418,7 +455,16 @@ function LibraryBooks:hasScreens()
     return #self.items > self.rows_per_screen
 end
 
-LibraryBooks.scrollScreen = Common.scrollRows
+-- Screens are circular: after the last one the first, and before the first one the last
+function LibraryBooks:scrollScreen(dir)
+    local new = self.first + dir * self.rows_per_screen
+    if new > #self.items then
+        new = 1
+    elseif new < 1 then
+        new = math.max(0, math.floor((#self.items - 1) / self.rows_per_screen)) * self.rows_per_screen + 1
+    end
+    self.first = new
+end
 
 -- Book at a screen position (or nil)
 function LibraryBooks:getBookAt(x, y)
@@ -604,9 +650,9 @@ function LibraryCalendar:hasScreens()
 end
 
 function LibraryCalendar:scrollScreen(dir)
-    -- dir 1 (swipe up): earlier months; past the oldest, back to the most recent
+    -- dir 1 (swipe up): earlier months; past the oldest, back to the most recent (and the other way round)
     local new = self.offset + dir
-    if new < 0 then return end
+    if new < 0 then new = math.floor((self.now_key - self.first_key) / MONTHS_PER_SCREEN) end
     if self.now_key - new * MONTHS_PER_SCREEN < self.first_key then new = 0 end
     self.offset = new
 end
@@ -841,7 +887,7 @@ function LibrarySessions:paintTo(bb, x, y)
             Common.rect(bb, cx, by, ww, bar_h, Common.ink("dark"))
         end
         cx = cx + self.bar_w + self.sp
-        paintText(bb, tostring(s.wpm or 0), self.face, cx, ty)
+        paintText(bb, s.wpm > 0 and tostring(s.wpm) or "–", self.face, cx, ty)
         -- Thin line between days
         local nxt = self.items[i + 1]
         if nxt and i < last and os.date("%Y%m%d", s.start_time) ~= os.date("%Y%m%d", nxt.start_time) then
@@ -956,7 +1002,7 @@ end
 
 function LibraryMonths:scrollScreen(dir)
     local new = self.offset + dir
-    if new < 0 then return end
+    if new < 0 then new = math.floor((self.last_key - self.first_key) / self.nb) end -- before the newest: the oldest
     if self.last_key - new * self.nb < self.first_key then new = 0 end -- past the oldest: newest again
     self.offset = new
 end
@@ -1030,7 +1076,12 @@ function LibrarySpeed:init()
     self.top = math.max(100, math.ceil(self.max_wpm / 100) * 100)
     self.nb = math.max(8, math.min(26, math.floor((self.width - 2 * self.pad) / Screen:scaleBySize(22))))
     self.this_week = weekStart(os.time())
-    self.first_week = weekStart(data.sessions[1].start_time)
+    -- the weeks before the first saved speed would be empty screens
+    local first = data.sessions[1]
+    for _, s in ipairs(data.sessions) do
+        if s.wpm > 0 then first = s break end
+    end
+    self.first_week = weekStart(first.start_time)
     self.offset = 0
 end
 
@@ -1040,7 +1091,7 @@ end
 
 function LibrarySpeed:scrollScreen(dir)
     local new = self.offset + dir
-    if new < 0 then return end
+    if new < 0 then new = math.floor((self.this_week - self.first_week) / (self.nb * 7 * 86400)) end
     if self.this_week - new * self.nb * 7 * 86400 < self.first_week then new = 0 end
     self.offset = new
 end
@@ -1114,7 +1165,12 @@ function LibraryFonts:init()
     self.small_face = Font:getFace("smallinfofont", 12)
     self.text_h = TextWidget.getTextHeight("0", self.face)
     self.pad = Size.padding.large
-    self.rows, self.max_wpm = Common.byFont(self.parent.data.sessions, function(s) return s.pages end)
+    -- the sessions from the page statistics have no font
+    local sessions = {}
+    for _, s in ipairs(self.parent.data.sessions) do
+        if not s.from_pages then table.insert(sessions, s) end
+    end
+    self.rows, self.max_wpm = Common.byFont(sessions, function(s) return s.pages end)
     self.row_h = math.floor(self.text_h * 2.6)
     self.notes_h = notesHeight(self:getNotes(), self.width - 2 * self.pad)
     self.rows_per_screen = math.max(1, math.floor((self.height - self.text_h - self.notes_h) / self.row_h))
@@ -1127,8 +1183,11 @@ end
 
 function LibraryFonts:scrollScreen(dir)
     local new = self.first + dir * self.rows_per_screen
-    if new > #self.rows then new = 1 end
-    if new < 1 then return end
+    if new > #self.rows then
+        new = 1
+    elseif new < 1 then
+        new = math.max(0, math.floor((#self.rows - 1) / self.rows_per_screen)) * self.rows_per_screen + 1
+    end
     self.first = new
 end
 
