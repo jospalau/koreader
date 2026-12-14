@@ -1974,8 +1974,9 @@ function PageTextInfo:getCenterTapMenuItem()
                 enabled_func = function() return action() == "sessions" end,
                 sub_item_table = {
                     choice(_("Same time as the banner"), "center_tap_seconds", "banner", duration),
+                    choice(_("1 seconds"), "center_tap_seconds", 1, duration),
+                    choice(_("2 seconds"), "center_tap_seconds", 2, duration),
                     choice(_("5 seconds"), "center_tap_seconds", 5, duration),
-                    choice(_("10 seconds"), "center_tap_seconds", 10, duration),
                     choice(_("Only with a tap"), "center_tap_seconds", 0, duration),
                 },
             },
