@@ -4635,20 +4635,68 @@ local function showWindow(current_view)
     return widget
 end
 
+-- Finished books: the next (step 1) or previous (step -1) year with a finished book, round again at both ends
+function ShowLongestSessionsWindow:changeFinishedYear(step)
+    local now_year = os.date("*t").year
+    -- every year with a finished book (also the ones older than the statistics), and the current one
+    local years, seen = { now_year }, { [now_year] = true }
+    for _file, entry in pairs(rawget(_G, "all_files") or {}) do
+        if type(entry) == "table" and entry.status == ALL_FILES_FINISHED_STATUS then
+            local y = tonumber(entry.last_modified_year)
+            if y and y > 0 and y < now_year and not seen[y] then
+                seen[y] = true
+                years[#years + 1] = y
+            end
+        end
+    end
+    table.sort(years)
+    local cur = self.finished_year or now_year
+    local index = #years
+    for i, y in ipairs(years) do
+        if y == cur then index = i end
+    end
+    local year = years[(index - 1 + step) % #years + 1]
+    if year ~= cur then
+        self:replaceWith{ current_view = self.current_view, finished_year = year }
+    end
+end
+
+-- Sessions list: the next (step 1) or previous (step -1) order
+function ShowLongestSessionsWindow:changeSessionSort(step)
+    local sorts = VIEWS[self.current_view].session_sorts
+    local current = 1
+    for i, name in ipairs(sorts) do
+        if name == self.session_sort then current = i end
+    end
+    self:replaceWith{ current_view = self.current_view, session_sort = sorts[(current - 1 + step) % #sorts + 1] }
+end
+
 function ShowLongestSessionsWindow:onSwipe(arg, ges)
     self.ignore_hold = nil  -- a new touch: the opening hold is over
     -- a swipe down closes the window
     if ges.direction == "south" then
         return self:onClose()
     end
-    -- one finger east / west on the lower half of the window: the same as with two fingers (previous / next day or
-    -- month, see onMonthSwipe). On the upper half, and on the views without it, it changes the view as always
+    -- one finger east / west on the lower half of the window: previous / next day or month (the same as with two
+    -- fingers, see onMonthSwipe), year of the finished books or order of the sessions list. On the upper half, and on
+    -- the other views, it changes the view as always
     if (ges.direction == "east" or ges.direction == "west") and self:isOnWindow(ges) then
         local d = self[1][1].dimen
-        local build = VIEWS[self.current_view].build
-        if ges.pos.y >= d.y + d.h / 2
-                and (build == buildMonthView or (build == buildTodayView and self.today_mode ~= "all_hours")) then
-            return self:onMonthSwipe(arg, ges)
+        local view = VIEWS[self.current_view]
+        if ges.pos.y >= d.y + d.h / 2 then
+            if view.build == buildMonthView or (view.build == buildTodayView and self.today_mode ~= "all_hours") then
+                return self:onMonthSwipe(arg, ges)
+            end
+            if view.finished_years or view.session_sorts then
+                local direction = require("ui/bidi").flipDirectionIfMirroredUILayout(ges.direction)
+                local step = direction == "west" and -1 or 1
+                if view.finished_years then
+                    self:changeFinishedYear(step)
+                else
+                    self:changeSessionSort(step)
+                end
+                return true
+            end
         end
     end
     local BD = require("ui/bidi")
@@ -4949,13 +4997,7 @@ function ShowLongestSessionsWindow:onMonthSwipe(arg, ges)
     local sorts = VIEWS[self.current_view].session_sorts
     if sorts then
         local move = ges and ((ges.direction == "north" and 1) or (ges.direction == "south" and -1))
-        if move then
-            local current = 1
-            for i, name in ipairs(sorts) do
-                if name == self.session_sort then current = i end
-            end
-            self:replaceWith{ current_view = self.current_view, session_sort = sorts[(current - 1 + move) % #sorts + 1] }
-        end
+        if move then self:changeSessionSort(move) end
         return true
     end
     local build = VIEWS[self.current_view].build
@@ -5033,28 +5075,7 @@ function ShowLongestSessionsWindow:onTapClose(arg, ges)
     -- on the finished books a tap on the window changes the year: the current one first, then from the oldest year
     -- with a finished book onwards, and round again (2026 -> 2002 -> 2010 ... -> 2025 -> 2026)
     if VIEWS[self.current_view].finished_years and self:isOnWindow(ges) then
-        local now_year = os.date("*t").year
-        -- every year with a finished book (also the ones older than the statistics), and the current one
-        local years, seen = { now_year }, { [now_year] = true }
-        for _file, entry in pairs(rawget(_G, "all_files") or {}) do
-            if type(entry) == "table" and entry.status == ALL_FILES_FINISHED_STATUS then
-                local y = tonumber(entry.last_modified_year)
-                if y and y > 0 and y < now_year and not seen[y] then
-                    seen[y] = true
-                    years[#years + 1] = y
-                end
-            end
-        end
-        table.sort(years)
-        local cur = self.finished_year or now_year
-        local next_year
-        for _i, y in ipairs(years) do
-            if y > cur then next_year = y break end
-        end
-        next_year = next_year or years[1] or now_year   -- past the last year: back to the oldest
-        if next_year ~= cur then
-            self:replaceWith{ current_view = self.current_view, finished_year = next_year }
-        end
+        self:changeFinishedYear(1)
         return true
     end
     -- on the days read per year a tap on the window changes between the years and the days of the week
