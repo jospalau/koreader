@@ -3338,6 +3338,10 @@ function PageTextInfo:init()
         -- the reader has already read the old value when KOReader starts straight into a book
         if self.ui.document then self.ui.disable_double_tap = false end
     end
+    -- Start with "Ignore long-press on corners" off: this plugin turns it on when a book opens, and it
+    -- may have stayed on if KOReader did not close the last one cleanly
+    G_reader_settings:saveSetting("ignore_hold_corners", false)
+    if self.ui.gestures then self.ui.gestures.ignore_hold_corners = false end
     self.is_enabled = self.settings:isTrue("is_enabled")
     self.translations = {}
     -- if PageTextInfo.preserved_hightlight_all_notes then
