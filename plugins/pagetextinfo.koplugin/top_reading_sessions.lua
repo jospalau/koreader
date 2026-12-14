@@ -4641,6 +4641,16 @@ function ShowLongestSessionsWindow:onSwipe(arg, ges)
     if ges.direction == "south" then
         return self:onClose()
     end
+    -- one finger east / west on the lower half of the window: the same as with two fingers (previous / next day or
+    -- month, see onMonthSwipe). On the upper half, and on the views without it, it changes the view as always
+    if (ges.direction == "east" or ges.direction == "west") and self:isOnWindow(ges) then
+        local d = self[1][1].dimen
+        local build = VIEWS[self.current_view].build
+        if ges.pos.y >= d.y + d.h / 2
+                and (build == buildMonthView or (build == buildTodayView and self.today_mode ~= "all_hours")) then
+            return self:onMonthSwipe(arg, ges)
+        end
+    end
     local BD = require("ui/bidi")
     local direction = BD.flipDirectionIfMirroredUILayout(ges.direction)
     local next_view
