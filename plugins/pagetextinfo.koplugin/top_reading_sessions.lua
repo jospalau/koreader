@@ -3202,7 +3202,7 @@ end
 
 -- Leaves in `items` (the books read according to the statistics) exactly one row per finished book of
 -- `finished`: other books are removed, the entries of a same book are added up, and the books without an
--- entry go at the end, marked as without data
+-- entry are marked as without data. All of them by the date they were finished
 local function finishedRows(items, finished)
     local books, by_key = {}, {}
     for _i, file in ipairs(finished) do
@@ -3212,6 +3212,8 @@ local function finishedRows(items, finished)
             book = { title = file.title, file = file.file }
             books[#books + 1] = book
         end
+        -- the date it was finished (month * 100 + day), the latest of its files
+        if file.finished and file.finished > (book.finished or 0) then book.finished = file.finished end
         for _k, key in ipairs(file.keys) do by_key[key] = by_key[key] or book end
     end
 
@@ -3266,14 +3268,22 @@ local function finishedRows(items, finished)
         end
     end
 
-    table.sort(rows, function(x, y) return x.last > y.last end)
-    table.sort(missing, function(x, y) return x.title < y.title end)
+    for _i, book in ipairs(books) do
+        if book.row then book.row.finished = book.finished end
+    end
     for _i, book in ipairs(missing) do
         rows[#rows + 1] = {
-            title = book.title, no_data = true, duration = 0, sessions = 0, last = 0,
+            title = book.title, finished = book.finished, no_data = true, duration = 0, sessions = 0, last = 0,
             words = 0, read_secs = 0, ref_pages = 0, ref_secs = 0,
         }
     end
+    -- by the date they were finished, the latest first (the same day: the last read first, then by title)
+    table.sort(rows, function(x, y)
+        local x_date, y_date = x.finished or 0, y.finished or 0
+        if x_date ~= y_date then return x_date > y_date end
+        if x.last ~= y.last then return x.last > y.last end
+        return x.title < y.title
+    end)
 
     for i = #items, 1, -1 do items[i] = nil end
     for i, row in ipairs(rows) do
@@ -3297,8 +3307,10 @@ local function getFinishedBooks(year)
         local file_name = (util.splitFileNameSuffix(name))
         -- without the " - Author" of the file name
         local short_name = file_name:match("^(.*) %- ") or file_name
+        local entry = _G.all_files[file]
+        local month, day = tonumber(entry.last_modified_month), tonumber(entry.last_modified_day)
         books[#books + 1] = {
-            file = file, title = short_name,
+            file = file, title = short_name, finished = month and day and month * 100 + day,
             keys = { plainTitle(file_name), plainTitle(short_name) },
         }
     end
@@ -4151,8 +4163,8 @@ local VIEWS = {
         left = textLabel("name"),
     },
     {
-        -- Books finished in a year, the most recently read first. A tap on the window changes the year (see
-        -- onTapClose): it opens on the current year, then goes from the oldest year in the database onwards and
+        -- Books finished in a year, the most recently finished first. A tap on the window changes the year (see
+        -- onTapClose): it opens on the current year, then goes from the oldest year with a finished book onwards and
         -- round again. Each book shows its wpm and its stable (reference) pages per hour. The wpm uses the sessions that
         -- saved words and read_secs (reference pages are not needed); a book whose sessions have none of them falls back to
         -- the wpm column of the table (weighted by the duration of the sessions). The stable pages per hour only use
@@ -4252,13 +4264,13 @@ local VIEWS = {
                     }
                 end,
                 append = function(items) finishedRows(items, read_books) end,
-                -- rank number, then the title and "sessions · last read · wpm · stable pages per hour"
+                -- rank number, then the title and "sessions · finished · wpm · stable pages per hour"
                 left = function(item, ctx)
-                    local parts = {
-                        string.format("%d %s", item.sessions, _("sessions")),
-                        string.format("%s %s", _("last"), os.date("%d/%m", item.last)),
-                    }
-                    if item.no_data then parts = { _("no data") } end
+                    local finished = item.finished and string.format("%s %02d/%02d", _("finished"),
+                        item.finished % 100, math.floor(item.finished / 100))
+                    local parts = { string.format("%d %s", item.sessions, _("sessions")), finished }
+                    -- a book without sessions: only the date it was finished
+                    if item.no_data then parts = { finished or _("no data") } end
                     if item.read_secs > 0 then
                         parts[#parts + 1] = string.format("%d %s",
                             math.floor(item.words / (item.read_secs / 60) + 0.5), _("wpm"))
@@ -5009,16 +5021,21 @@ function ShowLongestSessionsWindow:onTapClose(arg, ges)
         return true
     end
     -- on the finished books a tap on the window changes the year: the current one first, then from the oldest year
-    -- in the database onwards, and round again (2026 -> 2020 -> 2021 ... -> 2025 -> 2026)
+    -- with a finished book onwards, and round again (2026 -> 2002 -> 2010 ... -> 2025 -> 2026)
     if VIEWS[self.current_view].finished_years and self:isOnWindow(ges) then
         local now_year = os.date("*t").year
-        local years = {}
-        for _i, y in ipairs(queryAll([[
-            SELECT DISTINCT CAST(strftime('%Y', start_time, 'unixepoch', 'localtime') AS INTEGER)
-            FROM wpm_stat_data WHERE start_time > 0 ORDER BY 1
-        ]], function(row) return tonumber(row[1]) end) or {}) do
-            if y and y <= now_year then years[#years + 1] = y end
+        -- every year with a finished book (also the ones older than the statistics), and the current one
+        local years, seen = { now_year }, { [now_year] = true }
+        for _file, entry in pairs(rawget(_G, "all_files") or {}) do
+            if type(entry) == "table" and entry.status == ALL_FILES_FINISHED_STATUS then
+                local y = tonumber(entry.last_modified_year)
+                if y and y > 0 and y < now_year and not seen[y] then
+                    seen[y] = true
+                    years[#years + 1] = y
+                end
+            end
         end
+        table.sort(years)
         local cur = self.finished_year or now_year
         local next_year
         for _i, y in ipairs(years) do
