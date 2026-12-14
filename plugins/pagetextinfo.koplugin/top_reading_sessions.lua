@@ -4403,7 +4403,7 @@ local VIEWS = {
                                    WHERE ref_total > 0 GROUP BY id_book) r ON r.id_book = s.id_book ]]
                 end
             end
-            -- always the same sessions (the 200 longest): the order only changes how they are listed
+            -- always the same sessions (the 50 longest): the order only changes how they are listed
             local orders = {
                 duration = "duration DESC",
                 recent = "start_time DESC",
@@ -4427,7 +4427,7 @@ local VIEWS = {
                     WHERE wpm_stat_data.start_time > 0 ]] .. skip .. [[
 
                     ORDER BY wpm_stat_data.duration DESC
-                    LIMIT 200
+                    LIMIT 50
                 ) s ]] .. join .. [[
 
                 ORDER BY ]] .. orders[win and win.session_sort or "duration"]
