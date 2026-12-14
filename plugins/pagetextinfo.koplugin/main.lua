@@ -1729,11 +1729,135 @@ function PageTextInfo:showSessionBanner()
     end)
 end
 
+-- Minutes read in each of the last `count` days, today first. Same source and rounding as the daily goal of the top bar:
+-- the saved sessions of wpm_stat_data, plus the session in progress for today
+function PageTextInfo:getLastDaysMinutes(count)
+    local t = os.date("*t")
+    local since = os.time{ year = t.year, month = t.month, day = t.day - (count - 1), hour = 0, min = 0, sec = 0 }
+    local seconds = {}
+    local ok, conn = pcall(SQ3.open, DataStorage:getSettingsDir() .. "/statistics.sqlite3", "ro")
+    if ok and conn then
+        pcall(function()
+            local res = conn:exec(string.format([[
+                SELECT date(start_time, 'unixepoch', 'localtime'), sum(duration)
+                FROM wpm_stat_data WHERE start_time >= %d GROUP BY 1;]], since))
+            if res then
+                for i = 1, #res[1] do seconds[res[1][i]] = tonumber(res[2][i]) or 0 end
+            end
+        end)
+        conn:close()
+    end
+    local minutes = {}
+    for i = 1, count do
+        local day = os.date("%Y-%m-%d", os.time{ year = t.year, month = t.month, day = t.day - (i - 1), hour = 12 })
+        local secs = seconds[day] or 0
+        local start = i == 1 and self.view.topbar and self.view.topbar.start_session_time
+        if start then secs = secs + os.time() - start end
+        minutes[i] = math.ceil(secs / 60)
+    end
+    return minutes
+end
+
+-- Thin panel stuck to the left side, above the bottom corner: one box per day, newest on top, as the daily goal box of
+-- the top bar (outline: minutes left to the goal; solid "+N": goal reached, N minutes over; angry pixel robot: nothing
+-- read that day). A tap or swipe closes it
+function PageTextInfo:showReadingDaysPanel()
+    local topbar = self.view and self.view.topbar
+    local goal = topbar and tonumber(topbar.daily_time_goal)
+    if not (goal and topbar.paintNumberBadge) then return false end
+
+    local m = topbar:getNumberBadgeMetrics()
+    local pad = Screen:scaleBySize(3)
+    local step = m.side + m.gap
+    local bottom = Screen:getHeight() - Screen:scaleBySize((topbar.BOTTOM_LINE_UP or 6) + 4) - m.side
+    local count = math.min(15, math.floor((bottom - 2 * pad + m.gap) / step))
+    if count < 1 then return false end
+
+    local days, width = {}, m.side
+    for i, done in ipairs(self:getLastDaysMinutes(count)) do
+        local reached = done >= goal
+        local text = reached and ("+" .. (done - goal)) or tostring(goal - done)
+        days[i] = { text = text, solid = reached, unread = done == 0 }
+        local ink = topbar:getBadgeText(m, text)
+        width = math.max(width, (topbar:getNumberBadgeSize(m, ink)))
+        ink.buf:free()
+    end
+
+    local height = count * step - m.gap + 2 * pad
+    local area = Geom:new{ x = 0, y = bottom - height, w = width + 2 * pad, h = height }
+    local everywhere = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+    local GestureRange = require("ui/gesturerange")
+    local panel
+    panel = InputContainer:new{
+        dimen = everywhere,
+        ges_events = {
+            TapClose = { GestureRange:new{ ges = "tap", range = everywhere } },
+            SwipeClose = { GestureRange:new{ ges = "swipe", range = everywhere } },
+        },
+        -- UIManager:show() would switch the double tap off (see showSessionOverlay)
+        disable_double_tap = self:isDoubleTapDisabled(),
+    }
+    function panel:paintTo(bb)
+        local line = math.max(1, m.t)
+        bb:paintRect(area.x, area.y, area.w, area.h, Blitbuffer.COLOR_WHITE)
+        bb:paintRect(area.x, area.y, area.w, line, Blitbuffer.COLOR_BLACK)
+        bb:paintRect(area.x, area.y + area.h - line, area.w, line, Blitbuffer.COLOR_BLACK)
+        bb:paintRect(area.x + area.w - line, area.y, line, area.h, Blitbuffer.COLOR_BLACK)
+        for i, day in ipairs(days) do
+            local center_y = area.y + pad + (i - 1) * step + math.floor(m.side / 2)
+            if day.unread then
+                -- an angry robot telling you off: in the middle of the place of the box
+                local robot = {
+                    ".....#.....",
+                    ".....#.....",
+                    ".#########.",
+                    "##.......##",
+                    "##.#...#.##",   -- frowning brows
+                    "##..#.#..##",
+                    "##.##.##.##",   -- eyes
+                    "##.......##",
+                    ".#..###..#.",   -- mouth turned down
+                    ".#.#...#.#.",
+                    ".#########.",
+                }
+                -- as tall and wide as the box (the edges of the cells are rounded, so it fills it at any screen size)
+                local size = m.side
+                local x0 = area.x + math.floor((area.w - size) / 2)
+                local y0 = center_y - math.floor(size / 2)
+                local function edge(i) return math.floor(i * size / 11 + 0.5) end
+                for row, bits in ipairs(robot) do
+                    for col = 1, #bits do
+                        if bits:sub(col, col) == "#" then
+                            bb:paintRect(x0 + edge(col - 1), y0 + edge(row - 1), edge(col) - edge(col - 1),
+                                edge(row) - edge(row - 1), Blitbuffer.COLOR_BLACK)
+                        end
+                    end
+                end
+            else
+                topbar:paintNumberBadge(bb, area.x + pad, center_y, m, topbar:getBadgeText(m, day.text), day.solid, false)
+            end
+        end
+    end
+    function panel:onTapClose()
+        UIManager:close(self)
+        return true
+    end
+    panel.onSwipeClose = panel.onTapClose
+    function panel:onCloseWidget()
+        UIManager:setDirty(nil, "ui", area)
+    end
+    UIManager:show(panel, "ui", area)
+    return true
+end
+
 -- Taps in the bottom corners. Left: session map (session_book_map.lua), first view: Reading History Popup Table Plus.
 -- Right: opens the top reading sessions.
 function PageTextInfo:onBottomTap(side, ges)
     if not self.initialized then return false end
     if side == "left" then
+        -- the corner is split in two: left half the session map, right half the reading of the last days
+        local half = Screen:getWidth() * PageTextInfo.bottom_tap_zone.ratio_w / 2
+        if ges and ges.pos and ges.pos.x >= half and self:showReadingDaysPanel() then return true end
         self:onShowSessionBookMap()
         return true
     end
