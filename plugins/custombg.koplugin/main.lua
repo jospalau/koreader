@@ -16,6 +16,23 @@ local InputDialog = require("ui/widget/inputdialog")
 local Size = require("ui/size")
 local Screen = require("device").screen
 
+-- Times: to the debug log at once, and to the "DIT" lines of the refresh overlay at the next page painting (the
+-- moment the dithering lines are sent): sent while loading, before the refresh, they were not seen there
+local function timeLog(what, text)
+    logger.dbg("[custombg time] " .. what .. ": " .. text)
+    local q = UIManager._pending_times or {}
+    UIManager._pending_times = q
+    q[#q + 1] = { what, text }
+    if #q > 20 then table.remove(q, 1) end
+end
+
+local function flushTimes()
+    local q, f = UIManager._pending_times, UIManager.dither_logger
+    if not (q and f) then return end
+    UIManager._pending_times = nil
+    for _i, t in ipairs(q) do pcall(f, "TIME " .. t[1], t[2]) end
+end
+
 -- Debug: which dithering path was used for what (software, hardware or none). One line each time it changes, in the log
 -- (logger.dbg: needs the debug log on) and in the refresh overlay (lines "DIT ..."). Nothing is done when both are off.
 local function ditherLog(what, path)
@@ -38,13 +55,25 @@ local T = require("ffi/util").template
 local LuaSettings = require("luasettings")
 local DataStorage = require("datastorage")
 local _cfg_store = LuaSettings:open(DataStorage:getSettingsDir() .. "/custombg.lua")
+local flush_pending = false
+local function flushNow()
+    if not flush_pending then return end
+    flush_pending = false
+    pcall(function() _cfg_store:flush() end)
+end
+local function flushLater()
+    if flush_pending then return end
+    flush_pending = true
+    require("ui/uimanager"):nextTick(flushNow)
+end
 local CFG = {
+    now = flushNow,
     readSetting = function(_, key) return _cfg_store:readSetting(key) end,
     saveSetting = function(_, key, value)
         _cfg_store:saveSetting(key, value)
-        pcall(function() _cfg_store:flush() end)
+        flushLater()
     end,
-    flush = function() pcall(function() _cfg_store:flush() end) end,
+    flush = flushLater,
 }
 
 -- One-time migration: move keys that older versions wrote into the global KOReader settings into the own file
@@ -747,12 +776,8 @@ local function loadOverlayPieces(source_path)
     return pieces, why
 end
 
+-- The buffers belong to CustomBg._ovl_mem (kept for the next time, also for the next book): only let go of them here
 function CustomBg:_freeOverlay()
-    if self._overlay then
-        for _, p in ipairs(self._overlay) do
-            pcall(function() p.bb:free() end)
-        end
-    end
     self._overlay = nil
 end
 
@@ -761,13 +786,26 @@ function CustomBg:_setOverlay(source_path)
     self:_freeOverlay()
     if not isOverlayMode() then self._overlay_info = "option is OFF"; return false end
     if not source_path then self._overlay_info = "no image"; return false end
+    -- Same picture, screen, contrast and blend as the last time: the pieces are ready, nothing to read or convert
+    local time = require("ui/time")
+    local t0 = time.now()
+    local multiply = CFG:readSetting(OVERLAY_BLEND_KEY) == "multiply"
+    local mem_key = overlayCachePath(source_path) .. "|" .. self:getContrast() .. "|" .. tostring(multiply)
+    local mem = CustomBg._ovl_mem
+    if mem and mem.key == mem_key then
+        self._overlay, self._overlay_info = mem.pieces, mem.info
+        self._overlay_multiply, self._overlay_color = multiply, overlayIsColor()
+        self._overlay_night_file = false
+        return true
+    end
     local ok, pieces, why = pcall(loadOverlayPieces, source_path)
+    local t_load = time.to_ms(time.since(t0))
     if not ok then self._overlay_info = "ERROR " .. tostring(pieces); return false end
     if pieces == false or pieces == nil then
         self._overlay_info = "classic background: " .. tostring(why)
         self._ovl_warned = self._ovl_warned or {}
         local wk = tostring(source_path) .. "|" .. tostring(why)
-        if not self._ovl_warned[wk] then
+        if not self._preparing and not self._ovl_warned[wk] then
             self._ovl_warned[wk] = true
             UIManager:scheduleIn(2, function()
                 UIManager:show(InfoMessage:new{
@@ -784,7 +822,6 @@ function CustomBg:_setOverlay(source_path)
     -- The pieces are painted AFTER the page, so they must not cover the text. Turn each one into a "multiply" layer:
     -- colour 0 with alpha = 255 - gray, painted with a premultiplied-alpha blit: result = page * gray / 255.
     -- White paper takes the gray of the picture, black text stays black (anti-aliased text only gets slightly darker).
-    local multiply = CFG:readSetting(OVERLAY_BLEND_KEY) == "multiply"
     self._overlay_multiply = multiply
     self._overlay_color = overlayIsColor()
     -- A "-night" image is made as the picture to be SHOWN at night (already negative): it is painted as it is, not negated again
@@ -809,6 +846,11 @@ function CustomBg:_setOverlay(source_path)
         end
     end
     self._overlay = pieces
+    if mem then
+        for _, pc in ipairs(mem.pieces) do pcall(function() pc.bb:free() end) end
+    end
+    CustomBg._ovl_mem = { key = mem_key, pieces = pieces, info = self._overlay_info }
+    timeLog("pieces ready", string.format("load %d ms, total %d ms", t_load, time.to_ms(time.since(t0))))
     return true
 end
 
@@ -1104,18 +1146,23 @@ local BG_STRIP_INK = 245        -- gray below this is ink (the white paper and t
 local BG_STRIP_MIN_FRAC = 0.02  -- a row (column) is ink when at least this fraction of the looked part is ink
 local BG_STRIP_MAX_FRAC = 0.40  -- a side thicker than this fraction of the screen is not a strip / border
 
-function CustomBg:getBackgroundInsets()
-    if self:getBottomMode() then return nil end
-    local name = self:getCurrentDocBg()
+-- name (optional): the image to measure; without it, the background on screen
+function CustomBg:getBackgroundInsets(name)
+    if not name then
+        if self:getBottomMode() then return nil end
+        name = self:getCurrentDocBg()
+    end
     if not name then return nil end
     local path = self:getCurrentImageCache()[name]
     if not path then return nil end
     local W, H = Screen:getWidth(), Screen:getHeight()
-    self._strip_px = self._strip_px or {}
+    self._strip_px = CFG:readSetting("custombg_insets") or {} -- saved: measured once, not once per book
     local key = path .. "|" .. srcStamp(path) .. "|" .. W .. "x" .. H
     local cached = self._strip_px[key]
     if cached ~= nil then return cached or nil end
     local result = false
+    local time = require("ui/time")
+    local t0 = time.now()
     local ok, err = pcall(function()
         local scaled = getScaledPath(path)
         if not scaled then return end
@@ -1169,6 +1216,11 @@ function CustomBg:getBackgroundInsets()
     end)
     if not ok then logger.warn("CustomBg: background insets not measured:", err) end
     self._strip_px[key] = result
+    if ok then
+        CFG:saveSetting("custombg_insets", self._strip_px)
+        pcall(function() CFG:flush() end)
+    end
+    timeLog("insets measured", string.format("%d ms", time.to_ms(time.since(t0))))
     return result or nil
 end
 
@@ -1320,6 +1372,7 @@ end
 
 function CustomBg:loadBackgroundByName(name, from_menu)
     if not self.ui or not self.ui.document then return end
+    local t0 = require("ui/time").now()
     self:invalidateLineCache()
 
     local use_name = name
@@ -1329,6 +1382,7 @@ function CustomBg:loadBackgroundByName(name, from_menu)
 
     -- Pieces mode: the picture is painted by paintTo() and crengine gets NO background image
     local overlay_active = false
+    local t_part = require("ui/time").now()
     do
         local imgs = self:getCurrentImageCache()
         if use_name and use_name ~= "" and imgs[use_name] then
@@ -1338,6 +1392,8 @@ function CustomBg:loadBackgroundByName(name, from_menu)
         end
     end
     self._overlay_active = overlay_active
+    local ms_pieces = require("ui/time").to_ms(require("ui/time").since(t_part))
+    t_part = require("ui/time").now()
 
     if use_name and use_name ~= "" and not overlay_active then
         local images = self:getCurrentImageCache()
@@ -1366,13 +1422,48 @@ function CustomBg:loadBackgroundByName(name, from_menu)
     self._bg_last_ovl = isOverlayMode()
     self._bg_last_sw = Screen:getWidth()
     self._bg_last_sh = Screen:getHeight()
+    local ms_engine = require("ui/time").to_ms(require("ui/time").since(t_part))
+    t_part = require("ui/time").now()
+    -- measured now, at selection time: the margins only read the saved result
+    if use_name and use_name ~= "" then self:getBackgroundInsets(use_name) end
+    local ms_insets = require("ui/time").to_ms(require("ui/time").since(t_part))
+    timeLog("load parts", string.format("pieces %d, crengine %d, insets %d ms", ms_pieces, ms_engine, ms_insets))
     self:_syncNoFlash()
     self:_logDitherState(use_name)
+    timeLog("background loaded", string.format("%d ms %s", require("ui/time").to_ms(require("ui/time").since(t0)), tostring(use_name or "-")))
     if from_menu then
         self:toggleRepaint("all")   -- picked in the menu: light repaint, the menu stays open
     else
         self:_backgroundRefresh()
     end
+end
+
+-- Book opened with the background off: get the picture the toggle will bring back ready (pieces or scaled file, and
+-- the insets), without showing it. With a background on, loadBackgroundByName has already done it
+function CustomBg:prepareBackground()
+    if not (self.ui and self.ui.document) or self:getCurrentDocBg() then return end
+    local name = self:getGlobalDefaultBg()
+    local path = name and self:getCurrentImageCache()[name]
+    if not path then return end
+    local info = self._overlay_info
+    local t0 = require("ui/time").now()
+    self._preparing = true
+    local ok, err = pcall(function()
+        if self:_setOverlay(path) then
+            self:_freeOverlay() -- stays in CustomBg._ovl_mem
+        else
+            self:getBgScaledPath(path)
+        end
+        self:getBackgroundInsets(name)
+    end)
+    self._preparing = nil
+    self._overlay_info = info
+    timeLog("background prepared", string.format("%d ms %s", require("ui/time").to_ms(require("ui/time").since(t0)), tostring(name)))
+    if not ok then logger.warn("CustomBg: background not prepared:", err) end
+end
+
+function CustomBg:onReaderReady()
+    UIManager:nextTick(function() self:prepareBackground() end)
 end
 
 -- Apply background (save the document setting and load it)
@@ -2866,6 +2957,15 @@ function CustomBg:setBottomMode(mode)
     end
 end
 
+-- Cost of loading the hero / cover text
+local setBottomModeUntimed = CustomBg.setBottomMode
+function CustomBg:setBottomMode(mode)
+    local t0 = require("ui/time").now()
+    local res = setBottomModeUntimed(self, mode)
+    if mode then timeLog("background " .. tostring(mode), string.format("%d ms", require("ui/time").to_ms(require("ui/time").since(t0)))) end
+    return res
+end
+
 -- ===== "The picture": the background or the bottom picture, whichever is the configured one =====
 -- The toggle gesture of pagetextinfo (lines / picture / both / nothing) uses these, so it works with the configured one:
 -- the last thing picked in the background list (a background, the hero or the cover text).
@@ -3060,6 +3160,7 @@ function CustomBg:_paintBottomImage(bb, x, y)
 end
 
 function CustomBg:paintTo(bb, x, y)
+    flushTimes()
     -- Self-heal on screen orientation (width/height) change: re-adapt the background automatically after portrait/landscape switching, no need to tap "Reading background" manually
     self:_checkScreenGeom()
     self:_paintOverlay(bb, x, y)   -- pieces mode (no-op otherwise); the ruled lines below are drawn on top of it
@@ -4059,7 +4160,12 @@ function CustomBg:_checkNightMode()
     self:_scheduleNightCheck()
 end
 
+function CustomBg:onFlushSettings()
+    CFG.now()
+end
+
 function CustomBg:onCloseDocument()
+    CFG.now()
     self:_freeOverlay()
     self:clearBottomImage()
     self:_releaseNoFlash()

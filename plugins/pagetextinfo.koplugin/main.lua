@@ -39,6 +39,23 @@ local Device = require("device")
 local ConfirmBox = require("ui/widget/confirmbox")
 local logger = require("logger")
 
+-- Times: to the debug log at once, and to the "DIT" lines of the refresh overlay at the next page painting (the
+-- moment the dithering lines are sent): sent while loading, before the refresh, they were not seen there
+local function timeLog(what, text)
+    logger.dbg("[pagetextinfo time] " .. what .. ": " .. text)
+    local q = UIManager._pending_times or {}
+    UIManager._pending_times = q
+    q[#q + 1] = { what, text }
+    if #q > 20 then table.remove(q, 1) end
+end
+
+local function flushTimes()
+    local q, f = UIManager._pending_times, UIManager.dither_logger
+    if not (q and f) then return end
+    UIManager._pending_times = nil
+    for _i, t in ipairs(q) do pcall(f, "TIME " .. t[1], t[2]) end
+end
+
 -- Debug: which dithering path was used for what (software, hardware or none). One line each time it changes, in the log
 -- (logger.dbg: needs the debug log on) and in the refresh overlay (lines "DIT ..."). Nothing is done when both are off.
 local function ditherLog(what, path)
@@ -1950,7 +1967,7 @@ function PageTextInfo:cycleCustomBgPicture()
         return true
     end
     local function turnOn()
-        if picture_off and custombg.setPictureEnabled then custombg:setPictureEnabled(true) end
+        -- no setPictureEnabled(true) first: it rebuilt the last hero only for the image to replace it right after
         if not showImage() and not showBottom("cover") and not showBottom("hero") then showFrame() end
     end
     local function turnOff()
@@ -1977,7 +1994,7 @@ function PageTextInfo:cycleCustomBgPicture()
     end)
     custombg.toggleRepaint = own_repaint
     self._bg_cycle_stage = nil
-    self.settings:flush()
+    require("ui/uimanager"):nextTick(function() self.settings:flush() end) -- the disk write, after the switch
     if not ok then error(err, 0) end
 
     if custombg.toggleRepaint then
@@ -1987,6 +2004,59 @@ function PageTextInfo:cycleCustomBgPicture()
     end
     self:syncCoverFrameRefresh()
     return true
+end
+
+-- Runs fn() timing the listed methods while it runs (only on these instances, put back after). Returns the result of
+-- fn and a text with the steps of 2 ms or more. The times of nested steps are inside each other
+local function timeSteps(targets, fn)
+    local time = require("ui/time")
+    local spent, order, undo = {}, {}, {}
+    for _i, t in ipairs(targets) do
+        local obj, name = t[1], t[2]
+        local orig = obj and obj[name]
+        if orig then
+            local own = rawget(obj, name)
+            undo[#undo + 1] = function() rawset(obj, name, own) end
+            rawset(obj, name, function(...)
+                local t0 = time.now()
+                local a, b = orig(...)
+                if not spent[name] then order[#order + 1] = name end
+                spent[name] = (spent[name] or 0) + time.to_ms(time.since(t0))
+                return a, b
+            end)
+        end
+    end
+    local ok, res = pcall(fn)
+    for _i, u in ipairs(undo) do u() end
+    if not ok then error(res, 0) end
+    local parts = {}
+    for _i, name in ipairs(order) do
+        if spent[name] >= 2 then parts[#parts + 1] = string.format("%s %d", name, spent[name]) end
+    end
+    return res, table.concat(parts, ", ")
+end
+
+-- Total cost of loading each background of the cycle (image, cover text, hero, cover frame, off)
+local cycleCustomBgPictureUntimed = PageTextInfo.cycleCustomBgPicture
+function PageTextInfo:cycleCustomBgPicture()
+    local t0 = require("ui/time").now()
+    local cb = self.ui and self.ui.custombg
+    local done, steps = timeSteps({
+        { cb, "applyBackground" }, { cb, "setBottomMode" }, { cb, "setPictureEnabled" }, { cb, "refreshBottomImage" },
+        { cb, "_clearBottomMode" }, { cb, "getCurrentDocBg" }, { cb, "getCurrentImageCache" }, { cb, "setLastUsed" },
+        { cb, "markImageSeen" }, { self, "buildBottomHero" }, { self, "canShowCoverFrame" },
+        { self, "getCoverFrameImage" }, { self, "syncCoverFrameRefresh" },
+    }, function() return cycleCustomBgPictureUntimed(self) end)
+    local ms = require("ui/time").to_ms(require("ui/time").since(t0))
+    local custombg = self.ui and self.ui.custombg
+    if done and custombg then
+        local name = self.settings:isTrue("cover_frame") and "cover frame"
+            or (custombg.getBottomMode and custombg:getBottomMode())
+            or (custombg.getCurrentDocBg and custombg:getCurrentDocBg()) or "off"
+        timeLog("switch to " .. tostring(name), string.format("%d ms", ms))
+        if steps ~= "" then timeLog("switch steps (ms)", steps) end
+    end
+    return done
 end
 
 -- ===== Cover frame: the cover of the book as background, cut out as a frame around the text =====
@@ -2019,6 +2089,7 @@ function PageTextInfo:getCoverFrameImage()
     local c = self._cover_frame
     if c and c.key == key then return c.bb and c or nil end
     self:freeCoverFrame()
+    local t0 = require("ui/time").now()
     c = { key = key }
     self._cover_frame = c
     local ok, err = pcall(function()
@@ -2036,6 +2107,7 @@ function PageTextInfo:getCoverFrameImage()
         if contrast ~= 0 and c.bb then custombg:adjustContrast(c.bb) end
     end)
     if not ok then logger.warn("pagetextinfo: cover frame image failed:", err) end
+    timeLog("cover frame image", string.format("%d ms", require("ui/time").to_ms(require("ui/time").since(t0))))
     return c.bb and c or nil
 end
 
@@ -3453,6 +3525,16 @@ function PageTextInfo:onReaderReady()
     -- frame of the genre cover card (east swipe, sleep screen) ready now, while the book opens: from the cache in the
     -- data dir (a few ms) or, the very first time of this picture and screen size, prepared here and saved
     pcall(self.getGenreFrameWidget, self, Screen:getWidth(), Screen:getHeight(), true)
+    -- the cover frame too (cover scaled to the screen), so that switching it on only has to paint it
+    if self.ui.rolling then
+        pcall(self.getCoverFrameImage, self)
+    end
+    -- the cover text and the hero too. Called directly (no nextTick): done before the first page is painted
+    for _i, mode in ipairs({ "cover", "hero" }) do
+        local t0 = require("ui/time").now()
+        pcall(self.buildBottomHero, self, mode, { prepare = true })
+        timeLog(mode .. " prepared", string.format("%d ms", require("ui/time").to_ms(require("ui/time").since(t0))))
+    end
     -- and the whole card once, in this same call (cover of the book, genre, fonts, picture on the cover): it is thrown
     -- away, so that the first east swipe finds everything already loaded
     local card_time = require("ui/time")
@@ -3463,7 +3545,7 @@ function PageTextInfo:onReaderReady()
         if content and content.free then content:free() end
     end)
     if not card_ok then logger.warn("pagetextinfo: could not prepare the cover card:", card_err) end
-    logger.dbg("pagetextinfo: cover card prepared (ms)", card_time.to_ms(card_time.since(card_t0)))
+    timeLog("cover card prepared", string.format("%d ms", card_time.to_ms(card_time.since(card_t0))))
     PageTextInfo.closeReadingMotive()
     local _time = require("ui/time")
     local _t_ready = _time.now()
@@ -3618,6 +3700,20 @@ function PageTextInfo:getCurrentPresetIndex()
     end
 end
 
+-- All four margins in ONE event: horizontal and top/bottom sent apart made KOReader lay out the book twice
+function PageTextInfo:setAllMargins(left, top, right, bottom)
+    local typeset = self.ui.typeset
+    if top ~= bottom then
+        -- as ReaderTypeset:onSetPageTopAndBottomMargin does, "Sync T/B margins" goes off when they differ
+        typeset.sync_t_b_page_margins = false
+        typeset.configurable.sync_t_b_page_margins = 0
+    end
+    typeset.unscaled_margins = { left, top, right, bottom }
+    local t0 = require("ui/time").now()
+    UIManager:sendEvent(Event:new("SetPageMargins", typeset.unscaled_margins))
+    timeLog("margins + layout", string.format("%d ms", require("ui/time").to_ms(require("ui/time").since(t0))))
+end
+
 -- Applies { left, top, right, bottom }. Returns true if anything changed.
 -- With a custombg picture the bottom margin is getPictureBottomMargin(), whatever t says.
 function PageTextInfo:applyMargins(t)
@@ -3634,15 +3730,7 @@ function PageTextInfo:applyMargins(t)
     cfg.t_page_margin = top
     cfg.b_page_margin = bottom
     cfg.h_page_margins = side_margins
-    UIManager:sendEvent(Event:new("SetPageHorizMargins", side_margins))
-    -- top and bottom together: sent one by one, "Sync T/B margins" would make them equal
-    local typeset = self.ui.typeset
-    if typeset and typeset.onSetPageTopAndBottomMargin then
-        UIManager:sendEvent(Event:new("SetPageTopAndBottomMargin", { top, bottom }))
-    else
-        UIManager:sendEvent(Event:new("SetPageTopMargin", top))
-        UIManager:sendEvent(Event:new("SetPageBottomMargin", bottom))
-    end
+    self:setAllMargins(left, top, right, bottom)
     return true
 end
 
@@ -3697,14 +3785,7 @@ function PageTextInfo:onAdjustBottomMargin()
             cfg.t_page_margin = top
             cfg.b_page_margin = bottom
             cfg.h_page_margins = side_margins
-            UIManager:sendEvent(Event:new("SetPageHorizMargins", side_margins))
-            local typeset = ui.typeset
-            if typeset and typeset.onSetPageTopAndBottomMargin then
-                UIManager:sendEvent(Event:new("SetPageTopAndBottomMargin", { top, bottom }))
-            else
-                UIManager:sendEvent(Event:new("SetPageTopMargin", top))
-                UIManager:sendEvent(Event:new("SetPageBottomMargin", bottom))
-            end
+            self:setAllMargins(left, top, right, bottom)
             return true
         end
     end
@@ -5076,6 +5157,7 @@ end
 function PageTextInfo:onCloseDocument()
     self:saveCardSnapshot()
     self:freeCoverFrame()
+    self:freeBottomHeroes()
     self:freeHollowFrame()
     self:freeCoverBand()
     -- legibility: pending checks of this book
@@ -5106,6 +5188,7 @@ end
 -- end
 
 function PageTextInfo:paintTo(bb, x, y)
+    flushTimes()
 
     if util.getFileNameSuffix(self.ui.document.file) ~= "epub" then return end
     -- Vocabulary first, notes after: the note icon goes on top of the dictionary gloss
@@ -6474,6 +6557,45 @@ end
 -- while Screen.night_mode is on, so that it looks normal once the screen is inverted. Here the picture is shown
 -- inverted on purpose (like the text of the page in night mode: cover and hero in negative), and custombg's painter
 -- already inverts it with the night mode, so it is built without that pre-inversion. Restored always.
+-- The hero / cover text already built, one of each, so switching back to it does not build it again. The key is what
+-- can change it: book, screen, colors, progress bars, page, contrast and cover text band
+function PageTextInfo:bottomHeroKey(mode)
+    local ok, key = pcall(function()
+        local custombg = self.ui.custombg
+        local ds = self.ui.doc_settings
+        return table.concat({
+            bottomHeroSignature(self.ui, mode, false),
+            tostring(self.view.state.page),
+            tostring(custombg.getContrast and custombg:getContrast() or 0),
+            tostring(ds and ds:readSetting("cover_text_rank") or 1),
+            tostring(self:wantBottomColor(custombg)),
+        }, "|")
+    end)
+    return ok and key or nil
+end
+
+-- custombg gets copies: it frees its buffers and changes their contrast
+function PageTextInfo:showBottomHero(c, page_turn)
+    self.bottom_picture_px = c.px
+    self.ui.custombg:setBottomImage(c.bb:copy(), c.gap, true, c.bbc and c.bbc:copy())
+    self._bottom_hero_plain = c.plain
+    self._bottom_hero_sig = c.sig
+    if not page_turn then
+        UIManager:setDirty(self.view.dialog, "ui")
+    end
+end
+
+local function freeBottomHero(c)
+    if not c then return end
+    c.bb:free()
+    if c.bbc then c.bbc:free() end
+end
+
+function PageTextInfo:freeBottomHeroes()
+    for _k, c in pairs(self._hero_mem or {}) do freeBottomHero(c) end
+    self._hero_mem = nil
+end
+
 function PageTextInfo:buildBottomHero(mode, opts)
     local was_night = Screen.night_mode
     Screen.night_mode = false
@@ -6490,6 +6612,13 @@ function PageTextInfo:_buildBottomHero(mode, opts)
     if page_turn and self._bottom_hero_sig and self.bottom_picture_px then
         local ok_sig, sig = pcall(bottomHeroSignature, self.ui, mode, self._bottom_hero_plain)
         if ok_sig and sig and sig == self._bottom_hero_sig then return true end
+    end
+    local prepare = opts and opts.prepare -- only build and keep it, nothing on screen changes
+    local key = self:bottomHeroKey(mode)
+    local kept = self._hero_mem and self._hero_mem[mode]
+    if key and kept and kept.key == key then
+        if not prepare then self:showBottomHero(kept, page_turn) end
+        return true
     end
     do
         local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
@@ -6601,14 +6730,13 @@ function PageTextInfo:_buildBottomHero(mode, opts)
         -- the cover text banner sits flush with the bottom edge of the screen; the hero keeps a small gap
         local gap = plain and 0 or Screen:scaleBySize(HERO_SETT.outer_gap)
         -- height taken at the bottom of the screen (picture + gap), used for the bottom margin
-        self.bottom_picture_px = size.h + gap
-        custombg:setBottomImage(bb, gap, true, bbc)   -- bbc: nil on a gray screen
-        self._bottom_hero_plain = plain
         local ok_sig, sig = pcall(bottomHeroSignature, self.ui, mode, plain)
-        self._bottom_hero_sig = ok_sig and sig or nil
-    end
-    if not page_turn then
-        UIManager:setDirty(self.view.dialog, "ui")
+        local c = { key = key, bb = bb, bbc = bbc, gap = gap, plain = plain, px = size.h + gap,
+            sig = ok_sig and sig or nil }   -- bbc: nil on a gray screen
+        self._hero_mem = self._hero_mem or {}
+        freeBottomHero(self._hero_mem[mode])
+        self._hero_mem[mode] = c
+        if not prepare then self:showBottomHero(c, page_turn) end
     end
     return true
 end
@@ -7172,11 +7300,11 @@ function PageTextInfo:getGenreFrameWidget(w, h, hollow, genre)
                     local t_blit = time.to_ms(time.since(t1))
                     t1 = time.now()
                     runs = hollowRuns(rgb)
-                    logger.dbg("pagetextinfo: genre frame times (ms): genre+file", t_file, "load", t_load,
-                        "scale", t_scale, "to RGB32", t_blit, "runs", time.to_ms(time.since(t1)))
+                    timeLog("genre frame", string.format("file %d, load %d, scale %d, RGB32 %d, runs %d ms",
+                        t_file, t_load, t_scale, t_blit, time.to_ms(time.since(t1))))
                     saveFrameCache(file, w, h, rgb, runs)
                 else
-                    logger.dbg("pagetextinfo: genre frame from the disk cache (ms)", time.to_ms(time.since(t0)))
+                    timeLog("genre frame from disk cache", string.format("%d ms", time.to_ms(time.since(t0))))
                 end
                 local src = rgb
                 if gray then
