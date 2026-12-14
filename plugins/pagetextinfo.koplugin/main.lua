@@ -2529,9 +2529,22 @@ function PageTextInfo:installTopBarHiddenPaint()
         end
     end
     topbar._pagetextinfo_hidden_paint = true
+    -- With bookends on the top bar does not compute its texts on page turns, so when it comes back (whatever switched
+    -- bookends off: a gesture of this plugin or of bookends itself) they are computed again before painting them:
+    -- otherwise the reading goal figures are the old ones
+    local function bookendsOn()
+        return pti.ui.bookends and pti.ui.bookends.enabled and true or false
+    end
+    local bookends_was_on = bookendsOn()
+    local function refreshAfterBookends(tb)
+        local on = bookendsOn()
+        if bookends_was_on and not on then pti:refreshTopBarIndicators(tb) end
+        bookends_was_on = on
+    end
     local orig_paintToDisabled = topbar.paintToDisabled
     if orig_paintToDisabled then
         topbar.paintToDisabled = function(tb, bb, x, y)
+            refreshAfterBookends(tb)
             if isHidden(tb) then return paintCornerMark(tb, bb, x, y) end
             return orig_paintToDisabled(tb, bb, x, y)
         end
@@ -2539,6 +2552,7 @@ function PageTextInfo:installTopBarHiddenPaint()
     local orig_paintTo = topbar.paintTo
     if orig_paintTo then
         topbar.paintTo = function(tb, bb, x, y)
+            refreshAfterBookends(tb)
             if isHidden(tb) then return paintCornerMark(tb, bb, x, y) end
             return orig_paintTo(tb, bb, x, y)
         end
