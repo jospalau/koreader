@@ -5298,6 +5298,9 @@ This is to be active only if the option flash buttons and menu items or the opti
     if menu_items.pagetextinfo and menu_items.pagetextinfo.sub_item_table then
         table.insert(menu_items.pagetextinfo.sub_item_table, self:getCenterTapMenuItem())
     end
+    if menu_items.pagetextinfo and menu_items.pagetextinfo.sub_item_table and self.getLineReaderMenuItem then
+        table.insert(menu_items.pagetextinfo.sub_item_table, self:getLineReaderMenuItem())
+    end
 end
 
 -- function PageTextInfo:updateNotes()

@@ -10,6 +10,7 @@
 --   tap on the left third     previous line
 --   tap on the right third    next line
 --   tap in the middle         pause / continue
+--   (the speed and the "word by word" option are in Page text info > Line reader)
 --   at the end of the page    a "Next page" button turns the page (as any page turn) and goes on reading it
 --   swipe down, hold, or the Back key     close
 
@@ -18,7 +19,9 @@ local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
 local Event = require("ui/event")
 local Font = require("ui/font")
+local _ = require("gettext")
 local FrameContainer = require("ui/widget/container/framecontainer")
+local LeftContainer = require("ui/widget/container/leftcontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
 local InputContainer = require("ui/widget/container/inputcontainer")
@@ -33,7 +36,9 @@ local VerticalSpan = require("ui/widget/verticalspan")
 
 -- Settings of the proof of concept (change them here)
 local FONT_SIZE = 38             -- size of the line (it is scaled to the screen, 14 is a small text)
-local SECONDS_PER_WORD = 0.28    -- time of a line = its words * this (about 215 words per minute)
+local SECONDS_PER_WORD = 0.22    -- time of a line = its words * this (about 270 words per minute)
+-- Speeds of the menu (seconds per word, slowest first). The default is SECONDS_PER_WORD.
+local SPEEDS = { 0.50, 0.40, 0.33, 0.28, 0.22, 0.18, 0.15, 0.12 }
 local MIN_SECONDS = 1.0          -- but never less than this per line
 local READ_WHOLE_PAGE = true    -- true: the text of the page; false: only the paragraph in the middle of the gesture
 local MAX_WORDS = 800            -- the paragraph is cut here, in case something is wrong with the document
@@ -179,6 +184,9 @@ local LineReader = InputContainer:extend{
     index = 1,      -- the one that is shown
     paused = false,
     at_end = false,       -- the last line is done: the "Next page" button is shown
+    seconds_per_word = SECONDS_PER_WORD,
+    word_by_word = false, -- the words of every line appear one by one
+    shown = 0,            -- word by word: how many words of the line are on the screen
     on_next_page = nil,   -- called after closing, to turn the page and go on reading
 }
 
@@ -195,6 +203,7 @@ function LineReader:init()
         self.ges_events.SwipeReader = { GestureRange:new{ ges = "swipe", range = self.dimen } }
     end
     self._tick = function() self:onTick() end
+    self.shown = self.word_by_word and 1 or 0
     self:build()
     self:schedule()
 end
@@ -209,9 +218,25 @@ function LineReader:build()
     elseif self.paused then
         status = status .. "   (paused)"
     end
+    local line = self.lines[self.index]
+    local line_widget = TextWidget:new{ text = line, face = self.face, max_width = width }
+    if self.word_by_word and self.shown < self:wordCount() then
+        -- only the first words, but in the place they have in the whole line, so nothing moves
+        local full = line_widget:getSize()
+        local part = {}
+        for word in line:gmatch("%S+") do
+            if #part >= self.shown then break end
+            part[#part + 1] = word
+        end
+        line_widget:free()
+        line_widget = LeftContainer:new{
+            dimen = Geom:new{ w = full.w, h = full.h },
+            TextWidget:new{ text = table.concat(part, " "), face = self.face, max_width = width },
+        }
+    end
     local group = VerticalGroup:new{
         align = "center",
-        TextWidget:new{ text = self.lines[self.index], face = self.face, max_width = width },
+        line_widget,
         VerticalSpan:new{ width = Screen:scaleBySize(24) },
         TextWidget:new{ text = status, face = self.small_face, fgcolor = Blitbuffer.COLOR_DARK_GRAY },
     }
@@ -244,10 +269,15 @@ function LineReader:refresh()
     UIManager:setDirty(self, "ui")
 end
 
--- How long the current line stays: according to its words
-function LineReader:delay()
+function LineReader:wordCount()
     local _, words = self.lines[self.index]:gsub("%S+", "")
-    return math.max(MIN_SECONDS, words * SECONDS_PER_WORD)
+    return words
+end
+
+-- How long the current line stays: according to its words. Word by word: the time of one word
+function LineReader:delay()
+    if self.word_by_word then return self.seconds_per_word end
+    return math.max(MIN_SECONDS, self:wordCount() * self.seconds_per_word)
 end
 
 function LineReader:schedule()
@@ -256,13 +286,21 @@ function LineReader:schedule()
 end
 
 function LineReader:onTick()
+    if self.word_by_word and self.shown < self:wordCount() then
+        self.shown = self.shown + 1
+        self:refresh()
+        self:schedule()
+        return
+    end
     if self.index >= #self.lines then
         -- the last line is done: it waits for the "Next page" button
         self.at_end = true
+        self.shown = self:wordCount()
         self:refresh()
         return
     end
     self.index = self.index + 1
+    self.shown = self.word_by_word and 1 or 0
     self:refresh()
     self:schedule()
 end
@@ -286,11 +324,14 @@ function LineReader:onTapReader(_, ges)
     if ges.pos.x < third then
         self.at_end = false
         self.index = math.max(1, self.index - 1)
+        self.shown = self.word_by_word and 1 or 0
     elseif ges.pos.x > 2 * third then
         if self.index >= #self.lines then
             self.at_end = true      -- the button is shown now, without waiting for the time of the line
+            self.shown = self:wordCount()
         else
             self.index = self.index + 1
+            self.shown = self.word_by_word and 1 or 0
         end
     else
         self.paused = not self.paused
@@ -334,6 +375,64 @@ return function(PageTextInfo)
         return result
     end
 
+    -- Seconds per word chosen in the menu (or the default)
+    function PageTextInfo:getLineReaderSeconds()
+        local value = self.settings and tonumber(self.settings:readSetting("line_reader_seconds_per_word"))
+        return value or SECONDS_PER_WORD
+    end
+
+    -- Menu entry "Line reader": speed (Faster / Slower) and word by word
+    function PageTextInfo:getLineReaderMenuItem()
+        local plugin = self
+        local function index()
+            local current, best, best_diff = plugin:getLineReaderSeconds(), 1, math.huge
+            for i, v in ipairs(SPEEDS) do
+                if math.abs(v - current) < best_diff then best, best_diff = i, math.abs(v - current) end
+            end
+            return best
+        end
+        local function move(step)
+            return function(touchmenu_instance)
+                local i = math.max(1, math.min(#SPEEDS, index() + step))
+                plugin.settings:saveSetting("line_reader_seconds_per_word", SPEEDS[i])
+                plugin.settings:flush()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end
+        end
+        return {
+            text = _("Line reader"),
+            sub_item_table = {
+                {
+                    text_func = function()
+                        return string.format(_("Speed: %d words per minute"), math.floor(60 / SPEEDS[index()] + 0.5))
+                    end,
+                    enabled_func = function() return false end,
+                },
+                {
+                    text = _("Faster"),
+                    keep_menu_open = true,
+                    enabled_func = function() return index() < #SPEEDS end,
+                    callback = move(1),
+                },
+                {
+                    text = _("Slower"),
+                    keep_menu_open = true,
+                    separator = true,
+                    enabled_func = function() return index() > 1 end,
+                    callback = move(-1),
+                },
+                {
+                    text = _("Word by word"),
+                    checked_func = function() return plugin.settings:isTrue("line_reader_word_by_word") end,
+                    callback = function()
+                        plugin.settings:saveSetting("line_reader_word_by_word", not plugin.settings:isTrue("line_reader_word_by_word"))
+                        plugin.settings:flush()
+                    end,
+                },
+            },
+        }
+    end
+
     -- Shows the text of the page (or the paragraph in the middle of the gesture), line by line. Returns true when it was shown.
     function PageTextInfo:onReadParagraphLines(ges)
         local doc = self.ui and self.ui.document
@@ -353,8 +452,11 @@ return function(PageTextInfo)
         local lines = splitLines(text, face, math.floor(Screen:getWidth() * (1 - 2 * SIDE_MARGIN)))
         if #lines == 0 then return true end
         local plugin = self
+        local settings = self.settings
         UIManager:show(LineReader:new{
             lines = lines,
+            seconds_per_word = PageTextInfo.getLineReaderSeconds(self),
+            word_by_word = settings and settings:isTrue("line_reader_word_by_word") or false,
             on_next_page = function()
                 -- the same event as any page turn, so the statistics and the rest of the plugin see it
                 plugin.ui:handleEvent(Event:new("GotoViewRel", 1))
