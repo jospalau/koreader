@@ -17,6 +17,10 @@ msgstr "%d개 카테고리"
 msgid "%d Curated Collections"
 msgstr "큐레이션된 컬렉션 %d개"
 
+# en-hash: a6e06f13b6fa8fce37535ae7705ccdfd
+msgid "%d downloads"
+msgstr "%d회 다운로드"
+
 # en-hash: 430ab9ecc3e885b5ef157014db4d22f9
 msgid "%d missing · %d updates · %d installed"
 msgstr "누락 %d개 · 업데이트 %d개 · 설치됨 %d개"
@@ -60,6 +64,10 @@ msgstr "배경화면 %d개 ›"
 # en-hash: 15fd4d0b221f644846168f217c6f9f9b
 msgid "%s and %s"
 msgstr "%s 및 %s"
+
+# en-hash: fa2773a0479ca52b89b827ffd0cc83c6
+msgid "%s downloads"
+msgstr "%s회 다운로드"
 
 # en-hash: 77e9779a1de07d854ee4db9ffbd7c854
 msgid "%s is up to date (version %s)."
@@ -533,6 +541,10 @@ msgstr "모든 캐시를 삭제하시겠습니까?"
 msgid "Clear Cache"
 msgstr "캐시 지우기"
 
+# en-hash: a0600ea56c5782222a59e035e334ba8c
+msgid "Clear Font Previews?"
+msgstr "폰트 미리보기를 삭제하시겠습니까?"
+
 # en-hash: ab5089d6920b15835d14854bcddedbe1
 msgid "Clear README Cache?"
 msgstr "README 캐시를 지우시겠습니까?"
@@ -576,6 +588,10 @@ msgstr "모든 캐시 정리됨 (%s, %d개 파일 확보)."
 # en-hash: e018ae9b8bb339082d75a63e446931b8
 msgid "Cleared all caches (%s freed, %d files, %d active thumbnails preserved)."
 msgstr "모든 캐시를 지웠습니다 (%s 확보, %d개 파일, 활성 썸네일 %d개 유지됨)."
+
+# en-hash: 541f05a670b95b4559b5522378d5aa63
+msgid "Cleared font preview typefaces (%s freed)."
+msgstr "폰트 미리보기 정리됨 (%s 확보)."
 
 # en-hash: bc65074a011515ebf17e3273a55c8448
 msgid "Cleared ratings cache (%s freed)."
@@ -1212,6 +1228,10 @@ msgstr "폰트 '%s'이(가) 삭제되었습니다."
 # en-hash: 717e550de76db6127ae7dd11389f0976
 msgid "Font files not found for %s."
 msgstr "%s의 폰트 파일을 찾을 수 없습니다."
+
+# en-hash: 5e89a73b31ce51b19c45c4efe14e4b24
+msgid "Font preview typefaces"
+msgstr "폰트 미리보기 서체"
 
 # en-hash: f8e3211bbd5d1c9e4bbe92fb5006478e
 msgid "Font style"
@@ -2573,6 +2593,10 @@ msgstr "정렬 모드"
 msgid "Sort: A-Z"
 msgstr "정렬: A-Z"
 
+# en-hash: cfd027ab639580ef2f012f58cb8eb084
+msgid "Sort: Most Downloaded"
+msgstr "정렬: 다운로드 많은 순"
+
 # en-hash: ef595b3838621b68aae951bc9ffa229f
 msgid "Sort: Most Liked"
 msgstr "정렬: 좋아요순"
@@ -2752,6 +2776,10 @@ msgstr "캐시된 README 마크다운 파일 및 다운로드된 이미지(%s)�
 # en-hash: 28d92b65fa8d74b81d03f8fdf4010107
 msgid "This will delete cached community ratings and download counts (%s)."
 msgstr "캐시된 커뮤니티 평가 및 다운로드 수가 삭제됩니다(%s)."
+
+# en-hash: 4cd37c8e578457025d08dd4868a6f269
+msgid "This will delete cached font preview typefaces (%s). They will re-download when viewing the Fonts catalog."
+msgstr "캐시된 폰트 미리보기 서체(%s)를 삭제합니다. 폰트 카탈로그를 열 때 다시 다운로드됩니다."
 
 # en-hash: 440ae88b9bb5677227f33ae07af37e1a
 msgid "This will delete cached screensaver thumbnail previews (%s)."

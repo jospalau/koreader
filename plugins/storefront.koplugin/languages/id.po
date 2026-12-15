@@ -17,6 +17,10 @@ msgstr "%d Kategori"
 msgid "%d Curated Collections"
 msgstr "%d Koleksi Pilihan"
 
+# en-hash: a6e06f13b6fa8fce37535ae7705ccdfd
+msgid "%d downloads"
+msgstr "%d unduhan"
+
 # en-hash: 430ab9ecc3e885b5ef157014db4d22f9
 msgid "%d missing · %d updates · %d installed"
 msgstr "%d kurang · %d pembaruan · %d terpasang"
@@ -60,6 +64,10 @@ msgstr "%d latar belakang ›"
 # en-hash: 15fd4d0b221f644846168f217c6f9f9b
 msgid "%s and %s"
 msgstr "%s dan %s"
+
+# en-hash: fa2773a0479ca52b89b827ffd0cc83c6
+msgid "%s downloads"
+msgstr "%s unduhan"
 
 # en-hash: 77e9779a1de07d854ee4db9ffbd7c854
 msgid "%s is up to date (version %s)."
@@ -533,6 +541,10 @@ msgstr "Hapus Semua Cache?"
 msgid "Clear Cache"
 msgstr "Hapus Cache"
 
+# en-hash: a0600ea56c5782222a59e035e334ba8c
+msgid "Clear Font Previews?"
+msgstr "Hapus Pratinjau Font?"
+
 # en-hash: ab5089d6920b15835d14854bcddedbe1
 msgid "Clear README Cache?"
 msgstr "Hapus Cache README?"
@@ -576,6 +588,10 @@ msgstr "Semua cache dibersihkan (%s dibebaskan, %d berkas)."
 # en-hash: e018ae9b8bb339082d75a63e446931b8
 msgid "Cleared all caches (%s freed, %d files, %d active thumbnails preserved)."
 msgstr "Semua cache dibersihkan (%s dibebaskan, %d file, %d thumbnail aktif dipertahankan)."
+
+# en-hash: 541f05a670b95b4559b5522378d5aa63
+msgid "Cleared font preview typefaces (%s freed)."
+msgstr "Pratinjau font dibersihkan (%s dibebaskan)."
 
 # en-hash: bc65074a011515ebf17e3273a55c8448
 msgid "Cleared ratings cache (%s freed)."
@@ -1212,6 +1228,10 @@ msgstr "Font '%s' dihapus."
 # en-hash: 717e550de76db6127ae7dd11389f0976
 msgid "Font files not found for %s."
 msgstr "Berkas font tidak ditemukan untuk %s."
+
+# en-hash: 5e89a73b31ce51b19c45c4efe14e4b24
+msgid "Font preview typefaces"
+msgstr "Pratinjau font"
 
 # en-hash: f8e3211bbd5d1c9e4bbe92fb5006478e
 msgid "Font style"
@@ -2573,6 +2593,10 @@ msgstr "Mode Urut"
 msgid "Sort: A-Z"
 msgstr "Urut: A-Z"
 
+# en-hash: cfd027ab639580ef2f012f58cb8eb084
+msgid "Sort: Most Downloaded"
+msgstr "Urutan: Paling Banyak Diunduh"
+
 # en-hash: ef595b3838621b68aae951bc9ffa229f
 msgid "Sort: Most Liked"
 msgstr "Urutkan: Paling Disukai"
@@ -2752,6 +2776,10 @@ msgstr "Ini akan menghapus file markdown README dan gambar yang diunduh di cache
 # en-hash: 28d92b65fa8d74b81d03f8fdf4010107
 msgid "This will delete cached community ratings and download counts (%s)."
 msgstr "Ini akan menghapus peringkat komunitas dan jumlah unduhan yang disimpan di cache (%s)."
+
+# en-hash: 4cd37c8e578457025d08dd4868a6f269
+msgid "This will delete cached font preview typefaces (%s). They will re-download when viewing the Fonts catalog."
+msgstr "Ini akan menghapus pratinjau font dalam cache (%s). Pratinjau akan diunduh ulang saat melihat katalog Font."
 
 # en-hash: 440ae88b9bb5677227f33ae07af37e1a
 msgid "This will delete cached screensaver thumbnail previews (%s)."

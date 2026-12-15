@@ -59,6 +59,7 @@ local function ensureBundledFontsRegistered()
 end
 
 local _font_face_path_cache = {}
+local _font_face_registered = {}
 
 local function resolveFontItemFace(e, size)
     size = size or 22
@@ -92,28 +93,26 @@ local function resolveFontItemFace(e, size)
             script_dir = script_dir:sub(1, -2)
         end
 
+        local ok_mgr, font_mgr = pcall(require, "storefront_font_mgr")
+        local udirs = (ok_mgr and font_mgr and font_mgr.getUserFontDirs) and font_mgr.getUserFontDirs() or nil
+
         local search_dirs = {}
         for _, f_name in ipairs(folder_candidates) do
-            if script_dir ~= "" then
-                table.insert(search_dirs, script_dir .. "/assets/bundled_fonts/" .. f_name)
-                table.insert(search_dirs, script_dir .. "/assets/fonts/" .. f_name)
-                table.insert(search_dirs, script_dir .. "/../assets/bundled_fonts/" .. f_name)
-                table.insert(search_dirs, script_dir .. "/../assets/fonts/" .. f_name)
+            local safe_f_name = f_name:gsub("%s+", "-")
+            if data_dir ~= "" then
+                table.insert(search_dirs, data_dir .. "/cache/Storefront/font_previews/" .. f_name)
+                table.insert(search_dirs, data_dir .. "/cache/Storefront/font_previews/" .. safe_f_name)
+                table.insert(search_dirs, data_dir .. "/fonts/" .. f_name)
             end
-            table.insert(search_dirs, "assets/bundled_fonts/" .. f_name)
+            if script_dir ~= "" then
+                table.insert(search_dirs, script_dir .. "/assets/fonts/" .. f_name)
+            end
             table.insert(search_dirs, "assets/fonts/" .. f_name)
-            table.insert(search_dirs, "plugins/storefront.koplugin/assets/bundled_fonts/" .. f_name)
             table.insert(search_dirs, "plugins/storefront.koplugin/assets/fonts/" .. f_name)
             if data_dir ~= "" then
-                table.insert(search_dirs, data_dir .. "/fonts/" .. f_name)
-                table.insert(search_dirs, data_dir .. "/plugins/storefront.koplugin/assets/bundled_fonts/" .. f_name)
                 table.insert(search_dirs, data_dir .. "/plugins/storefront.koplugin/assets/fonts/" .. f_name)
-                table.insert(search_dirs, data_dir .. "/plugins/storefront.koplugin/storefront.koplugin/assets/bundled_fonts/" .. f_name)
-                table.insert(search_dirs, data_dir .. "/plugins/storefront.koplugin/storefront.koplugin/assets/fonts/" .. f_name)
             end
-            local ok_mgr, font_mgr = pcall(require, "storefront_font_mgr")
-            if ok_mgr and font_mgr and font_mgr.getUserFontDirs then
-                local udirs = font_mgr.getUserFontDirs()
+            if udirs then
                 for _, udir in ipairs(udirs) do
                     table.insert(search_dirs, udir .. "/" .. f_name)
                 end
@@ -166,7 +165,7 @@ local function resolveFontItemFace(e, size)
     end
 
     if loaded_font_path then
-        if ok_lfs and lfs and lfs.attributes and lfs.attributes(loaded_font_path, "mode") == "file" then
+        if not _font_face_registered[loaded_font_path] then
             local ok_fl, FontList = pcall(require, "fontlist")
             if ok_fl and FontList and FontList.getFontList then
                 local fl = FontList:getFontList()
@@ -180,31 +179,13 @@ local function resolveFontItemFace(e, size)
                     end
                 end
             end
-            local ok, f = pcall(Font.getFace, Font, loaded_font_path, size)
-            if ok and f then face = f end
+            _font_face_registered[loaded_font_path] = true
         end
-    end
-
-    if not face and font_file ~= "" then
-        for _, f_name in ipairs(folder_candidates) do
-            local candidate = data_dir .. "/fonts/" .. f_name .. "/" .. font_file
-            if ok_lfs and lfs and lfs.attributes and lfs.attributes(candidate, "mode") == "file" then
-                local ok_fl, FontList = pcall(require, "fontlist")
-                if ok_fl and FontList and FontList.getFontList then
-                    local fl = FontList:getFontList()
-                    if fl then
-                        local found = false
-                        for _, p in ipairs(fl) do
-                            if p == candidate then found = true; break end
-                        end
-                        if not found then
-                            table.insert(fl, candidate)
-                        end
-                    end
-                end
-                local ok, f = pcall(Font.getFace, Font, candidate, size)
-                if ok and f then face = f; break end
-            end
+        local ok, f = pcall(Font.getFace, Font, loaded_font_path, size)
+        if ok and f then
+            face = f
+        else
+            _font_face_path_cache[font_cache_key] = nil
         end
     end
 
@@ -427,12 +408,28 @@ function StorefrontListItem:init()
                 table.insert(meta_items, TextWidget:new{ text = owner_text, face = meta_face, fgcolor = Blitbuffer.COLOR_BLACK })
             end
 
-            if stars_text ~= "" and stars_text ~= "0" then
+            local ok_ratings, StorefrontRatings = pcall(require, "storefront_ratings")
+            if is_font_item then
+                local dl_count = (ok_ratings and StorefrontRatings and StorefrontRatings.getDownloads)
+                    and StorefrontRatings.getDownloads(entry, entry)
+                    or (tonumber(entry.downloads) or (entry.repo and tonumber(entry.repo.downloads)) or 0)
+                local dl_str = dl_count >= 1000 and string.format("%.1fk", dl_count / 1000):gsub("%.0k", "k") or tostring(dl_count)
+                add_sep()
+                table.insert(meta_items, ImageWidget:new{
+                    file = getAssetPath("download.svg"),
+                    width = sc(14),
+                    height = sc(14),
+                    scale_factor = 0,
+                    is_icon = true,
+                    alpha = true,
+                })
+                table.insert(meta_items, HorizontalSpan:new{ width = sc(3) })
+                table.insert(meta_items, TextWidget:new{ text = dl_str, face = meta_face, fgcolor = Blitbuffer.COLOR_BLACK })
+            elseif stars_text ~= "" and stars_text ~= "0" then
                 add_sep()
                 table.insert(meta_items, TextWidget:new{ text = "★ " .. stars_text, face = meta_face, fgcolor = Blitbuffer.COLOR_BLACK })
             end
 
-            local ok_ratings, StorefrontRatings = pcall(require, "storefront_ratings")
             local current_vote = (ok_ratings and StorefrontRatings) and StorefrontRatings.getUserVote(entry) or nil
             local is_up_active = (current_vote == "up")
             local is_down_active = (current_vote == "down")
@@ -443,13 +440,13 @@ function StorefrontListItem:init()
             local net_score = user_up - user_down
             local has_ratings = (net_score ~= 0 or user_up > 0 or user_down > 0)
 
-            if not has_ratings then
+            if not has_ratings and not is_font_item then
                 local parts = {}
                 if owner_text ~= "" then table.insert(parts, owner_text) end
                 if stars_text ~= "" and stars_text ~= "0" then table.insert(parts, "★ " .. stars_text) end
                 if updated_text ~= "" then table.insert(parts, updated_text) end
                 if entry.kind_label then
-                    local label_txt = (entry.kind == "font" or entry.is_font) and entry.kind_label:lower() or entry.kind_label
+                    local label_txt = entry.kind_label
                     table.insert(parts, label_txt)
                 end
                 if #parts > 0 then
@@ -461,24 +458,26 @@ function StorefrontListItem:init()
                     }
                 end
             else
-                local icon_file = is_up_active and getAssetPath("thumbs-up-filled.svg") or getAssetPath("thumbs-up.svg")
-                add_sep()
-                table.insert(meta_items, ImageWidget:new{
-                    file = icon_file,
-                    width = sc(14),
-                    height = sc(14),
-                    scale_factor = 0,
-                    is_icon = true,
-                    alpha = true,
-                })
-                table.insert(meta_items, HorizontalSpan:new{ width = sc(3) })
-                local score_fmt = math.abs(net_score) >= 1000 and string.format("%.1fk", net_score / 1000):gsub("%.0k", "k") or tostring(net_score)
-                table.insert(meta_items, TextWidget:new{
-                    text = score_fmt,
-                    face = meta_face,
-                    bold = is_up_active or is_down_active,
-                    fgcolor = Blitbuffer.COLOR_BLACK,
-                })
+                if has_ratings then
+                    local icon_file = is_up_active and getAssetPath("thumbs-up-filled.svg") or getAssetPath("thumbs-up.svg")
+                    add_sep()
+                    table.insert(meta_items, ImageWidget:new{
+                        file = icon_file,
+                        width = sc(14),
+                        height = sc(14),
+                        scale_factor = 0,
+                        is_icon = true,
+                        alpha = true,
+                    })
+                    table.insert(meta_items, HorizontalSpan:new{ width = sc(3) })
+                    local score_fmt = math.abs(net_score) >= 1000 and string.format("%.1fk", net_score / 1000):gsub("%.0k", "k") or tostring(net_score)
+                    table.insert(meta_items, TextWidget:new{
+                        text = score_fmt,
+                        face = meta_face,
+                        bold = is_up_active or is_down_active,
+                        fgcolor = Blitbuffer.COLOR_BLACK,
+                    })
+                end
 
                 if updated_text ~= "" then
                     add_sep()
@@ -698,5 +697,9 @@ function StorefrontListItem:onHoldSelect()
 end
 
 StorefrontListItem.resolveFontItemFace = resolveFontItemFace
+StorefrontListItem.clearFontFacePathCache = function()
+    _font_face_path_cache = {}
+    _font_face_registered = {}
+end
 
 return StorefrontListItem

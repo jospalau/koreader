@@ -1556,7 +1556,7 @@ local G_installed_plugins_cache = nil
 local G_installed_patches_cache = nil
 local G_installed_fonts_cache = nil
 
-local function invalidateInstalledPluginsCache()
+local function invalidateInstalledPluginsCache(opts)
     G_installed_plugins_cache = nil
     G_installed_patches_cache = nil
     G_installed_fonts_cache = nil
@@ -1565,9 +1565,11 @@ local function invalidateInstalledPluginsCache()
         Storefront._installed_tab_items_cache = nil
         Storefront._installed_lookup_cache = nil
     end
-    local ok_fm, font_mgr = pcall(require, "storefront_font_mgr")
-    if ok_fm and font_mgr and type(font_mgr.invalidateInstalledFontsCache) == "function" then
-        font_mgr.invalidateInstalledFontsCache()
+    if not (opts and opts.keep_fonts_cache) then
+        local ok_fm, font_mgr = pcall(require, "storefront_font_mgr")
+        if ok_fm and font_mgr and type(font_mgr.invalidateInstalledFontsCache) == "function" then
+            font_mgr.invalidateInstalledFontsCache()
+        end
     end
     local ok_pm, patch_mgr = pcall(require, "storefront_patch_mgr")
     if ok_pm and patch_mgr and type(patch_mgr.invalidateInstalledPatchesCache) == "function" then
@@ -6320,6 +6322,23 @@ local function comparePatchWilsonScoreDesc(a, b)
     return comparePatchStarsDesc(a, b)
 end
 
+local function compareRepoDownloadsDesc(a, b)
+    local StorefrontRatings = require("storefront_ratings")
+    local r_a = a and StorefrontRatings.getRating(a, a)
+    local r_b = b and StorefrontRatings.getRating(b, b)
+    local da = (r_a and tonumber(r_a.downloads)) or tonumber(a and (a.downloads or (a.data and a.data.downloads))) or 0
+    local db = (r_b and tonumber(r_b.downloads)) or tonumber(b and (b.downloads or (b.data and b.data.downloads))) or 0
+    if da ~= db then
+        return da > db
+    end
+    local sa = r_a and r_a.wilson or 0
+    local sb = r_b and r_b.wilson or 0
+    if sa ~= sb then
+        return sa > sb
+    end
+    return compareRepoNameAsc(a, b)
+end
+
 local SORT_OPTIONS = {
     {
         id = "rating_desc",
@@ -6353,12 +6372,47 @@ local SORT_OPTIONS = {
     },
 }
 
+local FONT_SORT_OPTIONS = {
+    {
+        id = "downloads_desc",
+        summary = _("Sort: Most Downloaded"),
+        repo_comparator = compareRepoDownloadsDesc,
+    },
+    {
+        id = "rating_desc",
+        summary = _("Sort: Most Liked"),
+        repo_comparator = compareRepoWilsonScoreDesc,
+    },
+    {
+        id = "name_asc",
+        summary = _("Sort: Name (A → Z)"),
+        repo_comparator = compareRepoNameAsc,
+    },
+    {
+        id = "name_desc",
+        summary = _("Sort: Name (Z → A)"),
+        repo_comparator = compareRepoNameDesc,
+    },
+}
+
 local SORT_OPTION_LOOKUP = {}
 for _, option in ipairs(SORT_OPTIONS) do
     SORT_OPTION_LOOKUP[option.id] = option
 end
+for _, option in ipairs(FONT_SORT_OPTIONS) do
+    SORT_OPTION_LOOKUP[option.id] = option
+end
 
-function Storefront:getSortOption(mode)
+local FONT_SORT_OPTION_LOOKUP = {}
+for _, option in ipairs(FONT_SORT_OPTIONS) do
+    FONT_SORT_OPTION_LOOKUP[option.id] = option
+end
+
+function Storefront:getSortOption(mode, kind)
+    local is_font = (kind == "font") or (not kind and self.browser_state and (self.browser_state.tab == "Fonts" or self.browser_state.kind == "font"))
+    if is_font then
+        return FONT_SORT_OPTION_LOOKUP[mode] or FONT_SORT_OPTION_LOOKUP["downloads_desc"]
+    end
     return SORT_OPTION_LOOKUP[mode] or SORT_OPTION_LOOKUP[DEFAULT_SORT_MODE]
 end
 
@@ -6368,15 +6422,18 @@ function Storefront:getSortSummary()
 end
 
 function Storefront:advanceSortMode()
-    local current = self.browser_state.sort_mode or DEFAULT_SORT_MODE
+    local is_font = self.browser_state and (self.browser_state.tab == "Fonts" or self.browser_state.kind == "font")
+    local options = is_font and FONT_SORT_OPTIONS or SORT_OPTIONS
+    local default_id = is_font and "downloads_desc" or DEFAULT_SORT_MODE
+    local current = self.browser_state.sort_mode or default_id
     local next_index = 1
-    for idx, option in ipairs(SORT_OPTIONS) do
+    for idx, option in ipairs(options) do
         if option.id == current then
-            next_index = idx % #SORT_OPTIONS + 1
+            next_index = idx % #options + 1
             break
         end
     end
-    self.browser_state.sort_mode = SORT_OPTIONS[next_index].id
+    self.browser_state.sort_mode = options[next_index].id
     self.browser_state.page = 1
     self.browser_state.scroll_offset = nil
     self:saveBrowserState()
@@ -6770,8 +6827,14 @@ local function formatRepoEntry(repo, opts)
     local include_updated = opts.include_updated ~= false
     local lines = {}
     local title = repo.full_name or repo.name or _("Repository")
-    local stars = tonumber(repo.stars) or 0
-    local meta = string.format("⭐ %d", stars)
+    local meta
+    if repo.kind == "font" then
+        local dl = tonumber(repo.downloads) or (repo.data and tonumber(repo.data.downloads)) or 0
+        meta = string.format(_("%d downloads"), dl)
+    else
+        local stars = tonumber(repo.stars) or 0
+        meta = string.format("⭐ %d", stars)
+    end
     if repoIsFork(repo) then
         -- Keep the badge short; the browser list has limited horizontal room.
         meta = meta .. " · " .. _("(fork)")
@@ -6977,6 +7040,17 @@ function Storefront:collectPatchEntries(repos)
     return result
 end
 
+local function versionOrDate(version, mtime)
+    local ver = type(version) == "string" and version:match("^%s*(.-)%s*$") or nil
+    if ver and ver ~= "" then
+        if not ver:match("^[vV]") and ver:match("^%d") then
+            return "v" .. ver
+        end
+        return ver
+    end
+    return formatTimestamp(mtime)
+end
+
 local function getRepoVersionOrDate(repo, installed_lookup)
     local ver = repo.latest_version or repo.version or repo.tag_name or repo.release_tag
     if not ver and repo.data then
@@ -7039,8 +7113,11 @@ function Storefront:makeRepoMenuItem(repo, installed_lookup, installed_fonts_map
             installed_rec = recs[repo.name] or recs[low_name] or recs[base_name]
         end
     end
+    local item_kind = repo.kind or (self.browser_state and self.browser_state.kind)
+    local is_font = (item_kind == "font")
     local stars = repoStarsValue(repo)
-    local stars_fmt = stars >= 1000 and string.format("%.1fk", stars / 1000):gsub("%.0k", "k") or tostring(stars)
+    local stars_fmt = is_font and nil or (stars >= 1000 and string.format("%.1fk", stars / 1000):gsub("%.0k", "k") or tostring(stars))
+    local downloads = tonumber(repo.downloads) or (repo.data and tonumber(repo.data.downloads)) or 0
     local is_branch_inst = installed_rec and type(installed_rec) == "table" and installed_rec.source == "branch" and installed_rec.branch
     local badge
     if is_installed then
@@ -7077,6 +7154,7 @@ function Storefront:makeRepoMenuItem(repo, installed_lookup, installed_fonts_map
         download_url = repo.download_url,
         owner = owner,
         stars_fmt = stars_fmt,
+        downloads = downloads,
         user_thumbs_up = user_thumbs_up,
         user_thumbs_down = user_thumbs_down,
         updated = updated,
@@ -7115,9 +7193,14 @@ function Storefront:makePatchMenuItem(repo, patch)
         id = extracted_patch_id,
         repo_id = extracted_patch_id,
         repo = repo,
+        repo_name = repo.name,
         name = patch.filename,
         owner = getRepoOwner(repo) or "",
         stars_fmt = stars_fmt,
+        user_thumbs_up = tonumber(repo.user_thumbs_up or (repo.data and repo.data.user_thumbs_up)) or 0,
+        user_thumbs_down = tonumber(repo.user_thumbs_down or (repo.data and repo.data.user_thumbs_down)) or 0,
+        wilson_score = tonumber(repo.wilson_score or (repo.data and repo.data.wilson_score)) or 0,
+        downloads = tonumber(repo.downloads or (repo.data and repo.data.downloads)) or 0,
         updated = "",
         description = patch.display_path or "",
         badge = nil,
@@ -7228,11 +7311,14 @@ local function getSampleHeights(item_w)
     end)
     clear_h = (ok_c and widget_c and widget_c.getSize) and widget_c:getSize().h or sc(36)
 
+    local font_pad = sc(6)
     cached = {
         thumb = thumb_h,
         update = update_h,
         three_line = desc_3line_h,
         two_line = desc_2line_h,
+        font_three_line = desc_3line_h + font_pad,
+        font_two_line = desc_2line_h + font_pad,
         clear = clear_h,
     }
     _sample_height_cache[item_w] = cached
@@ -7307,6 +7393,12 @@ function Storefront:paginateEntries(items, tab_name, available_list_height)
                     item_h = samples.thumb
                 elseif entry.is_update_item then
                     item_h = samples.update
+                elseif entry.kind == "font" or entry.is_font then
+                    if entry.description and entry.description ~= "" then
+                        item_h = samples.font_three_line or samples.three_line
+                    else
+                        item_h = samples.font_two_line or samples.two_line
+                    end
                 elseif entry.description and entry.description ~= "" then
                     item_h = samples.three_line
                 else
@@ -7514,14 +7606,61 @@ function Storefront:buildInstalledEntries(available_list_height)
                     item_repo_id = 1304319884
                 end
 
+                local record_owner = record and record.owner
+                if (not record_owner or record_owner == "") and record and type(record.repo_full_name) == "string" then
+                    record_owner = record.repo_full_name:match("^([^/]+)/")
+                end
+                local record_repo_name = record and record.repo
+                if (not record_repo_name or record_repo_name == "") and record and type(record.repo_full_name) == "string" then
+                    record_repo_name = record.repo_full_name:match("^[^/]+/(.+)$")
+                end
+
+                local cached_repo = nil
+                if item_repo_id then
+                    cached_repo = Cache.getRepo(item_repo_id)
+                end
+                if not cached_repo and record_owner and record_owner ~= "" then
+                    cached_repo = Cache.getRepoByName(record_owner, record_repo_name or plugin.dirname)
+                end
+                -- Only fall back to bare plugin-name lookup when the install record has no owner/full_name
+                if not cached_repo and (not record_owner or record_owner == "") and (not record or not record.repo_full_name or record.repo_full_name == "")
+                    and plugin.dirname and plugin.dirname ~= "storefront.koplugin" and plugin.dirname ~= "storefront" and Cache.getRepoByPluginName then
+                    cached_repo = Cache.getRepoByPluginName(plugin.dirname)
+                end
+                if not item_repo_id and cached_repo then
+                    item_repo_id = cached_repo.repo_id or cached_repo.id
+                end
+
+                local resolved_stars = (record and tonumber(record.stars))
+                    or (cached_repo and tonumber(cached_repo.stars))
+                    or 0
+                local resolved_owner = (record and record.owner and record.owner ~= "" and record.owner)
+                    or (cached_repo and cached_repo.owner)
+                    or ""
+                local resolved_full_name = (record and record.repo_full_name and record.repo_full_name ~= "" and record.repo_full_name)
+                    or (cached_repo and cached_repo.full_name)
+                    or (resolved_owner ~= "" and (resolved_owner .. "/" .. plugin.dirname))
+                    or nil
+                local resolved_desc = (record and record.repo_description and record.repo_description ~= "" and record.repo_description)
+                    or (cached_repo and cached_repo.description)
+                    or ""
+
                 table.insert(items, {
                     name = display_name,
-                    owner = record and record.owner or "",
-                    stars_fmt = (record and record.stars) and tostring(record.stars) or "0",
-                    updated = formatTimestamp(plugin.latest_mtime),
+                    owner = resolved_owner,
+                    stars = resolved_stars,
+                    stars_fmt = tostring(resolved_stars),
+                    user_thumbs_up = (cached_repo and tonumber(cached_repo.user_thumbs_up)) or (record and tonumber(record.user_thumbs_up)) or nil,
+                    user_thumbs_down = (cached_repo and tonumber(cached_repo.user_thumbs_down)) or (record and tonumber(record.user_thumbs_down)) or nil,
+                    wilson_score = (cached_repo and tonumber(cached_repo.wilson_score)) or (record and tonumber(record.wilson_score)) or nil,
+                    downloads = (cached_repo and tonumber(cached_repo.downloads)) or (record and tonumber(record.downloads)) or nil,
+                    updated = versionOrDate(
+                        (not is_branch) and (plugin.version or (record and (record.installed_version or record.installed_tag))) or nil,
+                        plugin.latest_mtime
+                    ),
                     mtime = plugin.latest_mtime or 0,
                     kind_label = meta_kind,
-                    description = record and record.repo_description or "",
+                    description = resolved_desc,
                     badge_icon = getAssetPath(disabled and "square.svg" or "check-square.svg"),
                     badge = badge_text,
                     is_entry = true,
@@ -7532,31 +7671,34 @@ function Storefront:buildInstalledEntries(available_list_height)
                     dirname = plugin.dirname,
                     id = item_repo_id,
                     repo_id = item_repo_id,
-                    full_name = record and record.repo_full_name or (record and record.owner and (record.owner .. "/" .. plugin.dirname)) or nil,
-                    repo = record and {
+                    full_name = resolved_full_name,
+                    repo = (cached_repo or record) and {
                         id = item_repo_id,
                         repo_id = item_repo_id,
-                        name = record.repo or plugin.dirname,
-                        owner = record.owner or "",
-                        full_name = record.repo_full_name,
+                        name = (record and record.repo) or (cached_repo and cached_repo.name) or plugin.dirname,
+                        owner = resolved_owner,
+                        full_name = resolved_full_name,
                     } or nil,
                     on_badge_tap = function()
                         self:togglePluginDisabled(plugin.dirname)
                     end,
                     callback = function()
                         local DetailsDialog = require("storefront_details_dialog")
-                        local cached_repo
-                        if record then
-                            if record.repo_id then cached_repo = Cache.getRepo(record.repo_id) end
-                            if not cached_repo and record.owner and record.repo then cached_repo = Cache.getRepoByName(record.owner, record.repo) end
+                        local live_cached = cached_repo
+                        if not live_cached then
+                            if item_repo_id then live_cached = Cache.getRepo(item_repo_id) end
+                            if not live_cached and record and record.owner and record.repo then
+                                live_cached = Cache.getRepoByName(record.owner, record.repo)
+                            end
                         end
-                        local repo = cached_repo or {
+                        local repo = live_cached or {
                             name = record and record.repo or plugin.dirname,
-                            owner = record and record.owner or "",
-                            full_name = record and record.repo_full_name or "",
-                            id = record and record.repo_id or nil,
-                            description = record and record.repo_description or "",
-                            stars = 0,
+                            owner = resolved_owner,
+                            full_name = resolved_full_name or "",
+                            id = item_repo_id,
+                            repo_id = item_repo_id,
+                            description = resolved_desc,
+                            stars = resolved_stars,
                         }
                         local details_dialog = DetailsDialog:new{
                             Storefront = self,
@@ -7925,8 +8067,9 @@ function Storefront:hasActiveFilters(tab)
         local ow = util.trim(self.browser_state.owner or "")
         local ms = tonumber(self.browser_state.min_stars) or 0
         local fc = self.browser_state.font_category or "all"
-        local sm = self.browser_state.sort_mode or "stars_desc"
-        return st ~= "" or ow ~= "" or ms > 0 or (tab == "Fonts" and fc ~= "all") or sm ~= "stars_desc"
+        local default_sm = (tab == "Fonts") and "downloads_desc" or "stars_desc"
+        local sm = self.browser_state.sort_mode or default_sm
+        return st ~= "" or ow ~= "" or ms > 0 or (tab == "Fonts" and fc ~= "all") or sm ~= default_sm
     end
 end
 
@@ -7950,7 +8093,8 @@ function Storefront:clearSearchAndFilters()
     self.browser_state.owner = ""
     self.browser_state.min_stars = 0
     self.browser_state.font_category = "all"
-    self.browser_state.sort_mode = "stars_desc"
+    local tab = self.browser_state.tab or "Plugins"
+    self.browser_state.sort_mode = (tab == "Fonts") and "downloads_desc" or "stars_desc"
     self.browser_state.screensaver_category = ""
     self.browser_state.screensaver_categories = nil
     self.browser_state.screensaver_collection = nil
@@ -8010,10 +8154,6 @@ function Storefront:filterAndSortScreensavers(catalog, opts)
 
     local both_sources_active = (active_sources.storefront ~= false and active_sources.readerbackdrop ~= false)
     local is_category_empty = (not ss_cat or ss_cat == "" or ss_cat == "all") and (not ss_cats or ss_cats["all"] == true or not next(ss_cats))
-
-    local ok_ratings, StorefrontRatings = pcall(require, "storefront_ratings")
-    local liveRatings = (ok_ratings and StorefrontRatings and StorefrontRatings.liveRatings) or nil
-    local has_live = liveRatings and (next(liveRatings) ~= nil)
 
     if not col_item_order and ss_sort == "featured" and both_sources_active and is_category_empty and (not search_terms or #search_terms == 0) and owner_term == "" then
         local copy = {}
@@ -8163,16 +8303,15 @@ function Storefront:filterAndSortScreensavers(catalog, opts)
     end
 
     local ok_ratings, StorefrontRatings = pcall(require, "storefront_ratings")
-    local liveRatings = (ok_ratings and StorefrontRatings and StorefrontRatings.liveRatings) or nil
-    local has_live = liveRatings and (next(liveRatings) ~= nil)
 
     local function getSortMetadata(list)
         local dl_scores = {}
         local scores = {}
         local titles = {}
         for _, entry in ipairs(list) do
-            dl_scores[entry] = (live_r and live_r.downloads) or entry.downloads or entry.download_count or entry.downloads_count or entry.installs or 0
-            scores[entry] = (live_r and (live_r.up - live_r.down)) or entry.likes or 0
+            local r = (ok_ratings and StorefrontRatings and StorefrontRatings.getRating) and StorefrontRatings.getRating(entry) or nil
+            dl_scores[entry] = (r and r.downloads) or entry.downloads or entry.download_count or entry.downloads_count or entry.installs or 0
+            scores[entry] = (r and (r.up - r.down)) or entry.likes or 0
             titles[entry] = entry._title_lower or (entry.title or entry.name or ""):lower()
             entry._title_lower = titles[entry]
         end
@@ -9646,6 +9785,15 @@ function Storefront:updateBrowserTabInPlace(tab_name, target_page, initial_focus
 
     if tab_name ~= prev_tab then
         self:resetFiltersForRefresh()
+        if tab_name == "Fonts" then
+            local ok_cc, CatalogClient = pcall(require, "storefront_net_catalog")
+            local in_progress = ok_cc and CatalogClient and CatalogClient.isAsyncFetchInProgress and CatalogClient.isAsyncFetchInProgress()
+            if ok_cc and CatalogClient and not in_progress and CatalogClient.hasExtractedFontPreviews and not CatalogClient.hasExtractedFontPreviews() then
+                UIManager:nextTick(function()
+                    pcall(function() self:maybeCheckCatalogBackground() end)
+                end)
+            end
+        end
         -- Purge screensavers cache on tab leave ONLY if memory is critically low (< 6MB)
         local StorefrontUtils = require("storefront_utils")
         if prev_tab == "Screensavers" and StorefrontUtils.isLowMemory and StorefrontUtils.isLowMemory(6 * 1024) then
@@ -9819,7 +9967,7 @@ function Storefront:browserAdvanceSort()
 end
 
 function Storefront:softRefreshCurrentBrowserView()
-    invalidateInstalledPluginsCache()
+    invalidateInstalledPluginsCache({ keep_fonts_cache = true })
     self._cached_plugin_summary = nil
     self._cached_patch_summary = nil
     self._merged_updates_cache = nil
@@ -9888,8 +10036,15 @@ function Storefront:maybeCheckCatalogBackground()
     end
 
     local Cache = require("storefront_cache")
+    local CatalogClient = require("storefront_net_catalog")
+    if CatalogClient.isAsyncFetchInProgress and CatalogClient.isAsyncFetchInProgress() then
+        return
+    end
     local current_tab = (self.browser_state and self.browser_state.tab) or "Plugins"
-    local check_kind = (current_tab == "Patches") and "patch" or (current_tab == "Screensavers" and "screensaver" or "plugin")
+    local check_kind = (current_tab == "Patches") and "patch"
+        or (current_tab == "Fonts" and "font")
+        or (current_tab == "Screensavers" and "screensaver")
+        or "plugin"
     local repo_count = 0
     local last_fetched = 0
     if check_kind == "screensaver" then
@@ -9907,10 +10062,15 @@ function Storefront:maybeCheckCatalogBackground()
     end
     local age = (last_fetched > 0) and (now - last_fetched) or 999999
 
-    local needs_fetch = (last_fetched == 0 or repo_count == 0 or age > 3600)
-    if not needs_fetch and self._last_catalog_check_time and (now - self._last_catalog_check_time) < MIN_CATALOG_CHECK_INTERVAL then
+    local missing_font_previews = (CatalogClient.hasExtractedFontPreviews ~= nil) and (not CatalogClient.hasExtractedFontPreviews())
+    local missing_fonts_catalog = (CatalogClient.hasDedicatedFontsCatalog ~= nil) and (not CatalogClient.hasDedicatedFontsCatalog())
+    local missing_fonts_etag = (CatalogClient.getStoredFontsCatalogEtag ~= nil) and (not CatalogClient.getStoredFontsCatalogEtag())
+    local needs_core_fetch = (last_fetched == 0 or repo_count == 0 or age > 3600)
+    local needs_font_fetch = (missing_font_previews or missing_fonts_catalog or missing_fonts_etag)
+    if not needs_core_fetch and self._last_catalog_check_time and (now - self._last_catalog_check_time) < MIN_CATALOG_CHECK_INTERVAL then
         return
     end
+    local needs_fetch = needs_core_fetch or needs_font_fetch
 
     pcall(function() self:syncPendingFontDownloads() end)
 
@@ -10747,6 +10907,7 @@ function Storefront:getRepoDescriptors(kind)
         local is_font_kind = (kind == "font")
         local descriptor = {
             id = repo.repo_id,
+            repo_id = repo.repo_id,
             kind = kind,
             name = repo.name or (repo.data and repo.data.name),
             font_family = repo.font_family or (repo.data and repo.data.font_family) or (is_font_kind and (repo.data and repo.data.name or repo.name) or nil),
@@ -10757,6 +10918,10 @@ function Storefront:getRepoDescriptors(kind)
             full_name = repo.full_name or (repo.data and repo.data.full_name),
             owner = owner,
             stars = (repo.stars and repo.stars > 0) and repo.stars or (repo.data and tonumber(repo.data.stargazers_count) or 0),
+            user_thumbs_up = tonumber(repo.user_thumbs_up or (repo.data and repo.data.user_thumbs_up)) or 0,
+            user_thumbs_down = tonumber(repo.user_thumbs_down or (repo.data and repo.data.user_thumbs_down)) or 0,
+            wilson_score = tonumber(repo.wilson_score or (repo.data and repo.data.wilson_score)) or 0,
+            downloads = tonumber(repo.downloads or (repo.data and repo.data.downloads)) or 0,
             language = repo.language or (repo.data and repo.data.language),
             description = repo.description or (repo.data and repo.data.description),
             homepage = repo.homepage or (repo.data and repo.data.homepage),
@@ -10778,7 +10943,9 @@ function Storefront:renderRepoLines(descriptors)
     end
     local lines = {}
     for _, repo in ipairs(descriptors) do
-        local badge = string.format("⭐ %s", tostring(repo.stars or 0))
+        local badge = repo.kind == "font"
+            and string.format(_("%s downloads"), tostring(repo.downloads or 0))
+            or string.format("⭐ %s", tostring(repo.stars or 0))
         local fullname = repo.full_name or (repo.owner and repo.name and (repo.owner .. "/" .. repo.name)) or (repo.name or _("Unknown"))
         local raw_description = normalizeDescription(repo.description)
         local desc = truncateText(raw_description)

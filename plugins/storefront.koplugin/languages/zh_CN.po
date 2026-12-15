@@ -17,6 +17,10 @@ msgstr "%d 个分类"
 msgid "%d Curated Collections"
 msgstr "%d 个精选集合"
 
+# en-hash: a6e06f13b6fa8fce37535ae7705ccdfd
+msgid "%d downloads"
+msgstr "%d次下载"
+
 # en-hash: 430ab9ecc3e885b5ef157014db4d22f9
 msgid "%d missing · %d updates · %d installed"
 msgstr "%d 个缺失 · %d 个更新 · %d 个已安装"
@@ -60,6 +64,10 @@ msgstr "%d 张壁纸 ›"
 # en-hash: 15fd4d0b221f644846168f217c6f9f9b
 msgid "%s and %s"
 msgstr "%s 和 %s"
+
+# en-hash: fa2773a0479ca52b89b827ffd0cc83c6
+msgid "%s downloads"
+msgstr "%s次下载"
 
 # en-hash: 77e9779a1de07d854ee4db9ffbd7c854
 msgid "%s is up to date (version %s)."
@@ -533,6 +541,10 @@ msgstr "清除所有缓存？"
 msgid "Clear Cache"
 msgstr "清除缓存"
 
+# en-hash: a0600ea56c5782222a59e035e334ba8c
+msgid "Clear Font Previews?"
+msgstr "清除字体预览？"
+
 # en-hash: ab5089d6920b15835d14854bcddedbe1
 msgid "Clear README Cache?"
 msgstr "清除 README 缓存？"
@@ -576,6 +588,10 @@ msgstr "已清理所有缓存（已释放 %s，%d 个文件）。"
 # en-hash: e018ae9b8bb339082d75a63e446931b8
 msgid "Cleared all caches (%s freed, %d files, %d active thumbnails preserved)."
 msgstr "已清除所有缓存（释放 %s，共 %d 个文件，保留 %d 个活动缩略图）。"
+
+# en-hash: 541f05a670b95b4559b5522378d5aa63
+msgid "Cleared font preview typefaces (%s freed)."
+msgstr "已清理字体预览（已释放 %s）。"
 
 # en-hash: bc65074a011515ebf17e3273a55c8448
 msgid "Cleared ratings cache (%s freed)."
@@ -1212,6 +1228,10 @@ msgstr "字体 '%s' 已删除。"
 # en-hash: 717e550de76db6127ae7dd11389f0976
 msgid "Font files not found for %s."
 msgstr "未找到 %s 的字体文件。"
+
+# en-hash: 5e89a73b31ce51b19c45c4efe14e4b24
+msgid "Font preview typefaces"
+msgstr "字体预览字形"
 
 # en-hash: f8e3211bbd5d1c9e4bbe92fb5006478e
 msgid "Font style"
@@ -2573,6 +2593,10 @@ msgstr "排序模式"
 msgid "Sort: A-Z"
 msgstr "排序: A-Z"
 
+# en-hash: cfd027ab639580ef2f012f58cb8eb084
+msgid "Sort: Most Downloaded"
+msgstr "排序：下载最多"
+
 # en-hash: ef595b3838621b68aae951bc9ffa229f
 msgid "Sort: Most Liked"
 msgstr "排序：获赞最多"
@@ -2752,6 +2776,10 @@ msgstr "这将删除已缓存的 README Markdown 文件和下载的图片（%s�
 # en-hash: 28d92b65fa8d74b81d03f8fdf4010107
 msgid "This will delete cached community ratings and download counts (%s)."
 msgstr "这将删除已缓存的社区评分和下载计数（%s）。"
+
+# en-hash: 4cd37c8e578457025d08dd4868a6f269
+msgid "This will delete cached font preview typefaces (%s). They will re-download when viewing the Fonts catalog."
+msgstr "这将删除已缓存的字体预览字形（%s）。在查看字体目录时将重新下载。"
 
 # en-hash: 440ae88b9bb5677227f33ae07af37e1a
 msgid "This will delete cached screensaver thumbnail previews (%s)."

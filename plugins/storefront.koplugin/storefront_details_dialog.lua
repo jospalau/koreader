@@ -460,7 +460,16 @@ function StorefrontDetailsDialog:init()
             or _("Repository")
         local meta_parts = {}
         if owner and owner ~= "" then table.insert(meta_parts, owner) end
-        if stars > 0 then table.insert(meta_parts, "★ " .. stars_fmt) end
+        if is_font then
+            local ok_r, StorefrontRatings = pcall(require, "storefront_ratings")
+            local dl = (ok_r and StorefrontRatings and StorefrontRatings.getDownloads)
+                and StorefrontRatings.getDownloads(self.repo or self.update_item or repo_id)
+                or (tonumber(self.repo and self.repo.downloads) or 0)
+            local dl_fmt = dl >= 1000 and string.format("%.1fk", dl / 1000):gsub("%.0k", "k") or tostring(dl)
+            table.insert(meta_parts, string.format(_("%s downloads"), dl_fmt))
+        elseif stars > 0 then
+            table.insert(meta_parts, "★ " .. stars_fmt)
+        end
         if updated ~= "" and version_str and not is_branch_tracked then
             table.insert(meta_parts, string.format(_("updated %s (%s)"), updated, version_str))
         elseif updated ~= "" then
@@ -606,7 +615,34 @@ function StorefrontDetailsDialog:init()
         end
     end
 
-    if stars > 0 then
+    if is_font then
+        local ok_r, StorefrontRatings = pcall(require, "storefront_ratings")
+        local dl = (ok_r and StorefrontRatings and StorefrontRatings.getDownloads)
+            and StorefrontRatings.getDownloads(self.repo or self.update_item or repo_id)
+            or (tonumber(self.repo and self.repo.downloads) or 0)
+        local dl_fmt = dl >= 1000 and string.format("%.1fk", dl / 1000):gsub("%.0k", "k") or tostring(dl)
+        if #meta_group_items > 0 then
+            table.insert(meta_group_items, TextWidget:new{
+                text = "  ·  ",
+                face = Font:getFace("cfont", 16),
+                fgcolor = Blitbuffer.COLOR_BLACK,
+            })
+        end
+        table.insert(meta_group_items, ImageWidget:new{
+            file = getAssetPath("download.svg"),
+            width = sc(14),
+            height = sc(14),
+            scale_factor = 0,
+            is_icon = true,
+            alpha = true,
+        })
+        table.insert(meta_group_items, HorizontalSpan:new{ width = sc(3) })
+        table.insert(meta_group_items, TextWidget:new{
+            text = dl_fmt,
+            face = Font:getFace("cfont", 16),
+            fgcolor = Blitbuffer.COLOR_BLACK,
+        })
+    elseif stars > 0 then
         if #meta_group_items > 0 then
             table.insert(meta_group_items, TextWidget:new{
                 text = "  ·  ",
@@ -1021,6 +1057,20 @@ function StorefrontDetailsDialog:init()
     end
     self.refreshDetailsDialog = refreshDetailsDialog
 
+    local function preparePendingUpdateContext(dialog_self, rec_item)
+        if not dialog_self.Storefront then return end
+        local ctx_plugin = (dialog_self.update_item and dialog_self.update_item.plugin) or (rec_item and {
+            dirname = rec_item.dirname or (dialog_self.repo and dialog_self.repo.name),
+            root = rec_item.root,
+        })
+        if ctx_plugin then
+            dialog_self.Storefront.pending_install_context = {
+                mode = "update",
+                plugin = ctx_plugin,
+            }
+        end
+    end
+
     if has_update then
         local is_item_disabled = false
         if self.patch and self.patch.filename then
@@ -1097,6 +1147,7 @@ function StorefrontDetailsDialog:init()
                         self.Storefront:installPluginFromBranch(self.repo, record_item.branch)
                     else
                         local rel = (self.update_item and (self.update_item.remote or self.update_item.remote_entry)) or (self.repo and (self.repo.latest_release or (self.repo.data and self.repo.data.latest_release)))
+                        preparePendingUpdateContext(self, record_item)
                         if self.Storefront and type(self.Storefront.promptPluginInstallOptions) == "function" then
                             self.Storefront:promptPluginInstallOptions(self.repo, rel, false)
                         else
@@ -1336,6 +1387,7 @@ function StorefrontDetailsDialog:init()
                             }
                             self.Storefront:installPluginFromBranch(self.repo, record_item.branch)
                         else
+                            preparePendingUpdateContext(self, record_item)
                             self.Storefront:installPluginFromRepo(self.repo)
                         end
                     end)
@@ -1916,7 +1968,10 @@ tr:nth-child(even) td { background-color: #f5f5f5 !important; }
             local cur_font_size = self.preview_font_size
             local is_default_sz = (cur_font_size == reader_default)
 
+            local safe_font_folder = (self.repo.name or ""):gsub("%s+", "-")
             local search_dirs = {
+                DataStorage:getDataDir() .. "/cache/Storefront/font_previews/" .. (self.repo.name or ""),
+                DataStorage:getDataDir() .. "/cache/Storefront/font_previews/" .. safe_font_folder,
                 DataStorage:getDataDir() .. "/fonts/" .. (self.repo.name or ""),
                 "assets/fonts/" .. (self.repo.name or ""),
                 "plugins/storefront.koplugin/assets/fonts/" .. (self.repo.name or ""),

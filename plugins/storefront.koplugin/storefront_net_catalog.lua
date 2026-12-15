@@ -111,6 +111,59 @@ local FALLBACK_COLLECTIONS_CATALOG_URL = "https://raw.githubusercontent.com/ulti
 local COLLECTIONS_CATALOG_ETAG_KEY = "collections_catalog_etag"
 local COLLECTIONS_CATALOG_LAST_FETCHED_KEY = "collections_catalog_last_fetched"
 
+local DEFAULT_FONTS_CATALOG_URL = "https://ultimatejimmy.github.io/storefront-fonts/fonts.lite.json"
+local FALLBACK_FONTS_CATALOG_URL = "https://raw.githubusercontent.com/ultimatejimmy/storefront-fonts/main/fonts.lite.json"
+local FONTS_CATALOG_ETAG_KEY = "fonts_catalog_etag"
+local FONTS_CATALOG_LAST_FETCHED_KEY = "fonts_catalog_last_fetched"
+
+local DEFAULT_FONT_PREVIEWS_URL = "https://ultimatejimmy.github.io/storefront-fonts/previews/font_previews.zip"
+local FALLBACK_FONT_PREVIEWS_URL = "https://raw.githubusercontent.com/ultimatejimmy/storefront-fonts/main/previews/font_previews.zip"
+local FONT_PREVIEWS_ETAG_KEY = "font_previews_etag"
+
+function CatalogClient.getStoredFontsCatalogEtag()
+    local saved = StorefrontSettings:readSetting(FONTS_CATALOG_ETAG_KEY)
+    if type(saved) == "string" and saved ~= "" then
+        return saved
+    end
+    return nil
+end
+
+function CatalogClient.setStoredFontsCatalogEtag(etag)
+    saveEtag(FONTS_CATALOG_ETAG_KEY, etag)
+end
+
+function CatalogClient.getStoredFontPreviewsEtag()
+    local saved = StorefrontSettings:readSetting(FONT_PREVIEWS_ETAG_KEY)
+    if type(saved) == "string" and saved ~= "" then
+        return saved
+    end
+    return nil
+end
+
+function CatalogClient.setStoredFontPreviewsEtag(etag)
+    saveEtag(FONT_PREVIEWS_ETAG_KEY, etag)
+end
+
+local _has_extracted_previews_cache = nil
+local _has_dedicated_fonts_cache = nil
+
+function CatalogClient.invalidateFontStatusCache()
+    _has_extracted_previews_cache = nil
+    _has_dedicated_fonts_cache = nil
+end
+
+function CatalogClient.isAsyncFetchInProgress()
+    return CatalogClient._async_pid ~= nil
+end
+
+function CatalogClient.clearStoredFontsEtag()
+    StorefrontSettings:delSetting(FONTS_CATALOG_ETAG_KEY)
+    StorefrontSettings:delSetting(FONTS_CATALOG_LAST_FETCHED_KEY)
+    StorefrontSettings:delSetting(FONT_PREVIEWS_ETAG_KEY)
+    StorefrontSettings:flush()
+    CatalogClient.invalidateFontStatusCache()
+end
+
 function CatalogClient.getStoredCollectionsEtag()
     local saved = StorefrontSettings:readSetting(COLLECTIONS_CATALOG_ETAG_KEY)
     if type(saved) == "string" and saved ~= "" then
@@ -385,6 +438,14 @@ function CatalogClient.updateCacheFromCatalog(catalog_data, is_bundled)
     local patches = catalog_data.patches or {}
     local fonts   = catalog_data.fonts or {}
     
+    if #plugins == 0 or (not is_bundled and #plugins < 100 and Cache.countRepos("plugin") >= 100) then
+        local existing_plugins = Cache.listRepos("plugin")
+        if existing_plugins and #existing_plugins > 0 then
+            logger.warn("Storefront: catalog update has incomplete plugins (#=" .. tostring(#plugins) .. "), preserving " .. tostring(#existing_plugins) .. " cached plugins")
+            plugins = existing_plugins
+        end
+    end
+
     if #patches == 0 then
         local existing_patches = Cache.listRepos("patch")
         if existing_patches and #existing_patches > 0 then
@@ -392,18 +453,26 @@ function CatalogClient.updateCacheFromCatalog(catalog_data, is_bundled)
         end
     end
 
+    if #fonts == 0 then
+        local existing_fonts = Cache.listRepos("font")
+        if existing_fonts and #existing_fonts > 0 then
+            fonts = existing_fonts
+        end
+    end
+
     local custom_fetched_at = is_bundled and 0 or nil
+    local catalog_gen_ts = tonumber(catalog_data.generated_timestamp) or (is_bundled and 0 or os.time())
     logger.info("Storefront: updating cache from static catalog", "plugins:", #plugins, "patches:", #patches, "fonts:", #fonts, "is_bundled:", tostring(is_bundled))
 
     
     -- Store plugin repositories
-    Cache.storeRepos("plugin", plugins, custom_fetched_at)
+    Cache.storeRepos("plugin", plugins, custom_fetched_at, catalog_gen_ts)
     
     -- Store patch repositories
-    Cache.storeRepos("patch", patches, custom_fetched_at)
+    Cache.storeRepos("patch", patches, custom_fetched_at, catalog_gen_ts)
     
     -- Store font repositories
-    Cache.storeRepos("font", fonts, custom_fetched_at)
+    Cache.storeRepos("font", fonts, custom_fetched_at, catalog_gen_ts)
     
     -- Store patch file metadata for patch repositories
     local has_patch_files = false
@@ -683,6 +752,187 @@ function CatalogClient.fetchCollectionsCatalogToFile(dest_path)
     return false, last_err
 end
 
+function CatalogClient.hasDedicatedFontsCatalog()
+    if _has_dedicated_fonts_cache == true then
+        return true
+    end
+    local final_cat_path = DataStorage:getDataDir() .. "/cache/Storefront/storefront_fonts.json"
+    local f = io.open(final_cat_path, "rb")
+    if not f then
+        return false
+    end
+    local head = f:read(256) or ""
+    local size = f:seek("end") or 0
+    local tail = ""
+    if size > 128 then
+        f:seek("set", size - 128)
+        tail = f:read("*all") or ""
+    end
+    f:close()
+    local res = (head:find('"source"%s*:%s*"fonts_lite"') ~= nil)
+        or (tail:find('"source"%s*:%s*"fonts_lite"') ~= nil)
+    if res then
+        _has_dedicated_fonts_cache = true
+    end
+    return res
+end
+
+function CatalogClient.fetchFontsCatalogToFile(dest_path)
+    local urls_to_try = {
+        DEFAULT_FONTS_CATALOG_URL,
+        FALLBACK_FONTS_CATALOG_URL,
+    }
+
+    local etag = nil
+    if CatalogClient.hasDedicatedFontsCatalog() then
+        etag = CatalogClient.getStoredFontsCatalogEtag()
+    end
+
+    local last_err = "No fonts catalog URLs attempted"
+    for _, target_url in ipairs(urls_to_try) do
+        local extra_headers = nil
+        if etag and etag ~= "" and target_url == DEFAULT_FONTS_CATALOG_URL then
+            extra_headers = { ["If-None-Match"] = etag }
+        end
+
+        logger.info("Storefront: fetching fonts catalog to file from", target_url)
+        if StorefrontLogger then
+            StorefrontLogger.info("Storefront: fetching fonts catalog from " .. tostring(target_url) .. (extra_headers and " (with ETag)" or ""))
+        end
+        local current_file = nil
+        local sink_fn = function()
+            if current_file then pcall(function() current_file:close() end) end
+            os.remove(dest_path)
+            local f, err = io.open(dest_path, "wb")
+            if not f then
+                logger.err("Storefront: failed to open dest_path for fonts catalog writing", err)
+                if StorefrontLogger then StorefrontLogger.err("Storefront: failed to open dest_path for fonts writing: " .. tostring(err)) end
+                return nil
+            end
+            current_file = f
+            return require("socketutil").file_sink(f)
+        end
+
+        local ok, res_code, res_headers = requestWithRedirects(target_url, sink_fn, extra_headers)
+        if current_file then pcall(function() current_file:close() end); current_file = nil end
+
+        local code = tonumber(res_code) or 0
+        if ok and code == 304 then
+            os.remove(dest_path)
+            logger.info("Storefront: fonts catalog unchanged (HTTP 304 Not Modified) from", target_url)
+            if StorefrontLogger then StorefrontLogger.info("Storefront: fonts catalog unchanged (HTTP 304 Not Modified)") end
+            return true, "not_modified"
+        elseif ok and code == 200 then
+            local new_etag = res_headers and (res_headers.etag or res_headers.ETag or res_headers["etag"])
+            if type(new_etag) == "string" and new_etag ~= "" then
+                CatalogClient.setStoredFontsCatalogEtag(new_etag)
+            end
+            if StorefrontLogger then StorefrontLogger.info("Storefront: fonts catalog downloaded successfully (HTTP 200)") end
+            return true, "updated"
+        else
+            os.remove(dest_path)
+            local err_str = tonumber(res_code) and ("HTTP " .. tostring(res_code)) or tostring(res_code)
+            logger.warn("Storefront: fonts catalog fetch error from", target_url, err_str)
+            if StorefrontLogger then StorefrontLogger.warn("Storefront: fonts catalog fetch error from " .. tostring(target_url) .. ": " .. tostring(err_str)) end
+            last_err = err_str
+        end
+    end
+
+    return false, last_err
+end
+
+function CatalogClient.hasExtractedFontPreviews()
+    if _has_extracted_previews_cache == true then
+        return true
+    end
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok_lfs then ok_lfs, lfs = pcall(require, "lfs") end
+    if not (ok_lfs and lfs and lfs.attributes and lfs.dir) then
+        return false
+    end
+    local previews_dir = DataStorage:getDataDir() .. "/cache/Storefront/font_previews"
+    if lfs.attributes(previews_dir, "mode") ~= "directory" then
+        return false
+    end
+    for entry in lfs.dir(previews_dir) do
+        if entry ~= "." and entry ~= ".." then
+            local sub = previews_dir .. "/" .. entry
+            local mode = lfs.attributes(sub, "mode")
+            if mode == "file" and (entry:match("%.ttf$") or entry:match("%.otf$")) then
+                _has_extracted_previews_cache = true
+                return true
+            elseif mode == "directory" then
+                for f in lfs.dir(sub) do
+                    if f ~= "." and f ~= ".." and (f:match("%.ttf$") or f:match("%.otf$")) then
+                        if lfs.attributes(sub .. "/" .. f, "mode") == "file" then
+                            _has_extracted_previews_cache = true
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+function CatalogClient.fetchFontPreviewsBundleToFile(dest_path)
+    local urls_to_try = {
+        DEFAULT_FONT_PREVIEWS_URL,
+        FALLBACK_FONT_PREVIEWS_URL,
+    }
+
+    local etag = nil
+    if CatalogClient.hasExtractedFontPreviews() then
+        etag = CatalogClient.getStoredFontPreviewsEtag()
+    end
+    local last_err = "No font previews URLs attempted"
+
+    for _, target_url in ipairs(urls_to_try) do
+        local extra_headers = nil
+        if etag and etag ~= "" and target_url == DEFAULT_FONT_PREVIEWS_URL then
+            extra_headers = { ["If-None-Match"] = etag }
+        end
+
+        logger.info("Storefront: fetching font previews bundle from", target_url)
+        if StorefrontLogger then
+            StorefrontLogger.info("Storefront: fetching font previews bundle from " .. tostring(target_url) .. (extra_headers and " (with ETag)" or ""))
+        end
+        local current_file = nil
+        local sink_fn = function()
+            if current_file then pcall(function() current_file:close() end) end
+            os.remove(dest_path)
+            local f, err = io.open(dest_path, "wb")
+            if not f then
+                return nil
+            end
+            current_file = f
+            return require("socketutil").file_sink(f)
+        end
+
+        local ok, res_code, res_headers = requestWithRedirects(target_url, sink_fn, extra_headers)
+        if current_file then pcall(function() current_file:close() end); current_file = nil end
+
+        local code = tonumber(res_code) or 0
+        if ok and code == 304 then
+            os.remove(dest_path)
+            return true, "not_modified"
+        elseif ok and code == 200 then
+            local new_etag = res_headers and (res_headers.etag or res_headers.ETag or res_headers["etag"])
+            if type(new_etag) == "string" and new_etag ~= "" then
+                CatalogClient.setStoredFontPreviewsEtag(new_etag)
+            end
+            return true, "updated"
+        else
+            os.remove(dest_path)
+            local err_str = tonumber(res_code) and ("HTTP " .. tostring(res_code)) or tostring(res_code)
+            last_err = err_str
+        end
+    end
+
+    return false, last_err
+end
+
 function CatalogClient.fetchCollectionsCatalog(url_to_fetch)
     local urls_to_try = {
         url_to_fetch or DEFAULT_COLLECTIONS_CATALOG_URL,
@@ -896,6 +1146,41 @@ function CatalogClient.processCatalogDataToStaging(catalog_data, staging_plugins
 
     -- 1. Plugins Stage: process and write first, then release
     local plugins = catalog_data.plugins or {}
+    if #plugins == 0 or (not is_bundled and #plugins < 100) then
+        local bundled_path = CatalogClient.getBundledCatalogPath()
+        if bundled_path then
+            local bf = io.open(bundled_path, "rb")
+            if bf then
+                local bc = bf:read("*all")
+                bf:close()
+                local ok_b, bundled = pcall(json.decode, bc)
+                bc = nil
+                if ok_b and type(bundled) == "table" and type(bundled.plugins) == "table" and #bundled.plugins > #plugins then
+                    logger.warn("Storefront: incoming plugins (#=" .. tostring(#plugins) .. ") low, falling back to bundled plugins (" .. tostring(#bundled.plugins) .. ")")
+                    plugins = bundled.plugins
+                end
+                bundled = nil
+                collectgarbage("collect")
+            end
+        end
+        if #plugins == 0 or (not is_bundled and #plugins < 100) then
+            local cache_dir = DataStorage:getDataDir() .. "/cache/Storefront"
+            local existing_plugins_file = cache_dir .. "/storefront_plugins.json"
+            local ef = io.open(existing_plugins_file, "rb")
+            if ef then
+                local ec = ef:read("*all")
+                ef:close()
+                local ok_e, existing = pcall(json.decode, ec)
+                ec = nil
+                if ok_e and type(existing) == "table" and type(existing.repos) == "table" and #existing.repos > #plugins then
+                    logger.warn("Storefront: incoming plugins (#=" .. tostring(#plugins) .. ") low, preserving existing cached plugins (" .. tostring(#existing.repos) .. ")")
+                    plugins = existing.repos
+                end
+                existing = nil
+                collectgarbage("collect")
+            end
+        end
+    end
     local plugin_list = {}
     for _, repo in ipairs(plugins) do
         local version = repo.version or (repo.latest_release and repo.latest_release.tag_name) or repo.release_tag_name or repo.tag_name
@@ -925,7 +1210,8 @@ function CatalogClient.processCatalogDataToStaging(catalog_data, staging_plugins
     if CatalogClient._count_sink then
         CatalogClient._count_sink["cached_plugin_count"] = #plugin_list
     end
-    local plugin_data = { fetched_at = fetched_at, repos = plugin_list }
+    local catalog_gen_ts = tonumber(catalog_data.generated_timestamp) or fetched_at
+    local plugin_data = { fetched_at = fetched_at, generated_timestamp = catalog_gen_ts, repos = plugin_list }
     local ok_p, ser_p = pcall(json.encode, plugin_data)
     plugin_list = nil
     plugin_data = nil
@@ -1033,66 +1319,136 @@ function CatalogClient.processCatalogDataToStaging(catalog_data, staging_plugins
 
     -- 3. Fonts Stage: process and write third, then release
     local fonts = {}
-    local bundled_path = CatalogClient.getBundledCatalogPath()
-    if bundled_path then
-        local bf = io.open(bundled_path, "rb")
-        if bf then
-            local bc = bf:read("*all")
-            bf:close()
-            local ok_b, bundled = pcall(json.decode, bc)
-            bc = nil
-            if ok_b and type(bundled) == "table" and type(bundled.fonts) == "table" then
-                fonts = bundled.fonts
+    if catalog_data.fonts and type(catalog_data.fonts) == "table" and #catalog_data.fonts > 0 then
+        fonts = catalog_data.fonts
+    end
+    if #fonts == 0 then
+        local cache_dir = DataStorage:getDataDir() .. "/cache/Storefront"
+        local existing_fonts_file = cache_dir .. "/storefront_fonts.json"
+        local ef = io.open(existing_fonts_file, "rb")
+        if ef then
+            local ec = ef:read("*all")
+            ef:close()
+            local ok_e, existing = pcall(json.decode, ec)
+            ec = nil
+            if ok_e and type(existing) == "table" and type(existing.repos) == "table" and #existing.repos > 0 then
+                fonts = existing.repos
             end
-            bundled = nil
+            existing = nil
             collectgarbage("collect")
         end
     end
     if #fonts == 0 then
-        fonts = catalog_data.fonts or {}
+        local bundled_path = CatalogClient.getBundledCatalogPath()
+        if bundled_path then
+            local bf = io.open(bundled_path, "rb")
+            if bf then
+                local bc = bf:read("*all")
+                bf:close()
+                local ok_b, bundled = pcall(json.decode, bc)
+                bc = nil
+                if ok_b and type(bundled) == "table" and type(bundled.fonts) == "table" then
+                    fonts = bundled.fonts
+                end
+                bundled = nil
+                collectgarbage("collect")
+            end
+        end
     end
     catalog_data.fonts = nil
 
     if staging_fonts_file then
-        local font_list = {}
-        for _, repo in ipairs(fonts) do
-            table.insert(font_list, {
-                repo_id = tonumber(repo.id or repo.repo_id) or 0,
-                kind = "font",
-                name = tostring(repo.name or ""),
-                font_family = tostring(repo.font_family or repo.name or ""),
-                font_file = tostring(repo.font_file or ""),
-                owner = getOwnerLogin(repo.owner),
-                full_name = tostring(repo.full_name or ""),
-                description = repo.description ~= json.null and tostring(repo.description or "") or "",
-                category = tostring(repo.category or "Serif"),
-                license = tostring(repo.license or "OFL"),
-                stars = tonumber(repo.stargazers_count) or tonumber(repo.stars) or 0,
-                download_url = tostring(repo.download_url or ""),
-                html_url = tostring(repo.html_url or ""),
-                fetched_at = fetched_at,
-                data = repo,
-            })
-        end
+        local ok_f_stage, err_f_stage = CatalogClient.processFontsDataToStaging(fonts, staging_fonts_file, fetched_at)
         fonts = nil
-
-        if CatalogClient._count_sink then
-            CatalogClient._count_sink["cached_font_count"] = #font_list
-        end
-        local font_data = { fetched_at = fetched_at, repos = font_list }
-        local ok_f, ser_f = pcall(json.encode, font_data)
-        font_list = nil
-        font_data = nil
-        if not ok_f then return false, "font json encode failed" end
-        local ff, err_f = io.open(staging_fonts_file, "w")
-        if not ff then return false, "failed to write staging fonts" end
-        ff:write(ser_f)
-        ff:close()
-        ser_f = nil
-        collectgarbage("collect")
+        if not ok_f_stage then return false, err_f_stage end
+    else
+        fonts = nil
     end
 
     return true, nil
+end
+
+function CatalogClient.processFontsDataToStaging(fonts, staging_fonts_file, fetched_at)
+    if not staging_fonts_file or type(fonts) ~= "table" then
+        return false, "invalid fonts staging args"
+    end
+    local function getOwner(owner)
+        if type(owner) == "table" then return tostring(owner.login or "") end
+        return tostring(owner or "")
+    end
+    fetched_at = tonumber(fetched_at) or os.time()
+    local font_list = {}
+    for _, repo in ipairs(fonts) do
+        table.insert(font_list, {
+            repo_id = tonumber(repo.id or repo.repo_id) or 0,
+            kind = "font",
+            name = tostring(repo.name or ""),
+            font_family = tostring(repo.font_family or repo.name or ""),
+            font_file = tostring(repo.font_file or ""),
+            owner = getOwner(repo.owner),
+            full_name = tostring(repo.full_name or ""),
+            description = repo.description ~= json.null and tostring(repo.description or "") or "",
+            category = tostring(repo.category or "Serif"),
+            license = tostring(repo.license or "OFL"),
+            stars = tonumber(repo.stargazers_count) or tonumber(repo.stars) or 0,
+            downloads = tonumber(repo.downloads) or 0,
+            download_url = tostring(repo.download_url or ""),
+            html_url = tostring(repo.html_url or ""),
+            fetched_at = fetched_at,
+            data = repo,
+        })
+    end
+
+    if CatalogClient._count_sink then
+        CatalogClient._count_sink["cached_font_count"] = #font_list
+    end
+    local font_data = { fetched_at = fetched_at, source = "fonts_lite", repos = font_list }
+    local ok_f, ser_f = pcall(json.encode, font_data)
+    font_list = nil
+    font_data = nil
+    if not ok_f then return false, "font json encode failed" end
+    local ff, err_f = io.open(staging_fonts_file, "w")
+    if not ff then return false, "failed to write staging fonts" end
+    ff:write(ser_f)
+    ff:close()
+    ser_f = nil
+    collectgarbage("collect")
+    return true, nil
+end
+
+function CatalogClient.extractFontPreviewsArchive(bundle_path, target_dir)
+    if not bundle_path or bundle_path == "" then return false end
+    target_dir = target_dir or (DataStorage:getDataDir() .. "/cache/Storefront/font_previews")
+    local util = require("util")
+    local ok_arch, Archiver = pcall(require, "ffi/archiver")
+    if not (ok_arch and Archiver and Archiver.Reader) then
+        return false
+    end
+    local extracted_any = false
+    pcall(function()
+        local reader = Archiver.Reader:new()
+        if reader and reader:open(bundle_path) then
+            util.makePath(target_dir)
+            for entry in reader:iterate() do
+                if entry.mode == "file" then
+                    local f_path = entry.path
+                    if f_path:match("%.ttf$") or f_path:match("%.otf$") then
+                        local dst_sub = target_dir .. "/" .. f_path
+                        local parent = dst_sub:match("^(.*)/")
+                        if parent and parent ~= "" then util.makePath(parent) end
+                        if reader:extractToPath(entry.path, dst_sub) then
+                            extracted_any = true
+                        end
+                    end
+                end
+            end
+            reader:close()
+        end
+    end)
+    if extracted_any then
+        _has_extracted_previews_cache = true
+    end
+    return extracted_any
 end
 
 function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_background)
@@ -1144,12 +1500,14 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
     util.makePath(cache_dir)
 
     local staging_raw_catalog = cache_dir .. "/catalog_download.json.tmp"
+    local staging_raw_fonts = cache_dir .. "/fonts_download.json.tmp"
     local staging_plugins_file = cache_dir .. "/storefront_plugins.json.tmp"
     local staging_patches_file = cache_dir .. "/storefront_patches.json.tmp"
     local staging_fonts_file = cache_dir .. "/storefront_fonts.json.tmp"
     local staging_screensavers_file = cache_dir .. "/storefront_screensavers_catalog.json.tmp"
     local staging_rb_file = cache_dir .. "/storefront_readerbackdrop_catalog.json.tmp"
     local staging_collections_file = cache_dir .. "/storefront_collections_catalog.json.tmp"
+    local staging_previews_bundle = cache_dir .. "/font_previews.zip.tmp"
 
     local final_plugins_file = cache_dir .. "/storefront_plugins.json"
     local final_patches_file = cache_dir .. "/storefront_patches.json"
@@ -1159,12 +1517,14 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
     local final_collections_file = DataStorage:getDataDir() .. "/cache/storefront_collections_catalog.json"
 
     os.remove(staging_raw_catalog)
+    os.remove(staging_raw_fonts)
     os.remove(staging_plugins_file)
     os.remove(staging_patches_file)
     os.remove(staging_fonts_file)
     os.remove(staging_screensavers_file)
     os.remove(staging_rb_file)
     os.remove(staging_collections_file)
+    os.remove(staging_previews_bundle)
 
     if not (ok_ffi and ffiutil and ffiutil.runInSubProcess) then
         logger.warn("Storefront: ffiutil.runInSubProcess unavailable, falling back to sync catalog fetch")
@@ -1230,7 +1590,49 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
             end
         end)
 
-        if updated or main_not_mod or ss_not_mod or rb_not_mod then
+        -- Sync-fetch fonts catalog and previews bundle
+        local fonts_not_mod = false
+        local fp_not_mod = false
+        pcall(function()
+            local ok_f, f_status = CatalogClient.fetchFontsCatalogToFile(staging_raw_fonts)
+            if ok_f and f_status == "updated" then
+                local ff_raw = io.open(staging_raw_fonts, "rb")
+                if ff_raw then
+                    local f_content = ff_raw:read("*all")
+                    ff_raw:close()
+                    os.remove(staging_raw_fonts)
+                    local ok_dec_f, parsed_f = pcall(json.decode, f_content)
+                    local fonts_arr = ok_dec_f and type(parsed_f) == "table" and (parsed_f.fonts or parsed_f.repos or (#parsed_f > 0 and parsed_f or nil))
+                    if type(fonts_arr) == "table" and #fonts_arr > 0 and CatalogClient.processFontsDataToStaging(fonts_arr, staging_fonts_file, os.time()) then
+                        os.remove(final_fonts_file)
+                        if os.rename(staging_fonts_file, final_fonts_file) then
+                            updated = true
+                            _has_dedicated_fonts_cache = true
+                            Cache.invalidate()
+                        end
+                    end
+                end
+            elseif ok_f and f_status == "not_modified" then
+                fonts_not_mod = true
+            end
+            os.remove(staging_raw_fonts)
+
+            local ok_fp, fp_status = CatalogClient.fetchFontPreviewsBundleToFile(staging_previews_bundle)
+            if ok_fp and fp_status == "updated" then
+                if CatalogClient.extractFontPreviewsArchive(staging_previews_bundle, DataStorage:getDataDir() .. "/cache/Storefront/font_previews") then
+                    updated = true
+                    local ok_sli, StorefrontListItem = pcall(require, "storefront_list_item")
+                    if ok_sli and StorefrontListItem and StorefrontListItem.clearFontFacePathCache then
+                        StorefrontListItem.clearFontFacePathCache()
+                    end
+                end
+                os.remove(staging_previews_bundle)
+            elseif ok_fp and fp_status == "not_modified" then
+                fp_not_mod = true
+            end
+        end)
+
+        if updated or main_not_mod or ss_not_mod or rb_not_mod or fonts_not_mod or fp_not_mod then
             if callback then callback(true, updated and "updated" or "not_modified") end
         else
             local err_str = type(catalog_data_or_err) == "string" and catalog_data_or_err or tostring(catalog_data_or_err)
@@ -1249,13 +1651,17 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
             local ok_ss, ss_status_or_err = CatalogClient.fetchScreensaverCatalogToFile(staging_screensavers_file)
             local ok_rb, rb_status_or_err = CatalogClient.fetchReaderBackdropCatalogToFile(staging_rb_file)
             local ok_col, col_status_or_err = CatalogClient.fetchCollectionsCatalogToFile(staging_collections_file)
+            local ok_f, f_status_or_err = CatalogClient.fetchFontsCatalogToFile(staging_raw_fonts)
+            local ok_fp, fp_status_or_err = CatalogClient.fetchFontPreviewsBundleToFile(staging_previews_bundle)
 
             local main_not_mod = (ok_dl and dl_status_or_err == "not_modified")
             local ss_not_mod = (ok_ss and ss_status_or_err == "not_modified")
             local rb_not_mod = (ok_rb and rb_status_or_err == "not_modified")
             local col_not_mod = (ok_col and col_status_or_err == "not_modified")
+            local fonts_not_mod = (ok_f and f_status_or_err == "not_modified")
+            local fp_not_mod = (ok_fp and fp_status_or_err == "not_modified")
 
-            if main_not_mod and ss_not_mod and rb_not_mod and col_not_mod then
+            if main_not_mod and ss_not_mod and rb_not_mod and col_not_mod and fonts_not_mod and fp_not_mod then
                 if child_write_fd then ffiutil.writeToFD(child_write_fd, "OK_NOT_MODIFIED", true) end
                 return
             end
@@ -1281,6 +1687,27 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
                 end
             end
 
+            local fonts_proc_ok = false
+            if ok_f and f_status_or_err == "updated" then
+                local f_fonts = io.open(staging_raw_fonts, "rb")
+                if f_fonts then
+                    local fonts_content = f_fonts:read("*all")
+                    f_fonts:close()
+                    os.remove(staging_raw_fonts)
+                    local ok_dec_f, parsed_f = pcall(json.decode, fonts_content)
+                    fonts_content = nil
+                    local fonts_arr = ok_dec_f and type(parsed_f) == "table" and (parsed_f.fonts or parsed_f.repos or (#parsed_f > 0 and parsed_f or nil))
+                    if type(fonts_arr) == "table" and #fonts_arr > 0 then
+                        fonts_proc_ok = CatalogClient.processFontsDataToStaging(fonts_arr, staging_fonts_file, os.time())
+                    end
+                    parsed_f = nil
+                    fonts_arr = nil
+                    collectgarbage("collect")
+                end
+            else
+                os.remove(staging_raw_fonts)
+            end
+
             local main_proc_ok = false
             if ok_dl and dl_status_or_err == "updated" then
                 local f = io.open(staging_raw_catalog, "rb")
@@ -1294,7 +1721,14 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
                     collectgarbage("collect")
 
                     if ok_dec and type(parsed) == "table" then
-                        local ok_proc, proc_err = CatalogClient.processCatalogDataToStaging(parsed, staging_plugins_file, staging_patches_file, staging_fonts_file, used_bundled)
+                        local has_existing_fonts = false
+                        local ok_lfs_f, lfs_f = pcall(require, "libs/libkoreader-lfs")
+                        if not ok_lfs_f then ok_lfs_f, lfs_f = pcall(require, "lfs") end
+                        if ok_lfs_f and lfs_f and lfs_f.attributes and lfs_f.attributes(final_fonts_file, "mode") == "file" then
+                            has_existing_fonts = true
+                        end
+                        local fonts_target = (not fonts_proc_ok and not fonts_not_mod and not has_existing_fonts) and staging_fonts_file or nil
+                        local ok_proc, proc_err = CatalogClient.processCatalogDataToStaging(parsed, staging_plugins_file, staging_patches_file, fonts_target, used_bundled)
                         parsed = nil
                         collectgarbage("collect")
                         if ok_proc then
@@ -1372,20 +1806,32 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
                 end
             end
 
+            -- Unpack font previews bundle if updated
+            local fp_proc_ok = false
+            if ok_fp and fp_status_or_err == "updated" then
+                fp_proc_ok = CatalogClient.extractFontPreviewsArchive(staging_previews_bundle, DataStorage:getDataDir() .. "/cache/Storefront/font_previews")
+                if not fp_proc_ok and CatalogClient._etag_sink then
+                    CatalogClient._etag_sink[FONT_PREVIEWS_ETAG_KEY] = nil
+                end
+                os.remove(staging_previews_bundle)
+            end
+
             collectgarbage("collect")
 
             local res_main = main_proc_ok and (used_bundled and "bundled" or "updated") or (main_not_mod and "not_modified" or ("err:" .. tostring(dl_status_or_err)))
             local res_ss = ss_proc_ok and "updated" or (ss_not_mod and "not_modified" or ("err:" .. tostring(ss_status_or_err)))
             local res_rb = rb_proc_ok and "updated" or (rb_not_mod and "not_modified" or ("err:" .. tostring(rb_status_or_err)))
             local res_col = col_proc_ok and "updated" or (col_not_mod and "not_modified" or ("err:" .. tostring(col_status_or_err)))
+            local res_fonts = fonts_proc_ok and "updated" or (fonts_not_mod and "not_modified" or ("err:" .. tostring(f_status_or_err)))
+            local res_fp = fp_proc_ok and "updated" or (fp_not_mod and "not_modified" or ("err:" .. tostring(fp_status_or_err)))
 
             local result_msg
-            if main_not_mod and ss_not_mod and rb_not_mod and col_not_mod then
+            if main_not_mod and ss_not_mod and rb_not_mod and col_not_mod and fonts_not_mod and fp_not_mod then
                 result_msg = "OK_NOT_MODIFIED"
-            elseif main_proc_ok or ss_proc_ok or rb_proc_ok or col_proc_ok or (main_not_mod and ss_proc_ok) or (main_proc_ok and ss_not_mod) then
-                result_msg = string.format("OK:main=%s,ss=%s,rb=%s,col=%s", res_main, res_ss, res_rb, res_col)
-            elseif main_not_mod or ss_not_mod or rb_not_mod or col_not_mod then
-                result_msg = string.format("OK_NOT_MODIFIED:main=%s,ss=%s,rb=%s,col=%s", res_main, res_ss, res_rb, res_col)
+            elseif main_proc_ok or ss_proc_ok or rb_proc_ok or col_proc_ok or fonts_proc_ok or fp_proc_ok then
+                result_msg = string.format("OK:main=%s,ss=%s,rb=%s,col=%s,fonts=%s,fp=%s", res_main, res_ss, res_rb, res_col, res_fonts, res_fp)
+            elseif main_not_mod or ss_not_mod or rb_not_mod or col_not_mod or fonts_not_mod or fp_not_mod then
+                result_msg = string.format("OK_NOT_MODIFIED:main=%s,ss=%s,rb=%s,col=%s,fonts=%s,fp=%s", res_main, res_ss, res_rb, res_col, res_fonts, res_fp)
             else
                 result_msg = "ERR_DOWNLOAD: " .. tostring(dl_status_or_err)
             end
@@ -1529,8 +1975,11 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
                     StorefrontLogger.info(string.format("Storefront: screensavers catalog unchanged (HTTP 304 Not Modified, %d screensavers cached)", s_count))
                 end
                 if callback then callback(true, "not_modified") end
-            elseif is_ok and (ok_swap_p or ok_swap_pt or ok_swap_f or ok_swap_ss or ok_swap_rb or ok_swap_col or is_ok_not_modified) then
+            elseif is_ok and (ok_swap_p or ok_swap_pt or ok_swap_f or ok_swap_ss or ok_swap_rb or ok_swap_col or child_msg:find("fp=updated", 1, true) ~= nil or is_ok_not_modified) then
                 if ok_swap_p or ok_swap_pt or ok_swap_f then
+                    if ok_swap_f then
+                        _has_dedicated_fonts_cache = nil
+                    end
                     Cache.invalidate()
                     if StorefrontLogger then StorefrontLogger.info("Storefront: main catalog cache updated and swapped into place") end
                 elseif child_msg:find("main=not_modified") or is_ok_not_modified then
@@ -1539,6 +1988,17 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
                         Cache.touchLastFetched(os.time())
                     end
                     if StorefrontLogger then StorefrontLogger.info("Storefront: main catalog unchanged (HTTP 304 Not Modified)") end
+                end
+
+                if child_msg:find("fp=updated") then
+                    _has_extracted_previews_cache = true
+                    pcall(function()
+                        local ok_sli, StorefrontListItem = pcall(require, "storefront_list_item")
+                        if ok_sli and StorefrontListItem and StorefrontListItem.clearFontFacePathCache then
+                            StorefrontListItem.clearFontFacePathCache()
+                        end
+                    end)
+                    if StorefrontLogger then StorefrontLogger.info("Storefront: font previews bundle updated and extracted to cache") end
                 end
 
                 if ok_swap_ss or ok_swap_rb then

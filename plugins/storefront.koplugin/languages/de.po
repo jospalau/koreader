@@ -17,6 +17,10 @@ msgstr "%d Kategorien"
 msgid "%d Curated Collections"
 msgstr "%d kuratierte Sammlungen"
 
+# en-hash: a6e06f13b6fa8fce37535ae7705ccdfd
+msgid "%d downloads"
+msgstr "%d Downloads"
+
 # en-hash: 430ab9ecc3e885b5ef157014db4d22f9
 msgid "%d missing · %d updates · %d installed"
 msgstr "%d fehlend · %d Updates · %d installiert"
@@ -60,6 +64,10 @@ msgstr "%d Hintergrundbilder ›"
 # en-hash: 15fd4d0b221f644846168f217c6f9f9b
 msgid "%s and %s"
 msgstr "%s und %s"
+
+# en-hash: fa2773a0479ca52b89b827ffd0cc83c6
+msgid "%s downloads"
+msgstr "%s Downloads"
 
 # en-hash: 77e9779a1de07d854ee4db9ffbd7c854
 msgid "%s is up to date (version %s)."
@@ -533,6 +541,10 @@ msgstr "Alle Caches leeren?"
 msgid "Clear Cache"
 msgstr "Cache leeren"
 
+# en-hash: a0600ea56c5782222a59e035e334ba8c
+msgid "Clear Font Previews?"
+msgstr "Schriftart-Vorschauen leeren?"
+
 # en-hash: ab5089d6920b15835d14854bcddedbe1
 msgid "Clear README Cache?"
 msgstr "README-Cache leeren?"
@@ -576,6 +588,10 @@ msgstr "Alle Caches geleert (%s freigegeben, %d Dateien)."
 # en-hash: e018ae9b8bb339082d75a63e446931b8
 msgid "Cleared all caches (%s freed, %d files, %d active thumbnails preserved)."
 msgstr "Alle Caches geleert (%s freigegeben, %d Dateien, %d aktive Vorschaubilder beibehalten)."
+
+# en-hash: 541f05a670b95b4559b5522378d5aa63
+msgid "Cleared font preview typefaces (%s freed)."
+msgstr "Schriftart-Vorschauen geleert (%s freigegeben)."
 
 # en-hash: bc65074a011515ebf17e3273a55c8448
 msgid "Cleared ratings cache (%s freed)."
@@ -1212,6 +1228,10 @@ msgstr "Schriftart '%s' gelöscht."
 # en-hash: 717e550de76db6127ae7dd11389f0976
 msgid "Font files not found for %s."
 msgstr "Schriftdateien für %s nicht gefunden."
+
+# en-hash: 5e89a73b31ce51b19c45c4efe14e4b24
+msgid "Font preview typefaces"
+msgstr "Schriftart-Vorschauen"
 
 # en-hash: f8e3211bbd5d1c9e4bbe92fb5006478e
 msgid "Font style"
@@ -2573,6 +2593,10 @@ msgstr "Sortierung"
 msgid "Sort: A-Z"
 msgstr "Sortierung: A-Z"
 
+# en-hash: cfd027ab639580ef2f012f58cb8eb084
+msgid "Sort: Most Downloaded"
+msgstr "Sortierung: Meiste Downloads"
+
 # en-hash: ef595b3838621b68aae951bc9ffa229f
 msgid "Sort: Most Liked"
 msgstr "Sortierung: Beliebteste"
@@ -2752,6 +2776,10 @@ msgstr "Dadurch werden zwischengespeicherte README-Markdown-Dateien und herunter
 # en-hash: 28d92b65fa8d74b81d03f8fdf4010107
 msgid "This will delete cached community ratings and download counts (%s)."
 msgstr "Dadurch werden zwischengespeicherte Community-Bewertungen und Download-Zahlen gelöscht (%s)."
+
+# en-hash: 4cd37c8e578457025d08dd4868a6f269
+msgid "This will delete cached font preview typefaces (%s). They will re-download when viewing the Fonts catalog."
+msgstr "Dadurch werden zwischengespeicherte Schriftart-Vorschauen (%s) gelöscht. Sie werden beim Anzeigen des Schriftarten-Katalogs erneut heruntergeladen."
 
 # en-hash: 440ae88b9bb5677227f33ae07af37e1a
 msgid "This will delete cached screensaver thumbnail previews (%s)."

@@ -150,7 +150,8 @@ function StorefrontAboutDialog.checkForUpdates(Storefront)
             local clean_current = current_version:gsub("^[vV]", "")
 
             local Cache = require("storefront_cache")
-            local cached_repo = Cache.getRepoByName("ultimatejimmy", "storefront.koplugin")
+            local cached_repo = Cache.getRepo(1304319884)
+                or Cache.getRepoByName("ultimatejimmy", "storefront.koplugin")
                 or Cache.getRepoByName("ultimatejimmy", "storefront")
             local stars_count = (cached_repo and tonumber(cached_repo.stars))
                 or (cached_repo and cached_repo.data and tonumber(cached_repo.data.stargazers_count))
@@ -186,12 +187,21 @@ function StorefrontAboutDialog.checkForUpdates(Storefront)
 
             if clean_latest ~= "" and clean_latest ~= clean_current then
                 local DetailsDialog = require("storefront_details_dialog")
+                local active_root = Storefront and Storefront.path and Storefront.path:match("^(.*)[/\\]storefront%.koplugin/?$")
+                if not active_root and Storefront and type(Storefront.listInstalledPlugins) == "function" then
+                    for _, p in ipairs(Storefront:listInstalledPlugins() or {}) do
+                        if p.dirname == "storefront.koplugin" and p.root then
+                            active_root = p.root
+                            break
+                        end
+                    end
+                end
                 local details_dialog = DetailsDialog:new{
                     Storefront = Storefront,
                     repo = repo_desc,
                     kind = "update",
                     update_item = {
-                        plugin = { dirname = "storefront.koplugin", version = clean_current },
+                        plugin = { dirname = "storefront.koplugin", version = clean_current, root = active_root },
                         remote = target_release,
                         needs_update = true,
                     },

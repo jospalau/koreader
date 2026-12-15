@@ -17,6 +17,10 @@ msgstr "%d Categorieën"
 msgid "%d Curated Collections"
 msgstr "%d samengestelde collecties"
 
+# en-hash: a6e06f13b6fa8fce37535ae7705ccdfd
+msgid "%d downloads"
+msgstr "%d downloads"
+
 # en-hash: 430ab9ecc3e885b5ef157014db4d22f9
 msgid "%d missing · %d updates · %d installed"
 msgstr "%d ontbrekend · %d updates · %d geïnstalleerd"
@@ -60,6 +64,10 @@ msgstr "%d achtergronden ›"
 # en-hash: 15fd4d0b221f644846168f217c6f9f9b
 msgid "%s and %s"
 msgstr "%s en %s"
+
+# en-hash: fa2773a0479ca52b89b827ffd0cc83c6
+msgid "%s downloads"
+msgstr "%s downloads"
 
 # en-hash: 77e9779a1de07d854ee4db9ffbd7c854
 msgid "%s is up to date (version %s)."
@@ -139,7 +147,7 @@ msgstr "1 patch"
 
 # en-hash: 8848b53275f0757ec5174d00d36fa107
 msgid "1 plugin"
-msgstr "1 plugin"
+msgstr "1 plug-in"
 
 # en-hash: 51ab5b23d368b5115021548ef958818b
 msgid "1 update available"
@@ -533,6 +541,10 @@ msgstr "Alle caches wissen?"
 msgid "Clear Cache"
 msgstr "Cache wissen"
 
+# en-hash: a0600ea56c5782222a59e035e334ba8c
+msgid "Clear Font Previews?"
+msgstr "Lettertype-voorbeelden wissen?"
+
 # en-hash: ab5089d6920b15835d14854bcddedbe1
 msgid "Clear README Cache?"
 msgstr "README-cache wissen?"
@@ -576,6 +588,10 @@ msgstr "Alle caches gewist (%s, %d bestanden vrijgemaakt)."
 # en-hash: e018ae9b8bb339082d75a63e446931b8
 msgid "Cleared all caches (%s freed, %d files, %d active thumbnails preserved)."
 msgstr "Alle caches gewist (%s vrijgemaakt, %d bestanden, %d actieve miniaturen behouden)."
+
+# en-hash: 541f05a670b95b4559b5522378d5aa63
+msgid "Cleared font preview typefaces (%s freed)."
+msgstr "Lettertype-voorbeelden gewist (%s vrijgemaakt)."
 
 # en-hash: bc65074a011515ebf17e3273a55c8448
 msgid "Cleared ratings cache (%s freed)."
@@ -1212,6 +1228,10 @@ msgstr "Lettertype '%s' verwijderd."
 # en-hash: 717e550de76db6127ae7dd11389f0976
 msgid "Font files not found for %s."
 msgstr "Lettertypebestanden niet gevonden voor %s."
+
+# en-hash: 5e89a73b31ce51b19c45c4efe14e4b24
+msgid "Font preview typefaces"
+msgstr "Lettertype-voorbeelden"
 
 # en-hash: f8e3211bbd5d1c9e4bbe92fb5006478e
 msgid "Font style"
@@ -2573,6 +2593,10 @@ msgstr "Sorteermodus"
 msgid "Sort: A-Z"
 msgstr "Sorteren: A-Z"
 
+# en-hash: cfd027ab639580ef2f012f58cb8eb084
+msgid "Sort: Most Downloaded"
+msgstr "Sorteer: Meest gedownload"
+
 # en-hash: ef595b3838621b68aae951bc9ffa229f
 msgid "Sort: Most Liked"
 msgstr "Sorteren: Meest geliket"
@@ -2752,6 +2776,10 @@ msgstr "Hiermee worden gecachte README-markdownbestanden en gedownloade afbeeldi
 # en-hash: 28d92b65fa8d74b81d03f8fdf4010107
 msgid "This will delete cached community ratings and download counts (%s)."
 msgstr "Hiermee verwijdert u gecachte community-beoordelingen en downloadaantallen (%s)."
+
+# en-hash: 4cd37c8e578457025d08dd4868a6f269
+msgid "This will delete cached font preview typefaces (%s). They will re-download when viewing the Fonts catalog."
+msgstr "Dit verwijdert in de cache opgeslagen lettertype-voorbeelden (%s). Ze worden opnieuw gedownload bij het bekijken van de catalogus Lettertypen."
 
 # en-hash: 440ae88b9bb5677227f33ae07af37e1a
 msgid "This will delete cached screensaver thumbnail previews (%s)."
@@ -3343,7 +3371,7 @@ msgstr "patch"
 
 # en-hash: a24bcf2198b1b13ad985304483f7f324
 msgid "plugin"
-msgstr "plugin"
+msgstr "plug-in"
 
 # en-hash: c360639f51cb2625a9439974e865a683
 msgid "progress_please_wait"
@@ -3423,7 +3451,7 @@ msgstr "Patches"
 
 # en-hash: bb38096ab39160dc20d44f3ea6b44507
 msgid "tab_plugins"
-msgstr "Plugins"
+msgstr "Plug-ins"
 
 # en-hash: c47c7c7383225ab55ff591cb59c41e6b
 msgid "tab_readme"
