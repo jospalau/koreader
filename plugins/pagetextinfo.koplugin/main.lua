@@ -2796,9 +2796,10 @@ function PageTextInfo:onTwoFingerSwipe(arg, ges)
         return true
     end
     if direction == "south" then
-        -- Two fingers down: free. Not ours (it was turnOffLights(), now done by the spread gesture): false, so it
-        -- goes on to the action set in KOReader's gestures for it
-        return false
+        -- Two fingers down: opens Glimpse, the same action as its gesture "Open Glimpse" (the Glimpse plugin checks
+        -- itself that it is enabled). It was the "C" (see isLeftArcDown, not connected now)
+        self.ui:handleEvent(Event:new("GlimpseShow"))
+        return true
     end
     if direction == "west" then
         -- Two fingers left: the bookmarks screen
@@ -3429,7 +3430,7 @@ function PageTextInfo:closePageTurnTimeBox()
     end
 end
 
--- The "C" that opens Glimpse: a half circle that bulges to the left, drawn from the TOP to the bottom. It goes first to
+-- The "C" (not connected now, Glimpse is opened by two fingers down): a half circle that bulges to the left, drawn from the TOP to the bottom. It goes first to
 -- the left and then to the right (west south east, southwest southeast, west southwest south east...) and ends below
 -- where it started. Only the shape counts, not where on the screen it is drawn.
 local C_DIRECTIONS = {
@@ -3521,12 +3522,11 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         -- with a timer (paragraph_line_reader.lua)
         return self:onReadParagraphLines(ges)
     end
-    if self.isLeftArcDown and self:isLeftArcDown(ges) then
-        -- Half circle on the left of the screen, from the top to the bottom (the "C"): opens Glimpse, the same
-        -- action as its gesture "Open Glimpse" (the Glimpse plugin checks itself that it is enabled)
-        self.ui:handleEvent(Event:new("GlimpseShow"))
-        return true
-    end
+    -- Not connected now: Glimpse is opened by two fingers down (onTwoFingerSwipe). To have the "C" back:
+    -- if self.isLeftArcDown and self:isLeftArcDown(ges) then
+    --     self.ui:handleEvent(Event:new("GlimpseShow"))
+    --     return true
+    -- end
     -- Not our gesture: let other handlers deal with it
     return false
 end
