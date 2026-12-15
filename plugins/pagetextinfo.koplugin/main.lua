@@ -3371,6 +3371,32 @@ function PageTextInfo:closePageTurnTimeBox()
     end
 end
 
+-- The "C" that opens Glimpse: a half circle that bulges to the left, drawn from the TOP to the bottom. It goes first to
+-- the left and then to the right (west south east, southwest southeast, west southwest south east...) and ends below
+-- where it started. Only the shape counts, not where on the screen it is drawn.
+local C_DIRECTIONS = {
+    north = { 0, -1 }, south = { 0, 1 }, east = { 1, 0 }, west = { -1, 0 },
+    northeast = { 1, -1 }, northwest = { -1, -1 }, southeast = { 1, 1 }, southwest = { -1, 1 },
+}
+function PageTextInfo:isLeftArcDown(ges)
+    local result = false
+    if ges and ges.multiswipe_directions and ges.pos and ges.end_pos then
+        local down, went_left, then_right, segments, known = false, false, false, 0, true
+        for word in ges.multiswipe_directions:gmatch("%S+") do
+            local d = C_DIRECTIONS[word]
+            if not d then known = false break end
+            segments = segments + 1
+            if d[2] > 0 then down = true end
+            if d[1] < 0 then went_left = true end
+            if d[1] > 0 and went_left then then_right = true end
+        end
+        result = known and segments >= 2 and down and went_left and then_right
+            and ges.end_pos.y > ges.pos.y + Screen:scaleBySize(10) or false
+        logger.dbg("[glimpse C]", ges.multiswipe_directions, result and "= C from the top" or "= not a C from the top")
+    end
+    return result
+end
+
 function PageTextInfo:onMultiSwipe(arg, ges)
     if ges and ges.multiswipe_directions == "north east" then
         -- Open the fonts menu (change this to whatever action you want)
@@ -3433,9 +3459,15 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         return true
     end
     if self.isLeftArcUp and self:isLeftArcUp(ges) then
-        -- Half circle on the left of the screen, from the bottom to the top: the paragraph in the middle of
-        -- the gesture is read big, line by line, with a timer (paragraph_line_reader.lua)
+        -- Half circle on the left of the screen, from the bottom to the top: the page is read big, line by line,
+        -- with a timer (paragraph_line_reader.lua)
         return self:onReadParagraphLines(ges)
+    end
+    if self.isLeftArcDown and self:isLeftArcDown(ges) then
+        -- Half circle on the left of the screen, from the top to the bottom (the "C"): opens Glimpse, the same
+        -- action as its gesture "Open Glimpse" (the Glimpse plugin checks itself that it is enabled)
+        self.ui:handleEvent(Event:new("GlimpseShow"))
+        return true
     end
     -- Not our gesture: let other handlers deal with it
     return false
