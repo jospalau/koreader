@@ -949,14 +949,22 @@ function PageTextInfo:toggleFrontlight()
     local has_warmth = Device.hasNaturalLight and Device:hasNaturalLight() and powerd.setWarmth
     if powerd:isFrontlightOn() then
         self.saved_warmth = has_warmth and self:getCurrentWarmth(powerd) or nil
+        self.saved_intensity = powerd:frontlightIntensity()
         return self:turnOffLights()
     end
     -- A "Off" still fading out would hide the sun and level of the top bar (see cycleFrontlight)
     if self.session_overlay then self:closeSessionOverlay() end
     powerd:turnOnFrontlight()
+    -- The brightness is put back explicitly: it does not depend on the level KOReader remembers while off
+    if self.saved_intensity and self.saved_intensity > (powerd.fl_min or 0) then
+        powerd:setIntensity(self.saved_intensity)
+    end
+    self.saved_intensity = nil
     if has_warmth and self.saved_warmth ~= nil then
         pcall(powerd.setWarmth, powerd, self.saved_warmth)
     end
+    -- warmth now, to say in the overlay if the warm light is on or off (nil: this device has no warm light)
+    local warm_now = has_warmth and (self.saved_warmth or self:getCurrentWarmth(powerd)) or nil
     self.saved_warmth = nil
     if powerd.updateResumeFrontlightState then powerd:updateResumeFrontlightState() end
     -- The event goes first: the top bar only refreshes when the reader is on top, and the overlay would cover it
@@ -965,7 +973,11 @@ function PageTextInfo:toggleFrontlight()
     local fl_min, fl_max = powerd.fl_min or 0, powerd.fl_max or 100
     local percent = fl_max > fl_min
         and math.floor((powerd:frontlightIntensity() - fl_min) / (fl_max - fl_min) * 100 + 0.5) or 0
-    self:showSessionOverlay({ "☼ " .. _("On") .. " " .. percent .. " %" }, "☼")
+    local warm_text = ""
+    if warm_now ~= nil then
+        warm_text = " · " .. (warm_now > (powerd.fl_warmth_min or 0) and _("Warm on") or _("Warm off"))
+    end
+    self:showSessionOverlay({ "☼ " .. _("On") .. " " .. percent .. " %" .. warm_text }, "☼")
     return true
 end
 
