@@ -2796,9 +2796,9 @@ function PageTextInfo:onTwoFingerSwipe(arg, ges)
         return true
     end
     if direction == "south" then
-        -- Two fingers down: light and warmth off, always (it never turns them on)
-        self:turnOffLights()
-        return true
+        -- Two fingers down: free. Not ours (it was turnOffLights(), now done by the spread gesture): false, so it
+        -- goes on to the action set in KOReader's gestures for it
+        return false
     end
     if direction == "west" then
         -- Two fingers left: the bookmarks screen

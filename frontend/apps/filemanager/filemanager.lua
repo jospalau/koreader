@@ -185,13 +185,9 @@ function FileManager:initGesListener()
                     end
                     return false
                 end
-                -- Two fingers down: frontlight and warmth off, always (same as in the reader)
+                -- Two fingers down: free (same as in the reader). Not ours: false, so it goes on to the action
+                -- set in KOReader's gestures for it
                 if direction == "south" then
-                    local pti = self.pagetextinfo or FileManager.pagetextinfo
-                    if pti and pti.turnOffLights then
-                        pti:turnOffLights()
-                        return true
-                    end
                     return false
                 end
                 local plugin = self.bookshelf
