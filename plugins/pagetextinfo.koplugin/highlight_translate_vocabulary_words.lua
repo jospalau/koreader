@@ -1510,6 +1510,27 @@ local function wordInVocabulary(word)
     return found
 end
 
+-- Title of the book in which `word` was added to the vocabulary, or nil
+local function bookOfVocabularyWord(word)
+    local key = vocabKey(word)
+    local path = vocabDbPath()
+    if key == "" or not path then return nil end
+    local book
+    pcall(function()
+        local conn = require("lua-ljsqlite3/init").open(path)
+        pcall(function()
+            local stmt = conn:prepare("SELECT title.name FROM vocabulary INNER JOIN title "
+                .. "ON vocabulary.title_id = title.id WHERE LOWER(vocabulary.word) = ? LIMIT 1")
+            stmt:bind(key)
+            local row = stmt:step({})
+            if row and row[1] and row[1] ~= "" then book = tostring(row[1]) end
+            if stmt.close then stmt:close() end
+        end)
+        conn:close()
+    end)
+    return book
+end
+
 -- Deletes `word` from the vocabulary. Returns true if the query ran without errors.
 local function removeFromVocabulary(word)
     local key = vocabKey(word)
@@ -1774,6 +1795,7 @@ local function getTranslationPanelClass()
         anchor_y = 0,    -- y of the tapped word; decides if the panel goes up or down
         on_close = nil,  -- optional function called once when the panel is closed
         in_vocab = nil,  -- is the word in the vocabulary? (nil: it is looked up)
+        in_vocab_book = nil,  -- book it was added in (nil: it is looked up; false: unknown)
     }
 
     function TranslationPanel:init()
@@ -1894,6 +1916,17 @@ local function getTranslationPanelClass()
         self.remove_btn = nil
         if self.in_vocab == nil then self.in_vocab = wordInVocabulary(self.word) end
         if self.in_vocab then
+            -- the book in which the word was added, just above the button
+            if self.in_vocab_book == nil then self.in_vocab_book = bookOfVocabularyWord(self.word) or false end
+            if self.in_vocab_book then
+                table.insert(content, VerticalSpan:new{ width = Screen:scaleBySize(8) })
+                table.insert(content, TextBoxWidget:new{
+                    text = "Added in: " .. self.in_vocab_book,
+                    face = Font:getFace("cfont", 14),
+                    width = inner_w,
+                    fgcolor = muted,
+                })
+            end
             local bs = Size.border.thin
             local btn_h = Screen:scaleBySize(36)
             self.remove_label = TextWidget:new{
@@ -1994,6 +2027,7 @@ local function getTranslationPanelClass()
                 anchor_y = self.anchor_y,
                 on_close = self.on_close,
                 in_vocab = self.in_vocab,
+                in_vocab_book = self.in_vocab_book,
             })
             -- The new panel owns on_close now: closing this one must not call it
             self.on_close = nil
