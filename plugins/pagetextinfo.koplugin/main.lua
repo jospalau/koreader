@@ -634,7 +634,7 @@ function PageTextInfo:initGesListener()
         },
         {
             -- Pinch (fingers together): warm light max / min, only the warmth (see toggleWarmLight). Spread (fingers
-            -- apart): everything off / back on as it was (see toggleFrontlight)
+            -- apart): free, not ours (the lights on / off are on the bottom right tap, see onBottomTap)
             id = "pagetextinfo_pinch",
             ges = "pinch",
             screen_zone = {
@@ -642,15 +642,6 @@ function PageTextInfo:initGesListener()
             },
             overrides = { "pinch_gesture" },
             handler = function() return self:toggleWarmLight() end,
-        },
-        {
-            id = "pagetextinfo_spread",
-            ges = "spread",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1,
-            },
-            overrides = { "spread_gesture" },
-            handler = function() return self:toggleFrontlight() end,
         },
         {
             -- Tap in the bottom left corner: session map (see onBottomTap)
@@ -671,7 +662,8 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onBottomTap("left", ges) end,
         },
         {
-            -- Tap in the bottom right corner: top reading sessions (see onBottomTap)
+            -- Tap in the bottom right corner: right half (next to the corner) top reading sessions, left half lights
+            -- on / off (see onBottomTap)
             id = "pagetextinfo_tap_bottom_right",
             ges = "tap",
             screen_zone = {
@@ -1921,7 +1913,8 @@ function PageTextInfo:showReadingDaysPanel()
 end
 
 -- Taps in the bottom corners. Left: session map (session_book_map.lua), first view: Reading History Popup Table Plus.
--- Right: opens the top reading sessions.
+-- Right: split in two like the left one: right half (next to the corner) opens the top reading sessions, left half
+-- turns the lights on / off (toggleFrontlight).
 function PageTextInfo:onBottomTap(side, ges)
     if not self.initialized then return false end
     if side == "left" then
@@ -1931,7 +1924,12 @@ function PageTextInfo:onBottomTap(side, ges)
         self:onShowSessionBookMap()
         return true
     end
-    -- side == "right": top reading sessions
+    -- side == "right": the corner is split in two: right half (next to the corner) the top reading sessions, left half
+    -- the lights on / off
+    local half_x = Screen:getWidth() * (1 - PageTextInfo.bottom_tap_zone.ratio_w / 2)
+    if ges and ges.pos and ges.pos.x < half_x then
+        return self:toggleFrontlight()
+    end
     UIManager:broadcastEvent(Event:new("ShowLongestSessions"))
     return true
 end
