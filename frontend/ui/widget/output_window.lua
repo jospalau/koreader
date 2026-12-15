@@ -13,6 +13,7 @@ Save it as  koreader/frontend/ui/widget/output_window.lua
         text = output,                  -- scrolls when it does not fit
         face = Font:getFace("myfont"),  -- optional, face of the output
         note = "KOReader needs to be restarted.",   -- optional, bold line under the output
+        scroll_to_bottom = true,        -- optional, open at the end of the output
         buttons = {                     -- one row, left to right; the window closes first, then callback runs
             { text = "No need to restart", callback = function() ... end },
             { text = "Restart", flash = true, callback = function() ... end },
@@ -31,7 +32,7 @@ local GestureRange = require("ui/gesturerange")
 local IconWidget = require("ui/widget/iconwidget")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local Screen = Device.screen
-local ScrollableContainer = require("ui/widget/container/scrollablecontainer")
+local ScrollTextWidget = require("ui/widget/scrolltextwidget")
 local Size = require("ui/size")
 local TextBoxWidget = require("ui/widget/textboxwidget")
 local TextWidget = require("ui/widget/textwidget")
@@ -49,6 +50,7 @@ local OutputWindow = InputContainer:extend{
     face = nil,
     note = nil,
     buttons = nil,
+    scroll_to_bottom = false, -- open at the end of the output instead of at the top
 }
 
 function OutputWindow:init()
@@ -118,24 +120,30 @@ function OutputWindow:init()
     -- Output: a soft gray box; the text scrolls when the window would be taller than the screen.
     local soft_pad = Screen:scaleBySize(8)
     local content_w = inner_w - 2 * soft_pad
-    local body_w = content_w - ScrollableContainer:getScrollbarWidth()
     local text = (tostring(self.text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
     if text == "" then text = "(no output)" end
-    local body = TextBoxWidget:new{
+    local face = self.face or Font:getFace("cfont", 16)
+    self.scroll_text = nil
+    local content = TextBoxWidget:new{
         text = text,
-        face = self.face or Font:getFace("cfont", 16),
-        width = body_w,
+        face = face,
+        width = content_w,
     }
     local max_card_h = math.floor(sh * 0.88)
     local chrome = 2 * (border + pad) + top:getSize().h + bottom:getSize().h + 2 * soft_pad
     local max_text_h = math.max(Screen:scaleBySize(80), max_card_h - chrome)
-    local content = body
-    if body:getSize().h > max_text_h then
-        content = ScrollableContainer:new{
-            dimen = Geom:new{ w = content_w, h = max_text_h },
-            show_parent = self,
-            body,
+    if content:getSize().h > max_text_h then
+        content:free()
+        -- Pages by whole lines (swipe, tap or the bar), so it always reaches the last one
+        content = ScrollTextWidget:new{
+            text = text,
+            face = face,
+            width = content_w,
+            height = max_text_h,
+            dialog = self,
         }
+        self.scroll_text = content
+        if self.scroll_to_bottom then content:scrollToBottom() end
     end
     local box = FrameContainer:new{
         width = inner_w,
@@ -165,12 +173,22 @@ function OutputWindow:init()
         self.ges_events.TapSwallow = { GestureRange:new{ ges = "tap", range = self.dimen } }
         self.ges_events.SwipeSwallow = { GestureRange:new{ ges = "swipe", range = self.dimen } }
         self.ges_events.HoldSwallow = { GestureRange:new{ ges = "hold", range = self.dimen } }
+        -- Mouse wheel (computer) and finger or mouse drag
+        self.ges_events.PanReleaseScroll = { GestureRange:new{ ges = "pan_release", range = self.dimen } }
     end
 end
 
 function OutputWindow:onTapSwallow() return true end
 function OutputWindow:onSwipeSwallow() return true end
 function OutputWindow:onHoldSwallow() return true end
+
+function OutputWindow:onPanReleaseScroll(_, ges)
+    local y = ges.relative and ges.relative.y
+    if self.scroll_text and y and y ~= 0 then
+        self.scroll_text:scrollText(y < 0 and 1 or -1)
+    end
+    return true
+end
 
 function OutputWindow:onButton(b)
     UIManager:close(self, b.flash and "flashui" or "ui", self.frame.dimen)

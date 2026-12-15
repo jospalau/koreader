@@ -46,14 +46,16 @@ return function(PageTextInfo)
     if not ok_out then OutputWindow = nil end
 
     -- Output of a script in a scrollable window with a Close button (old message if the module is missing)
-    local function showOutput(title, subtitle, text)
+    local function showOutput(title, subtitle, text, font_size, from_top)
+        font_size = font_size or 12
         if OutputWindow then
             UIManager:show(OutputWindow:new{
                 icon = "check",
                 title = title,
                 subtitle = subtitle,
                 text = text,
-                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
+                scroll_to_bottom = not from_top, -- scripts end with their result
+                face = (Font:getFace("myfont", font_size) or Font:getFace("DroidSansMono.ttf", font_size)),
                 buttons = { { text = _("Close") } },
             })
             return
@@ -336,7 +338,8 @@ return function(PageTextInfo)
                     title = error_text,
                     subtitle = script_name,
                     text = clean,
-                    face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
+                    scroll_to_bottom = true,
+                    face = (Font:getFace("myfont", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                     buttons = { { text = _("Close") } },
                 })
                 return false
@@ -375,7 +378,8 @@ return function(PageTextInfo)
                 title = _("Done"),
                 subtitle = script_name,
                 text = clean,
-                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
+                scroll_to_bottom = true,
+                face = (Font:getFace("myfont", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                 note = note,
                 buttons = win_buttons,
             })
@@ -484,7 +488,8 @@ return function(PageTextInfo)
                 title = _("Sync finished"),
                 subtitle = _("Code") .. "  \xC2\xB7  " .. _("Config") .. "  \xC2\xB7  " .. _("Books"),
                 text = table.concat(parts, "\n\n"),
-                face = (Font:getFace("myfont", 16) or Font:getFace("DroidSansMono.ttf", 16)),
+                scroll_to_bottom = true,
+                face = (Font:getFace("myfont", 12) or Font:getFace("DroidSansMono.ttf", 12)),
                 note = _("KOReader needs to be restarted."),
                 buttons = {
                     { text = _("No need to restart"), flash = true, callback = function()
@@ -734,6 +739,30 @@ return function(PageTextInfo)
                 return { file = item.file, title = title }
             end
         end
+    end
+
+    -- Hold on the title bar of the menu: checks sidecars, books and database (sidecar_check.lua)
+    function PageTextInfo:onCheckSidecars()
+        -- Same card as the sync scripts (busy_widget.lua); plain message if it is missing
+        local busy
+        if BusyWidget then
+            busy = BusyWidget:new{
+                icon = "appbar.settings",
+                title = _("Checking sidecars"),
+                subtitle = "sidecar_check.lua",
+                animate = false,      -- the check is a blocking call: nothing could move
+                dismissable = false,
+            }
+        else
+            local InfoMessage = require("ui/widget/infomessage")
+            busy = InfoMessage:new{ text = _("Checking sidecars...") }
+        end
+        UIManager:show(busy)
+        UIManager:forceRePaint()
+        local ok, text, where = pcall(function() return require("sidecar_check")() end)
+        UIManager:close(busy)
+        showOutput(_("Sidecar check"), ok and where or "sidecar_check.lua", ok and text or tostring(text), 12, true)
+        return true
     end
 
     -- Menu actions: { label, callback, active }
@@ -1161,6 +1190,13 @@ return function(PageTextInfo)
         -- A hold on an entry with a hold_callback closes the menu and runs it (like a tap)
         function dialog:onHold(arg, ges)
             if ges and ges.pos then
+                -- Hold on the title bar: sidecar check
+                if self.title_frame and self.title_frame.dimen and ges.pos:intersectWith(self.title_frame.dimen) then
+                    local plugin = self.plugin
+                    plugin:closeActionsMenu()
+                    UIManager:nextTick(function() plugin:onCheckSidecars() end)
+                    return true
+                end
                 for _, cell in ipairs(cells) do
                     local hold = cell.action and cell.action.hold_callback
                     if hold and cell.frame.dimen and ges.pos:intersectWith(cell.frame.dimen) then
@@ -1206,6 +1242,7 @@ return function(PageTextInfo)
             },
         }
         table.insert(grid, title_frame)
+        dialog.title_frame = title_frame
 
         for _, action in ipairs(actions) do
             -- Section header (full width, above the row that starts here)
