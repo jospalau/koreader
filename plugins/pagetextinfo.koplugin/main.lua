@@ -633,14 +633,15 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onTwoFingerSwipe(nil, ges) end,
         },
         {
-            -- Pinch (fingers together): warm light at 100 %. Spread (fingers apart): warm light off (see setWarmLight)
+            -- Pinch (fingers together): warm light max / min, only the warmth (see toggleWarmLight). Spread (fingers
+            -- apart): everything off / back on as it was (see toggleFrontlight)
             id = "pagetextinfo_pinch",
             ges = "pinch",
             screen_zone = {
                 ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1,
             },
             overrides = { "pinch_gesture" },
-            handler = function() return self:setWarmLight(100) end,
+            handler = function() return self:toggleWarmLight() end,
         },
         {
             id = "pagetextinfo_spread",
@@ -649,7 +650,7 @@ function PageTextInfo:initGesListener()
                 ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1,
             },
             overrides = { "spread_gesture" },
-            handler = function() return self:setWarmLight(0) end,
+            handler = function() return self:toggleFrontlight() end,
         },
         {
             -- Tap in the bottom left corner: session map (see onBottomTap)
@@ -928,8 +929,65 @@ function PageTextInfo:turnOffLights()
     return true
 end
 
--- Warm light only (pinch / spread), level 0..100. A level above 0 also turns the frontlight on if it is off (the warm
--- light would not be seen); level 0 leaves the frontlight as it is.
+-- Warmth now (0..100), 0 when the device has no warm light or it cannot be read
+function PageTextInfo:getCurrentWarmth(powerd)
+    local current = powerd.fl_warmth
+    if current == nil and powerd.frontlightWarmth then
+        local ok, value = pcall(powerd.frontlightWarmth, powerd)
+        if ok then current = value end
+    end
+    return current or 0
+end
+
+-- Everything off / on (spread). Off: frontlight AND warmth off (turnOffLights), after remembering the warmth it had.
+-- On: the frontlight comes back at the level it had (KOReader remembers it) and the warmth is put back to what it
+-- was. The warmth is only remembered while KOReader is running: after a restart with the light off, the warmth is
+-- left as it is.
+function PageTextInfo:toggleFrontlight()
+    if not Device:hasFrontlight() then return false end
+    local powerd = Device:getPowerDevice()
+    local has_warmth = Device.hasNaturalLight and Device:hasNaturalLight() and powerd.setWarmth
+    if powerd:isFrontlightOn() then
+        self.saved_warmth = has_warmth and self:getCurrentWarmth(powerd) or nil
+        return self:turnOffLights()
+    end
+    -- A "Off" still fading out would hide the sun and level of the top bar (see cycleFrontlight)
+    if self.session_overlay then self:closeSessionOverlay() end
+    powerd:turnOnFrontlight()
+    if has_warmth and self.saved_warmth ~= nil then
+        pcall(powerd.setWarmth, powerd, self.saved_warmth)
+    end
+    self.saved_warmth = nil
+    if powerd.updateResumeFrontlightState then powerd:updateResumeFrontlightState() end
+    -- The event goes first: the top bar only refreshes when the reader is on top, and the overlay would cover it
+    UIManager:broadcastEvent(Event:new("FrontlightStateChanged"))
+    -- "On" and the brightness in % of the range of the device, big over the page (same style as the "Off")
+    local fl_min, fl_max = powerd.fl_min or 0, powerd.fl_max or 100
+    local percent = fl_max > fl_min
+        and math.floor((powerd:frontlightIntensity() - fl_min) / (fl_max - fl_min) * 100 + 0.5) or 0
+    self:showSessionOverlay({ "☼ " .. _("On") .. " " .. percent .. " %" }, "☼")
+    return true
+end
+
+-- Warmth max / min (pinch). Only the warmth: the frontlight is not turned on or off. If the warmth is above its
+-- minimum it goes to the minimum, otherwise to 100 %.
+function PageTextInfo:toggleWarmLight()
+    if not (Device:hasFrontlight() and Device.hasNaturalLight and Device:hasNaturalLight()) then return false end
+    local powerd = Device:getPowerDevice()
+    if not powerd.setWarmth then return false end
+    local current = self:getCurrentWarmth(powerd)
+    local min = powerd.fl_warmth_min or 0
+    local level = current > min and min or 100
+    if self.session_overlay then self:closeSessionOverlay() end
+    powerd:setWarmth(level)
+    self:showSessionOverlay({ "☼ " .. (level > min and (level .. " %") or _("Warm off")) }, "☼")
+    if powerd.updateResumeFrontlightState then powerd:updateResumeFrontlightState() end
+    UIManager:broadcastEvent(Event:new("FrontlightStateChanged"))
+    return true
+end
+
+-- Warm light only, level 0..100 (not used by a gesture now). A level above 0 also turns the frontlight on if it is
+-- off (the warm light would not be seen); level 0 leaves the frontlight as it is.
 function PageTextInfo:setWarmLight(level)
     if not (Device:hasFrontlight() and Device.hasNaturalLight and Device:hasNaturalLight()) then return false end
     local powerd = Device:getPowerDevice()
