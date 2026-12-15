@@ -1897,10 +1897,11 @@ function PageTextInfo:onAboveBottomRightTap()
     return self:toggleDoubleTapDetection()
 end
 
--- Tap just above the bottom left corner: the same as the one on the right, double tap detection on / off
+-- Tap just above the bottom left corner: next page (inverted page turn)
 function PageTextInfo:onAboveBottomLeftTap()
     if not self.initialized then return false end
-    return self:toggleDoubleTapDetection()
+    self.ui:handleEvent(Event:new("GotoViewRel", 1))
+    return true
 end
 
 -- Tap in the middle strip of the screen. What it shows is chosen in the menu (Page text info > Tap in the center
