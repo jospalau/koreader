@@ -3432,6 +3432,11 @@ function PageTextInfo:onMultiSwipe(arg, ges)
         self:onShowReadingCalendar()
         return true
     end
+    if self.isLeftArcUp and self:isLeftArcUp(ges) then
+        -- Half circle on the left of the screen, from the bottom to the top: the paragraph in the middle of
+        -- the gesture is read big, line by line, with a timer (paragraph_line_reader.lua)
+        return self:onReadParagraphLines(ges)
+    end
     -- Not our gesture: let other handlers deal with it
     return false
 end
@@ -9238,6 +9243,7 @@ local mixins = {
     "book_info_popup",
     "book_styles_popup",
     "track-reading-location",
+    "paragraph_line_reader",
     -- "bench_window",
     -- "probe_open",
 }
