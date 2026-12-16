@@ -13,7 +13,7 @@ Books
   author, last read (a finished book: the day started and the day finished), sessions, time and wpm. Tap on a book: its session map (session_book_map.lua,
   closing it comes back here) when it has sessions with reference pages, else a details card.
   Long press on a book: its details card (progress, sessions, time, pages, speed per session...).
-  Double tap on a book: the words looked up in it (book_vocabulary.lua, needs that file in the plugin folder).
+  Tap on the details card: the words looked up in the book (book_vocabulary.lua, needs that file in the plugin folder).
 
 Calendar
 - Six month calendars (the last six months), each day shaded by the time read that day (under 15 min,
@@ -232,7 +232,87 @@ local function getLiveSession(data)
     return { id_book = id_book, title = title, start = start, duration = duration }
 end
 
+-- true: add the reading that is only in the page statistics (page_stat_data). Opening is much slower with it on a
+-- Kobo, mostly the first time, while the file with those sessions is built
+local INCLUDE_PAGE_STATS = false
+
+-- SQL giving the local year of start_time by comparing it with the first second of each year. It replaces
+-- strftime(..., 'localtime'), which is slow on e-readers when run on every row of page_stat_data
+local function yearSQL()
+    local cases = {}
+    for year = tonumber(os.date("%Y")) + 1, 2001, -1 do
+        table.insert(cases, string.format("WHEN start_time >= %d THEN %d",
+            os.time{ year = year, month = 1, day = 1, hour = 0 }, year))
+    end
+    return "CASE " .. table.concat(cases, " ") .. " ELSE 2000 END"
+end
+
+-- Rows of a query, as a list of columns, and how many rows
+local function query(conn, sql)
+    local stmt = conn:prepare(sql)
+    local res, nb = stmt:reset():resultset("i")
+    stmt:close()
+    if not res then return {}, 0 end -- no rows: resultset() may return nothing
+    return res, tonumber(nb) or 0
+end
+
+-- The sessions rebuilt from the page statistics, as { id_book, start_time, duration, year }. Rebuilding them is the
+-- slow part of the loading and they are old reading that hardly ever changes, so they are saved in a file and built
+-- again only when the page rows they come from are different.
+local function pageSessions(conn, year_sql)
+    local unsaved = string.format([[
+        SELECT id_book, start_time, duration, %s AS year FROM page_stat_data
+        WHERE start_time > 0 AND (id_book, %s) NOT IN (SELECT id_book, %s FROM wpm_stat_data)
+    ]], year_sql, year_sql, year_sql)
+    local sig_res = query(conn, "SELECT COUNT(*) || ':' || TOTAL(id_book) || ':' || TOTAL(start_time) || ':' || TOTAL(duration) FROM (" .. unsaved .. ");")
+    local signature = tostring(sig_res[1][1]) .. ":" .. os.time{ year = 2026, month = 1, day = 1, hour = 0 }
+
+    local path = DataStorage:getSettingsDir() .. "/library_session_map_cache.lua"
+    local chunk = loadfile(path)
+    if chunk then
+        local ok, cache = pcall(chunk)
+        if ok and type(cache) == "table" and cache.signature == signature then return cache.rows, true end
+    end
+
+    -- A new session after 5 minutes without turning a page; less than a minute in a year is an accidental opening
+    local res, nb = query(conn, string.format([[
+        WITH marked AS (
+            SELECT id_book, year, start_time, duration,
+                   CASE WHEN start_time - LAG(start_time + duration)
+                       OVER (PARTITION BY id_book, year ORDER BY start_time) <= 300
+                   THEN 0 ELSE 1 END AS new_session
+            FROM (%s)
+        ),
+        numbered AS (
+            SELECT id_book, year, start_time, duration,
+                   SUM(new_session) OVER (PARTITION BY id_book, year ORDER BY start_time) AS session
+            FROM marked
+        ),
+        grouped AS (
+            SELECT id_book, MIN(start_time) AS start_time, SUM(duration) AS duration, year
+            FROM numbered GROUP BY id_book, year, session
+        )
+        SELECT id_book, start_time, duration, year
+        FROM (SELECT *, SUM(duration) OVER (PARTITION BY id_book, year) AS year_secs FROM grouped)
+        WHERE duration > 0 AND year_secs >= 60;
+    ]], unsaved))
+    local rows, lines = {}, {}
+    for i = 1, nb do
+        local row = { tonumber(res[1][i]), tonumber(res[2][i]), tonumber(res[3][i]), tonumber(res[4][i]) }
+        rows[i] = row
+        lines[i] = string.format("{%d,%d,%d,%d},", row[1], row[2], row[3], row[4])
+    end
+    local file = io.open(path, "w")
+    if file then
+        file:write(string.format("return { signature = %q, rows = {\n", signature), table.concat(lines, "\n"), "\n} }\n")
+        file:close()
+    end
+    return rows, false
+end
+
 local function loadData()
+    local started = os.clock()
+    local queried, from_cache
     local db_location = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
     local data = { sessions = {}, books = {}, book_list = {} }
     local ok, err = pcall(function()
@@ -253,67 +333,52 @@ local function loadData()
             return (columns[name] and name or "NULL") .. " AS " .. name
         end
         -- The same sessions as the Books Finished view of top_reading_sessions: a book without rows of
-        -- wpm_stat_data in a year takes that year from the page statistics of KOReader (a new session after 5
-        -- minutes without turning a page; no wpm, pages or font in those), and a book with less than a minute
-        -- in a year is an accidental opening
-        local stmt = conn:prepare(string.format([[
-            WITH saved AS (
-                SELECT id_book, start_time, duration, wpm, %s, %s, %s, %s, %s, %s, %s, %s,
-                       CAST(strftime('%%Y', start_time, 'unixepoch', 'localtime') AS INTEGER) AS year
-                FROM wpm_stat_data
-            ),
-            pages AS (
-                SELECT id_book, year, start_time, duration,
-                       SUM(new_session) OVER (PARTITION BY id_book, year ORDER BY start_time) AS session
-                FROM (
-                    SELECT id_book, year, start_time, duration,
-                           CASE WHEN start_time - LAG(start_time + duration)
-                               OVER (PARTITION BY id_book, year ORDER BY start_time) <= 300
-                           THEN 0 ELSE 1 END AS new_session
-                    FROM (
-                        SELECT id_book, start_time, duration,
-                               CAST(strftime('%%Y', start_time, 'unixepoch', 'localtime') AS INTEGER) AS year
-                        FROM page_stat_data WHERE start_time > 0
-                    )
-                    WHERE (id_book, year) NOT IN (SELECT id_book, year FROM saved)
-                )
-            ),
-            all_sessions AS (
-                SELECT *, 0 AS from_pages FROM saved
-                UNION ALL
-                SELECT id_book, MIN(start_time), SUM(duration), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                       NULL, year, 1
-                FROM pages
-                GROUP BY id_book, year, session
-            )
-            SELECT w.id_book, w.start_time, w.duration, w.wpm, w.ref_start, w.ref_end, w.ref_total, w.words,
-                   w.read_secs, w.font_name, w.legibility, w.pct_end, b.title, b.authors, w.from_pages
+        -- wpm_stat_data in a year takes that year from the page statistics of KOReader (no wpm, pages or font
+        -- in those), and a book with less than a minute in a year is an accidental opening
+        local year_sql = yearSQL()
+        local res, nb = query(conn, string.format([[
+            SELECT id_book, start_time, duration, wpm, ref_start, ref_end, ref_total, words, read_secs,
+                   font_name, legibility, pct_end
             FROM (
-                SELECT *, SUM(duration) OVER (PARTITION BY id_book, year) AS year_secs FROM all_sessions
-            ) w
-            LEFT JOIN book b ON b.id = w.id_book
-            WHERE  w.duration > 0 AND w.year_secs >= 60
-            ORDER  BY w.start_time;
+                SELECT *, SUM(duration) OVER (PARTITION BY id_book, year) AS year_secs
+                FROM (SELECT id_book, start_time, duration, wpm, %s, %s, %s, %s, %s, %s, %s, %s, %s AS year
+                      FROM wpm_stat_data)
+            )
+            WHERE duration > 0 AND year_secs >= 60;
         ]], col("ref_start"), col("ref_end"), col("ref_total"), col("words"), col("read_secs"),
-            col("font_name"), col("legibility"), col("pct_end")))
-        local res, nb = stmt:reset():resultset("i")
-        stmt:close()
-        if not res then nb = 0 end -- no rows: resultset() may return nothing
-        for i = 1, nb or 0 do
+            col("font_name"), col("legibility"), col("pct_end"), year_sql))
+        local rows = {}
+        for i = 1, nb do
+            local row = {}
+            for c = 1, 12 do row[c] = res[c][i] end
+            table.insert(rows, row)
+        end
+        local old
+        old = {}
+        if INCLUDE_PAGE_STATS then old, from_cache = pageSessions(conn, year_sql) end
+        for _, p in ipairs(old) do
+            table.insert(rows, { p[1], p[2], p[3], from_pages = true })
+        end
+        table.sort(rows, function(x, y) return tonumber(x[2]) < tonumber(y[2]) end)
+        local titles = {}
+        local books, nb_books = query(conn, "SELECT id, title, authors FROM book;")
+        for i = 1, nb_books do titles[tonumber(books[1][i])] = { books[2][i], books[3][i] } end
+        queried = os.clock()
+        for _, row in ipairs(rows) do
             local s = {
-                id_book    = tonumber(res[1][i]) or 0,
-                start_time = tonumber(res[2][i]) or 0,
-                duration   = tonumber(res[3][i]) or 0,
-                wpm        = tonumber(res[4][i]) or 0,
-                ref_start  = tonumber(res[5][i]),
-                ref_end    = tonumber(res[6][i]),
-                ref_total  = tonumber(res[7][i]),
-                words      = tonumber(res[8][i]),
-                read_secs  = tonumber(res[9][i]),
-                font_name  = res[10][i],
-                legibility = tonumber(res[11][i]),
-                pct_end    = tonumber(res[12][i]),
-                from_pages = tonumber(res[15][i]) == 1,
+                id_book    = tonumber(row[1]) or 0,
+                start_time = tonumber(row[2]) or 0,
+                duration   = tonumber(row[3]) or 0,
+                wpm        = tonumber(row[4]) or 0,
+                ref_start  = tonumber(row[5]),
+                ref_end    = tonumber(row[6]),
+                ref_total  = tonumber(row[7]),
+                words      = tonumber(row[8]),
+                read_secs  = tonumber(row[9]),
+                font_name  = row[10],
+                legibility = tonumber(row[11]),
+                pct_end    = tonumber(row[12]),
+                from_pages = row.from_pages == true,
             }
             -- Time of a session = the time really read (read_secs: pages counted as read), as in the session map of a
             -- book; the wall-clock time the plugin also saves (skipped pages and pauses included) stays in
@@ -329,8 +394,8 @@ local function loadData()
             end
             local book = data.books[s.id_book]
             if not book then
-                local title = res[13][i]
-                local authors = res[14][i]
+                local info = titles[s.id_book] or {}
+                local title, authors = info[1], info[2]
                 book = newAcc()
                 book.id = s.id_book
                 book.title = (title and tostring(title) ~= "") and tostring(title) or ("Book " .. s.id_book)
@@ -426,6 +491,8 @@ local function loadData()
             t, left = t + chunk, left - chunk
         end
     end
+    logger.info(string.format("LibrarySessionMap: query %.2f s, rest of loading %.2f s, %d sessions, old sessions %s",
+        queried - started, os.clock() - queried, #data.sessions, not INCLUDE_PAGE_STATS and "not included" or from_cache and "from cache" or "rebuilt"))
     return data
 end
 
@@ -1468,6 +1535,7 @@ LibraryHeader.paintTo = Common.paintHeader
 
 local BookCard = InputContainer:extend{
     book = nil,
+    on_vocabulary = nil, -- called on a tap inside the card
 }
 
 function BookCard:init()
@@ -1555,6 +1623,7 @@ function BookCard:getLines()
     if b.ref_sessions == 0 then
         table.insert(lines, "No reference pages saved for this book, so there is no session map.")
     end
+    table.insert(lines, "Tap this card for the words looked up in this book.")
     return lines
 end
 
@@ -1665,7 +1734,14 @@ function BookCard:onClose()
     UIManager:setDirty(nil, "ui")
     return true
 end
-BookCard.onTapClose = BookCard.onClose
+-- A tap inside the card: the words looked up in the book; outside it: just close
+function BookCard:onTapClose(_, ges)
+    local d, p = self.dimen, ges and ges.pos
+    local inside = p and p.x >= d.x and p.x < d.x + d.w and p.y >= d.y and p.y < d.y + d.h
+    self:onClose()
+    if inside and self.on_vocabulary then self.on_vocabulary() end
+    return true
+end
 BookCard.onSwipeClose = BookCard.onClose
 
 -- ===== Day card: one day as in the Today view of the reading-stats window, in a framed window =====
@@ -2203,9 +2279,6 @@ local nextIn = Common.nextIn
 
 local prevIn = Common.prevIn
 
--- Time the single tap on a book waits to know whether it is the first of a double tap
-local BOOK_DOUBLE_TAP_SECONDS = 0.4
-
 local LibrarySessionMap = InputContainer:extend{
     data = nil,
     pti = nil, -- the PageTextInfo plugin (to open the session map of a book)
@@ -2222,7 +2295,6 @@ function LibrarySessionMap:init()
             MultiSwipe = { GestureRange:new{ ges = "multiswipe", range = range } },
             TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = range } },
             Hold = { GestureRange:new{ ges = "hold", range = range } },
-            DoubleTap = { GestureRange:new{ ges = "double_tap", range = range } },
         }
     end
     if Device:hasKeys() then
@@ -2293,7 +2365,7 @@ function LibrarySessionMap:setView(mode)
 end
 
 function LibrarySessionMap:showBookDetails(b)
-    UIManager:show(BookCard:new{ book = b })
+    UIManager:show(BookCard:new{ book = b, on_vocabulary = function() self:showBookVocabulary(b) end })
 end
 
 -- Book under a tap or a long press in the books view (or nil)
@@ -2338,39 +2410,16 @@ function LibrarySessionMap:onTap(_, ges)
         end
         return true
     end
-    -- In the books view: on a book, its session map (over this one).
-    -- A double tap on a book shows its vocabulary instead, so the single tap waits a moment to know whether it is
-    -- the first of a double tap (this works with KOReader's own double tap on or off).
+    -- In the books view: on a book, its session map (over this one), at once
     local b = self:getBookAt(ges)
     if b then
-        local last = self._last_book_tap
-        if last and last.book == b and self._pending_book_tap then
-            self:cancelPendingBookTap()
-            self._last_book_tap = nil
-            self:showBookVocabulary(b)
-            return true
+        if b.ref_sessions > 0 and self.pti and self.pti.onShowSessionBookMapForBook then
+            self.pti:onShowSessionBookMapForBook(b.id, b.title, b.authors)
+        else
+            self:showBookDetails(b)
         end
-        self:cancelPendingBookTap()
-        self._last_book_tap = { book = b }
-        self._pending_book_tap = function()
-            self._pending_book_tap = nil
-            self._last_book_tap = nil
-            if b.ref_sessions > 0 and self.pti and self.pti.onShowSessionBookMapForBook then
-                self.pti:onShowSessionBookMapForBook(b.id, b.title, b.authors)
-            else
-                self:showBookDetails(b)
-            end
-        end
-        UIManager:scheduleIn(BOOK_DOUBLE_TAP_SECONDS, self._pending_book_tap)
     end
     return true
-end
-
-function LibrarySessionMap:cancelPendingBookTap()
-    if self._pending_book_tap then
-        UIManager:unschedule(self._pending_book_tap)
-        self._pending_book_tap = nil
-    end
 end
 
 -- The words looked up in a book (Vocabulary Builder), in a window over this one: book_vocabulary.lua
@@ -2382,16 +2431,6 @@ function LibrarySessionMap:showBookVocabulary(b)
         logger.warn("LibrarySessionMap: book vocabulary error:", err)
         UIManager:show(InfoMessage:new{ text = "Book vocabulary error:\n" .. tostring(err):sub(1, 400) })
     end
-end
-
--- KOReader sends a real double_tap gesture when its own double tap is on
-function LibrarySessionMap:onDoubleTap(_, ges)
-    local b = self:getBookAt(ges)
-    if not b then return true end
-    self:cancelPendingBookTap()
-    self._last_book_tap = nil
-    self:showBookVocabulary(b)
-    return true
 end
 
 function LibrarySessionMap:onHold(_, ges)
@@ -2462,7 +2501,6 @@ function LibrarySessionMap:onMultiSwipe()
 end
 
 function LibrarySessionMap:onClose()
-    self:cancelPendingBookTap()
     UIManager:close(self)
     UIManager:setDirty(nil, "full")
     return true
