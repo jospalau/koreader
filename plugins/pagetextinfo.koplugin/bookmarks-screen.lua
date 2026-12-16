@@ -38,6 +38,7 @@ local WHITE = Blitbuffer.COLOR_WHITE
 local TABS = {
     { id = "all",       text = _("All") },
     { id = "highlight", text = _("Highlights") },
+    { id = "quote",     text = _("Quotes") },
     { id = "note",      text = _("Notes") },
     { id = "bookmark",  text = _("Bookmarks") },
 }
@@ -93,10 +94,18 @@ local function dateGroup(datetime)
     return text
 end
 
--- Same rule as KOReader
+-- Keep native annotation types for the details browser; classify tabs separately.
 local function bookmarkType(annotation)
     if not annotation.drawer then return "bookmark" end
-    return annotation.note and "note" or "highlight"
+    return annotation.note and annotation.note ~= "" and "note" or "highlight"
+end
+
+local function tabType(item)
+    if item.type == "highlight" and not item.no_quote
+            and type(item.text) == "string" and item.text ~= "" then
+        return "quote"
+    end
+    return item.type
 end
 
 -- The colored strip on the left of a card
@@ -183,7 +192,7 @@ end
 function BookmarksScreen:loadItems()
     local bookmark = self.ui.bookmark
     local all, shown = {}, {}
-    local count = { all = 0, highlight = 0, note = 0, bookmark = 0 }
+    local count = { all = 0, highlight = 0, quote = 0, note = 0, bookmark = 0 }
     for i, annotation in ipairs(self.ui.annotation.annotations) do
         local item = util.tableDeepCopy(annotation)
         item.text_orig = item.text or ""
@@ -193,7 +202,8 @@ function BookmarksScreen:loadItems()
         item.datetime_updated = item.datetime_updated or item.datetime
         item.mandatory = bookmark:getBookmarkPageString(item.page)
         count.all = count.all + 1
-        count[item.type] = count[item.type] + 1
+        item.tab_type = tabType(item)
+        count[item.tab_type] = count[item.tab_type] + 1
         table.insert(all, item)
     end
     if not self.by_page then
@@ -205,7 +215,7 @@ function BookmarksScreen:loadItems()
     for i, item in ipairs(all) do
         item.idx = i -- position in the list, for the previous / next of the details window
         item.bookmark_idx = i
-        if self.filter == "all" or self.filter == item.type then
+        if self.filter == "all" or self.filter == item.tab_type then
             table.insert(shown, item)
             if here and not current_index and i >= here then current_index = #shown end
         end

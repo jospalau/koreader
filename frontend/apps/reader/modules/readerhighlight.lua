@@ -131,6 +131,15 @@ function ReaderHighlight:init()
                 end,
             }
         end,
+        ["02_highlight_no_quote"] = function(this)
+            return {
+                text = _("Highlight (no quote)"),
+                enabled = this.hold_pos ~= nil,
+                callback = function()
+                    this:showHighlightPrompt(nil, nil, true)
+                end,
+            }
+        end,
         ["03_copy"] = function(this)
             return {
                 text = C_("Text", "Copy"),
@@ -2350,7 +2359,7 @@ function ReaderHighlight:getHighlightChapter(pg_or_xp)
     return self.ui.toc:getTocTitleByPage(pg_or_xp)
 end
 
-function ReaderHighlight:saveHighlight(extend_to_sentence)
+function ReaderHighlight:saveHighlight(extend_to_sentence, no_quote)
     logger.dbg("save highlight")
     if self.hold_pos and not self.selected_text then
         self:highlightFromHoldPos()
@@ -2380,6 +2389,7 @@ function ReaderHighlight:saveHighlight(extend_to_sentence)
             color = self.selected_text.color or self.view.highlight.saved_color,
             note = self.selected_text.note,
             chapter = self:getHighlightChapter(pg_or_xp),
+            no_quote = no_quote and true or nil,
         }
         if self.ui.paging then
             item.page = self.selected_text.pos0.page
@@ -2636,7 +2646,7 @@ function ReaderHighlight:editCustomColor(color_name, color_string, touchmenu_ins
     edit_color_dialog:onShowKeyboard(true)
 end
 
-function ReaderHighlight:showHighlightPrompt(caller_callback, prompt)
+function ReaderHighlight:showHighlightPrompt(caller_callback, prompt, no_quote)
     if self.highlight_dialog then
         UIManager:close(self.highlight_dialog)
         self.highlight_dialog = nil
@@ -2648,9 +2658,9 @@ function ReaderHighlight:showHighlightPrompt(caller_callback, prompt)
 
     local do_highlight = function(select_color)
         if select_color then
-            self:showHighlightPrompt(caller_callback, "color")
+            self:showHighlightPrompt(caller_callback, "color", no_quote)
         else
-            local index = self:saveHighlight(true)
+            local index = self:saveHighlight(true, no_quote)
             self:clear()
             if caller_callback then
                 caller_callback(index)

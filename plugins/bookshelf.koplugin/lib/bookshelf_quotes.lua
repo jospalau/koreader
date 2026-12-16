@@ -101,6 +101,15 @@ local function truncateQuote(s)
     return cut .. "\xE2\x80\xA6"
 end
 
+-- Quotes exclude explicit no-quote highlights and highlights with notes.
+local function isQuote(a, legacy)
+    return type(a) == "table"
+        and (legacy or a.drawer)
+        and not a.no_quote
+        and (not a.note or a.note == "")
+        and type(a.text) == "string" and a.text ~= ""
+end
+
 -- Collect every highlight from ONE book's sidecar into `quotes`. Used by both
 -- the all-books daily walk and the per-book token (issue #174). Caller wraps in
 -- pcall; this also guards each file access.
@@ -165,7 +174,7 @@ local function _collectFromSidecar(fp, quotes, skip_colors, colours_seen)
                     for _j, a in ipairs(ann) do
                         -- `drawer` set = real highlight; bookmarks (no drawer)
                         -- carry auto-filler text we must not quote.
-                        if type(a) == "table" and a.drawer then
+                        if isQuote(a) then
                             local colour = type(a.color) == "string" and a.color or nil
                             if colour and colours_seen then colours_seen[colour] = true end
                             if not (colour and skip_colors and skip_colors[colour]) then
@@ -188,7 +197,7 @@ local function _collectFromSidecar(fp, quotes, skip_colors, colours_seen)
                             local list = hl[page]
                             if type(list) == "table" then
                                 for _j, h in ipairs(list) do
-                                    if type(h) == "table" then
+                                    if isQuote(h, true) then
                                         -- Legacy sidecars key highlights BY
                                         -- page, so the key is the number.
                                         add(h.text, tonumber(page) or page,
@@ -231,7 +240,7 @@ function Quotes.countHighlights(ds)
     local ok_a, ann = pcall(ds.readSetting, ds, "annotations")
     if ok_a and type(ann) == "table" and #ann > 0 then
         for _i, a in ipairs(ann) do
-            if type(a) == "table" and a.drawer and type(a.text) == "string" and a.text ~= "" then n = n + 1 end
+            if isQuote(a) then n = n + 1 end
         end
         return n
     end
@@ -240,7 +249,7 @@ function Quotes.countHighlights(ds)
         for _page, list in pairs(hl) do
             if type(list) == "table" then
                 for _i, h in ipairs(list) do
-                    if type(h) == "table" and type(h.text) == "string" and h.text ~= "" then n = n + 1 end
+                    if isQuote(h, true) then n = n + 1 end
                 end
             end
         end
@@ -251,10 +260,10 @@ end
 -- bookCount(fp, st, opened_at) -> the book's highlight count, or nil when it
 -- has never been counted and st.budget is spent. opened_at is its last
 -- opening (ReadHistory), when known: not opened since the count, it stands.
-local function bookCount(fp, st, opened_at)
+local function bookCount(fp, st, opened_at, force)
     local F = facts()
     local f = F and F.get(fp)
-    if f and f.hl ~= nil and f.hm and opened_at and opened_at <= f.hm then return f.hl end
+    if not force and f and f.hl ~= nil and f.hm and opened_at and opened_at <= f.hm then return f.hl end
     local DocSettings = require("docsettings")
     local sidecar
     if DocSettings.findSidecarFile then
@@ -273,7 +282,7 @@ local function bookCount(fp, st, opened_at)
         local ok_l, lfs = pcall(require, "libs/libkoreader-lfs")
         mt = ok_l and lfs and lfs.attributes(sidecar, "modification") or nil
     end
-    if mt and f and f.hl ~= nil and f.hm == mt then return f.hl end
+    if not force and mt and f and f.hl ~= nil and f.hm == mt then return f.hl end
     if st.budget then
         if st.budget <= 0 then return nil end
         st.budget = st.budget - 1
@@ -372,11 +381,13 @@ function Quotes.scanLibrary(fps, progress)
     local books, quotes = 0, 0
     for i, fp in ipairs(fps or {}) do
         if progress and progress(i, #fps) == false then break end
-        local n = bookCount(fp, st, nil) or 0
+        local n = bookCount(fp, st, nil, true) or 0
         if n > 0 then books = books + 1; quotes = quotes + n end
     end
     if st.dirty and F and F.flush then pcall(F.flush) end
     _cache = nil
+    _book_cache = nil
+    _nonce = _nonce + 1
     return books, quotes
 end
 
@@ -607,7 +618,7 @@ math.randomseed(os.time())
 -- would be meaningless. The no-highlights verdict (data = false) is NOT
 -- persisted: a user's first-ever highlight should show the same day, not
 -- after midnight.
-local DAILY_CACHE_KEY = "quote_of_day_daily_cache"
+local DAILY_CACHE_KEY = "quote_of_day_daily_cache_v2"
 
 -- The daily quote (cached). Returns { text, title, author, filepath, page,
 -- pos0, legacy } or nil when there are no highlights.
