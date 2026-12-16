@@ -13,7 +13,7 @@ Books
   author, last read (a finished book: the day started and the day finished), sessions, time and wpm. Tap on a book: its session map (session_book_map.lua,
   closing it comes back here) when it has sessions with reference pages, else a details card.
   Long press on a book: its details card (progress, sessions, time, pages, speed per session...).
-  Tap on the details card: the words looked up in the book (book_vocabulary.lua, needs that file in the plugin folder).
+  Double tap on a book or tap on the details card: the words looked up in the book (book_vocabulary.lua, needs that file in the plugin folder).
 
 Calendar
 - Six month calendars (the last six months), each day shaded by the time read that day (under 15 min,
@@ -438,6 +438,41 @@ local function loadData()
             end
             table.insert(data.sessions, s)
         end
+        -- Reread time: time spent on repeated page visits within each saved session.
+        -- Same definition and starting cutoff as sessions.sh. Optional: old databases
+        -- without page history must still open normally.
+        if columns.ref_pages then
+            local ok_reread, reread_err = pcall(function()
+                local rr, nr = query(conn, string.format([[
+                    WITH s AS (
+                        SELECT rid, id_book, start_time, duration FROM (
+                            SELECT rowid AS rid, id_book, start_time, duration,
+                                   SUM(duration) OVER (PARTITION BY id_book, %s) AS year_secs
+                            FROM wpm_stat_data
+                        ) WHERE duration > 0 AND year_secs >= 60
+                          AND start_time >= (SELECT MIN(start_time) FROM wpm_stat_data WHERE ref_pages IS NOT NULL)
+                    ), visits AS (
+                        SELECT s.id_book, s.rid, p.page, p.duration,
+                               ROW_NUMBER() OVER (PARTITION BY s.rid, p.page
+                                   ORDER BY p.start_time, p.rowid) AS visit_no
+                        FROM s JOIN page_stat_data p ON p.id_book = s.id_book
+                            AND p.start_time >= s.start_time
+                            AND p.start_time < s.start_time + s.duration
+                    )
+                    SELECT id_book,
+                           100.0 * SUM(CASE WHEN visit_no > 1 THEN duration ELSE 0 END)
+                               / NULLIF(SUM(duration), 0)
+                    FROM visits GROUP BY id_book;
+                ]], year_sql))
+                for i = 1, nr do
+                    local book = data.books[tonumber(rr[1][i])]
+                    if book then
+                        book.reread_time = tonumber(rr[2][i])
+                    end
+                end
+            end)
+            if not ok_reread then logger.warn("LibrarySessionMap: reread:", reread_err) end
+        end
         conn:close()
     end)
     if not ok then
@@ -512,7 +547,7 @@ function LibraryBooks:init()
     self.text_h = TextWidget.getTextHeight("0", self.face)
     self.small_h = TextWidget.getTextHeight("0", self.small_face)
     self.pad = Size.padding.large
-    self.row_h = self.text_h + self.small_h + 3 * Size.padding.default
+    self.row_h = self.text_h + 2 * self.small_h + 4 * Size.padding.default
     self.items = self.parent.data.book_list
     self.rows_per_screen = math.max(1, math.floor((self.height - self.text_h) / self.row_h))
     self.first = 1
@@ -582,6 +617,15 @@ function LibraryBooks:paintTo(bb, x, y)
         if b.wpm > 0 then table.insert(parts, string.format("%d wpm", b.wpm)) end
         paintText(bb, table.concat(parts, " · "), self.small_face, cx,
                   ry + self.text_h + Size.padding.default, W)
+        local metrics = {}
+        if b.sessions > 0 then
+            table.insert(metrics, "Avg. session " .. shortDuration(b.secs / b.sessions))
+        end
+        if b.reread_time ~= nil then
+            table.insert(metrics, string.format("%d%% reread time", math.floor(b.reread_time + 0.5)))
+        end
+        paintText(bb, table.concat(metrics, " · "), self.small_face, cx,
+                  ry + self.text_h + self.small_h + 2 * Size.padding.default, W)
         if i < last then
             Common.rect(bb, cx, ry + self.row_h - Size.padding.small, W, 1, Blitbuffer.COLOR_LIGHT_GRAY)
         end
@@ -2279,6 +2323,9 @@ local nextIn = Common.nextIn
 
 local prevIn = Common.prevIn
 
+-- Time the single tap on a book waits to know whether it is the first of a double tap
+local BOOK_DOUBLE_TAP_SECONDS = 0.4
+
 local LibrarySessionMap = InputContainer:extend{
     data = nil,
     pti = nil, -- the PageTextInfo plugin (to open the session map of a book)
@@ -2295,6 +2342,7 @@ function LibrarySessionMap:init()
             MultiSwipe = { GestureRange:new{ ges = "multiswipe", range = range } },
             TwoFingerSwipe = { GestureRange:new{ ges = "two_finger_swipe", range = range } },
             Hold = { GestureRange:new{ ges = "hold", range = range } },
+            DoubleTap = { GestureRange:new{ ges = "double_tap", range = range } },
         }
     end
     if Device:hasKeys() then
@@ -2410,16 +2458,39 @@ function LibrarySessionMap:onTap(_, ges)
         end
         return true
     end
-    -- In the books view: on a book, its session map (over this one), at once
+    -- In the books view: on a book, its session map (over this one).
+    -- A double tap on a book shows its vocabulary instead, so the single tap waits a moment to know whether it is
+    -- the first of a double tap (this works with KOReader's own double tap on or off).
     local b = self:getBookAt(ges)
     if b then
-        if b.ref_sessions > 0 and self.pti and self.pti.onShowSessionBookMapForBook then
-            self.pti:onShowSessionBookMapForBook(b.id, b.title, b.authors)
-        else
-            self:showBookDetails(b)
+        local last = self._last_book_tap
+        if last and last.book == b and self._pending_book_tap then
+            self:cancelPendingBookTap()
+            self._last_book_tap = nil
+            self:showBookVocabulary(b)
+            return true
         end
+        self:cancelPendingBookTap()
+        self._last_book_tap = { book = b }
+        self._pending_book_tap = function()
+            self._pending_book_tap = nil
+            self._last_book_tap = nil
+            if b.ref_sessions > 0 and self.pti and self.pti.onShowSessionBookMapForBook then
+                self.pti:onShowSessionBookMapForBook(b.id, b.title, b.authors)
+            else
+                self:showBookDetails(b)
+            end
+        end
+        UIManager:scheduleIn(BOOK_DOUBLE_TAP_SECONDS, self._pending_book_tap)
     end
     return true
+end
+
+function LibrarySessionMap:cancelPendingBookTap()
+    if self._pending_book_tap then
+        UIManager:unschedule(self._pending_book_tap)
+        self._pending_book_tap = nil
+    end
 end
 
 -- The words looked up in a book (Vocabulary Builder), in a window over this one: book_vocabulary.lua
@@ -2432,6 +2503,17 @@ function LibrarySessionMap:showBookVocabulary(b)
         UIManager:show(InfoMessage:new{ text = "Book vocabulary error:\n" .. tostring(err):sub(1, 400) })
     end
 end
+
+-- KOReader sends a real double_tap gesture when its own double tap is on
+function LibrarySessionMap:onDoubleTap(_, ges)
+    local b = self:getBookAt(ges)
+    if not b then return true end
+    self:cancelPendingBookTap()
+    self._last_book_tap = nil
+    self:showBookVocabulary(b)
+    return true
+end
+
 
 function LibrarySessionMap:onHold(_, ges)
     -- Long press on the calendar: the reading heatmap
@@ -2501,6 +2583,7 @@ function LibrarySessionMap:onMultiSwipe()
 end
 
 function LibrarySessionMap:onClose()
+    self:cancelPendingBookTap()
     UIManager:close(self)
     UIManager:setDirty(nil, "full")
     return true
