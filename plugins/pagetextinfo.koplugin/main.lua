@@ -1521,11 +1521,23 @@ end
 -- Time read today, in clock time (the same figure as the Today view of the reading stats): the saved sessions of
 -- wpm_stat_data clipped to today, plus the session in progress, which is not saved yet (from the start of the session, or
 -- from the end of the last saved row of this book inside it, until now).
-function PageTextInfo:getTodayClockSeconds()
+-- hours (optional): table with 0..23 that receives the seconds read in each hour of today
+function PageTextInfo:getTodayClockSeconds(hours)
     local now = os.time()
     local t = os.date("*t", now)
     local day_start = os.time{ year = t.year, month = t.month, day = t.day, hour = 0, min = 0, sec = 0 }
     local total = 0
+    local function addToHours(from, to)
+        if not hours then return end
+        from, to = math.max(from, day_start), math.min(to, now)
+        while from < to do
+            local h = math.floor((from - day_start) / 3600)
+            local stop = math.min(to, day_start + (h + 1) * 3600)
+            h = math.min(h, 23) -- the day of a time change has 25 hours
+            hours[h] = (hours[h] or 0) + stop - from
+            from = stop
+        end
+    end
     local ok_open, conn = pcall(SQ3.open, DataStorage:getSettingsDir() .. "/statistics.sqlite3", "ro")
     if not (ok_open and conn) then return 0 end
     pcall(function()
@@ -1535,6 +1547,17 @@ function PageTextInfo:getTodayClockSeconds()
                 THEN MIN(start_time + duration, %d) - MAX(start_time, %d) ELSE 0 END), 0)
             FROM wpm_stat_data WHERE start_time + duration >= %d;]],
             day_start, now, now, day_start, day_start)))) or 0
+        if hours then
+            local res = conn:exec(string.format(
+                "SELECT start_time, duration FROM wpm_stat_data WHERE start_time + duration >= %d AND start_time <= %d;",
+                day_start, now))
+            if res then
+                for i = 1, #res[1] do
+                    local from = tonumber(res[1][i])
+                    addToHours(from, from + tonumber(res[2][i]))
+                end
+            end
+        end
         local stats = self.ui and self.ui.statistics
         local topbar = self.view and self.view.topbar
         local live_start = (topbar and topbar.start_session_time) or (stats and tonumber(stats.start_current_period))
@@ -1549,6 +1572,7 @@ function PageTextInfo:getTodayClockSeconds()
             end
             if now - covered >= 5 then
                 total = total + math.max(0, now - math.max(covered, day_start))
+                addToHours(covered, now)
             end
         end
     end)
@@ -1637,17 +1661,16 @@ function PageTextInfo:showSessionOverlay(texts, strike_icon, with_today)
 end
 
 -- ===== Session banner: the message of the tap in the center =====
--- A strip anchored to the top of the screen, as wide as the screen and a fraction of its height (a banner), with the
--- clock, the time read today, the session time and the wpm side by side. White background and a line under it, so it
--- reads over any page. It takes no events (the page below keeps working) and goes away after the same time as the big
--- texts (hold + fade steps). Everything to tune is in this table.
+-- A panel at the top of the screen, as wide as the screen, drawn in pixels as the reading days panel: clock, time read
+-- today, session time and wpm, and under them today hour by hour (a column per hour, a square per 10 minutes). White
+-- background and a line under it. It takes no events (the page below keeps working) and goes away after the same time
+-- as the big texts (hold + fade steps).
 PageTextInfo.banner_cfg = {
-    height_ratio = 0.10,   -- height of the banner (ratio of the screen height); 0.10 = a tenth
-    font_size = 60,        -- biggest size (points); it is reduced until every text fits its column and the banner
-    min_font_size = 12,
-    col_ratio = 0.92,      -- max width of a text (ratio of its column)
-    height_fill = 0.62,    -- max height of a text (ratio of the banner height)
-    line = 2,              -- px of the line under the banner
+    line = 2,           -- px of the line under the banner (also used by the cover card)
+    font_size = 60,     -- text of the cover card: biggest size,
+    min_font_size = 12, -- smallest one
+    height_fill = 0.62, -- and how much of the height of its box it may take
+    rows = 6,           -- squares of a full hour in the graph
 }
 
 local SessionBanner = WidgetContainer:extend{
@@ -1655,13 +1678,6 @@ local SessionBanner = WidgetContainer:extend{
     toast = true, -- painted over everything and it does not take the events (the page below keeps working)
 }
 
--- Same face lookup as the big texts (font of the document, else the fallback font)
-SessionBanner.getFace = SessionOverlay.getFace
-
--- y at which to paint a TextWidget so that what is SEEN is centred in a height h, whatever the font. The widget's own
--- height comes from the ascender and descender the font declares, which differ a lot from one font to another, so
--- centring that box leaves the letters high or low. Here the real shape of a digit is centred (every text of the
--- banner and of the cover card has digits; descenders like p or y hang below, as in a normal line).
 local function centeredTextY(widget, h)
     local baseline = widget:getBaseline() -- also sets widget.face, so call it first
     local ok, y = pcall(function()
@@ -1674,62 +1690,85 @@ end
 
 function SessionBanner:init()
     local cfg = PageTextInfo.banner_cfg
-    local sw, sh = Screen:getWidth(), Screen:getHeight()
-    local bh = math.max(1, math.floor(sh * cfg.height_ratio))
-    local border = math.min(cfg.line, bh - 1)
-    local n = math.max(1, #self.texts)
-    local col_w = math.floor(sw / n)
-    local max_w = math.floor(col_w * cfg.col_ratio)
-    local max_h = math.floor((bh - border) * cfg.height_fill)
-    local color = PageTextInfo.overlayToColor(self.text_color or PageTextInfo.session_overlay_cfg.color)
-
-    -- one size for every text: the biggest at which all of them fit their column and the height of the banner
-    local size = cfg.font_size
-    while size > cfg.min_font_size do
-        local fits = true
-        for _i, text in ipairs(self.texts) do
-            local w = TextWidget:new{ text = text, face = self:getFace(size), fgcolor = color, padding = 0 }
-            local sz = w:getSize()
-            w:free()
-            if sz.w > max_w or sz.h > max_h then fits = false; break end
-        end
-        if fits then break end
-        size = size - 2
+    local plugin = self.plugin
+    local sw = Screen:getWidth()
+    local px = math.max(2, math.floor(Screen:scaleBySize(3) / 2 + 0.5)) -- dot of the small letters
+    local pad = Screen:scaleBySize(6)
+    local col_w = math.floor(sw / #self.cells)
+    -- one dot size for the big numbers: the biggest at which all of them fit their column
+    local big = px * 3
+    for _i, cell in ipairs(self.cells) do
+        while big > 1 and plugin:getPixelTextWidth(cell.value, big) > col_w - 2 * pad do big = big - 1 end
     end
-
-    self.widgets, self.positions = {}, {}
-    for i, text in ipairs(self.texts) do
-        -- max_width: at the smallest size a long text is cut with "…" instead of leaving its column
-        local w = TextWidget:new{ text = text, face = self:getFace(size), fgcolor = color, padding = 0, max_width = max_w }
-        local sz = w:getSize()
-        self.widgets[i] = w
-        self.positions[i] = {
-            x = (i - 1) * col_w + math.floor((col_w - sz.w) / 2),
-            y = centeredTextY(w, bh - border),
-        }
-    end
-    self.color = color
-    self.banner_h, self.border, self.n_cols, self.col_w = bh, border, n, col_w
-    self.dimen = Geom:new{ x = 0, y = 0, w = sw, h = bh }
+    local cell_h = math.max(3, px * 3) -- height of a square of the graph
+    local gap = math.max(1, math.floor(px / 2))
+    local m = { px = px, big = big, pad = pad, col_w = col_w, cell_h = cell_h, gap = gap }
+    m.label_y = pad
+    m.value_y = m.label_y + 7 * px + pad
+    m.graph_y = m.value_y + 7 * big + 2 * pad
+    m.axis_y = m.graph_y + cfg.rows * (cell_h + gap)
+    m.height = m.axis_y + cfg.line + 2 * gap + 7 * px + pad + cfg.line
+    self.m = m
+    self.dimen = Geom:new{ x = 0, y = 0, w = sw, h = m.height }
 end
 
 function SessionBanner:paintTo(bb, x, y)
+    local cfg, m, plugin = PageTextInfo.banner_cfg, self.m, self.plugin
+    local black, white = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
     local sw = Screen:getWidth()
-    bb:paintRect(0, 0, sw, self.banner_h, Blitbuffer.COLOR_WHITE)
-    bb:paintRect(0, self.banner_h - self.border, sw, self.border, Blitbuffer.COLOR_BLACK)
-    for i, w in ipairs(self.widgets) do
-        w:paintTo(bb, self.positions[i].x, self.positions[i].y)
+    bb:paintRect(0, 0, sw, m.height, white)
+    bb:paintRect(0, m.height - cfg.line, sw, cfg.line, black)
+
+    -- the four figures, a label over each one, separated by dotted lines
+    for i, cell in ipairs(self.cells) do
+        local left = (i - 1) * m.col_w
+        local function centered(text, dot, top)
+            plugin:paintPixelText(bb, left + math.floor((m.col_w - plugin:getPixelTextWidth(text, dot)) / 2), top,
+                text, dot)
+        end
+        centered(cell.label, m.px, m.label_y)
+        centered(cell.value, m.big, m.value_y)
+        if i > 1 then
+            for yy = m.label_y, m.value_y + 7 * m.big - m.px, 3 * m.px do
+                bb:paintRect(left, yy, m.px, m.px, black)
+            end
+        end
+    end
+
+    -- today hour by hour
+    local hour_w = math.floor((sw - 2 * m.pad) / 24)
+    local x0 = math.floor((sw - 24 * hour_w) / 2)
+    local square_w = hour_w - 2 * m.gap
+    local step = m.cell_h + m.gap
+    for h = 0, 23 do
+        local left = x0 + h * hour_w + m.gap
+        local minutes = (self.hours[h] or 0) / 60
+        if minutes >= 1 then
+            -- at least one square for an hour with something read
+            local n = math.max(1, math.min(cfg.rows, math.floor(minutes / 60 * cfg.rows + 0.5)))
+            for i = 1, n do
+                bb:paintRect(left, m.axis_y - i * step, square_w, m.cell_h, black)
+            end
+        end
+        if h % 6 == 0 or h == 23 then
+            local label = tostring(h)
+            local lx = left + math.floor((square_w - plugin:getPixelTextWidth(label, m.px)) / 2)
+            plugin:paintPixelText(bb, lx, m.axis_y + cfg.line + 2 * m.gap, label, m.px)
+        end
+    end
+    bb:paintRect(x0, m.axis_y, 24 * hour_w, cfg.line, black)
+    -- the hour now: a small arrow under the axis (its label gives way to it)
+    local cx = x0 + self.hour_now * hour_w + math.floor(hour_w / 2)
+    local top = m.axis_y + cfg.line + 2 * m.gap
+    if self.hour_now % 6 == 0 or self.hour_now == 23 then top = top + 7 * m.px end
+    for i = 0, 2 do
+        bb:paintRect(cx - i * m.px - math.floor(m.px / 2), top + i * m.px, (2 * i + 1) * m.px, m.px, black)
     end
 end
 
 function SessionBanner:handleEvent(event)
-    -- it takes no events (the page below keeps working), only frees its texts when it is closed
-    if event and event.handler == "onCloseWidget" then self:onCloseWidget() end
+    -- it takes no events (the page below keeps working)
     return false
-end
-
-function SessionBanner:onCloseWidget()
-    for _i, w in ipairs(self.widgets or {}) do w:free() end
 end
 
 function PageTextInfo:closeSessionBanner()
@@ -1741,7 +1780,7 @@ function PageTextInfo:closeSessionBanner()
     end
 end
 
--- Clock, time read today, session time and wpm in a banner at the top of the screen
+-- Clock, time read today, session time, wpm and today by hour, in a panel at the top of the screen
 function PageTextInfo:showSessionBanner()
     local cfg = PageTextInfo.session_overlay_cfg
     self:closeSessionOverlay()
@@ -1751,31 +1790,25 @@ function PageTextInfo:showSessionBanner()
     local stats = self.ui and self.ui.statistics
     local start = (topbar and topbar.start_session_time) or (stats and tonumber(stats.start_current_period))
     local secs = start and (os.time() - start) or 0
-    local texts = {
-        os.date("%H:%M"),
-        string.format("%s today", formatSessionTime(self:getTodayClockSeconds())),
-        formatSessionTime(secs),
-        string.format("%d wpm", self:getSessionWpm()),
-    }
-
-    -- font of the document, as in showSessionOverlay
-    local candidates = {}
-    if self.getFaceName then
-        local ok, name = pcall(self.getFaceName, self)
-        if ok and name then candidates[#candidates + 1] = name end
+    local function duration(seconds)
+        seconds = math.max(0, math.floor(seconds))
+        local h, min = math.floor(seconds / 3600), math.floor(seconds % 3600 / 60)
+        if h > 0 then return string.format("%dH %02dM", h, min) end
+        return string.format("%dM", min)
     end
-    pcall(function()
-        local family = self.ui.document._document:getFontFace()
-        if family then
-            candidates[#candidates + 1] = family:gsub("%s+", "") .. "-Regular"
-            candidates[#candidates + 1] = family
-        end
-    end)
+    local hours = {}
+    local today = self:getTodayClockSeconds(hours)
 
     local banner = SessionBanner:new{
-        font_candidates = candidates,
-        texts = texts,
-        text_color = self:getOverlayColor(),
+        plugin = self,
+        cells = {
+            { label = "NOW", value = os.date("%H:%M") },
+            { label = "TODAY", value = duration(today) },
+            { label = "SESSION", value = duration(secs) },
+            { label = "WPM", value = tostring(self:getSessionWpm()) },
+        },
+        hours = hours,
+        hour_now = tonumber(os.date("%H")),
         -- same reason as the big texts: UIManager:show() would switch the double tap off
         disable_double_tap = self:isDoubleTapDisabled(),
     }
@@ -1835,6 +1868,10 @@ PageTextInfo.pixel_font = {
     ["9"] = { ".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.." },
     ["+"] = { ".....", "..#..", "..#..", "#####", "..#..", "..#..", "....." },
     ["-"] = { ".....", ".....", ".....", "#####", ".....", ".....", "....." },
+    [":"] = { ".....", "..#..", "..#..", ".....", "..#..", "..#..", "....." },
+    P = { "####.", "#...#", "#...#", "####.", "#....", "#....", "#...." },
+    U = { "#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###." },
+    W = { "#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#" },
     A = { ".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#" },
     B = { "####.", "#...#", "#...#", "####.", "#...#", "#...#", "####." },
     D = { "####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####." },
