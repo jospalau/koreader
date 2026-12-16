@@ -4299,6 +4299,21 @@ local ReadingStatsTable = (function()
             space(gap),
         }
 
+        -- today's card (the last day read when there is nothing today), under the progress bar.
+        -- Left out on a screen too low for it
+        self._summary_hit = nil
+        if days[1] then
+            local card = Skin.card(days[1], fonts, width, false)
+            local card_h = card:getSize().h
+            local y = top[1]:getSize().h + gap + Screen:scaleBySize(16) + gap
+            if y + card_h + gap + numbers:getSize().h <= height then
+                top[#top + 1] = card
+                top[#top + 1] = space(gap)
+                top:resetLayout()
+                self._summary_hit = { y_min = y, y_max = y + card_h, date = days[1].date }
+            end
+        end
+
         local chart_title = text("PROGRESS BY READING DAY", 1.4, width)
         local chart_h = height - top:getSize().h - numbers:getSize().h
             - chart_title:getSize().h - small - 2 * gap
@@ -4385,7 +4400,7 @@ local ReadingStatsTable = (function()
             local author = d.book_author or ""
             subtitle = (author ~= "" and not author:find("[\128-\255]")) and author or "READING SUMMARY"
             body = self:buildSummaryPage(width, body_h)
-            hits = {}
+            hits = { self._summary_hit }
         else
             local shown = {}
             local first = (_current_page - 2) * per_page + 1
