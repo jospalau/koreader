@@ -3139,6 +3139,7 @@ local ReadingStatsTable = (function()
             end
             if day.first_page == nil then day.first_page = s.first_page end
             if s.last_page ~= nil then day.last_page = s.last_page end
+            if s.ref_total and s.ref_total > 0 then day.ref_total = s.ref_total end
             if s.progress ~= nil then day.progress = s.progress end
             if s.delta_progress ~= nil then
                 day.delta_progress = (day.delta_progress or 0) + s.delta_progress
@@ -3406,6 +3407,81 @@ local ReadingStatsTable = (function()
         return string.format("%.2f", (total_delta * 100) / (total_seconds / 3600))
     end
 
+    -- Optional pixel skin (the dashboard of the corner tap). Without fonts.pixel_font the table
+    -- draws native text, as always. All in one table: fewer upvalues in the functions that use it.
+    local Skin = {}
+    local PixelCell = Widget:extend{}
+    function PixelCell:getSize() return self.dimen end
+    function PixelCell:paintTo(bb, x, y)
+        self.dimen.x, self.dimen.y = x, y
+        local px, color = self.px, self.color
+        for i = 1, #self.glyphs do
+            for row, bits in ipairs(self.glyphs[i]) do
+                for col = 1, #bits do
+                    if bits:sub(col, col) == "#" then
+                        bb:paintRect(x + ((i - 1) * 6 + col - 1) * px, y + (row - 1) * px, px, px, color)
+                    end
+                end
+            end
+        end
+    end
+    local extraGlyphs = {
+        C = { ".####", "#....", "#....", "#....", "#....", "#....", ".####" },
+        K = { "#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#" },
+        V = { "#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.." },
+        X = { "#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#" },
+        Q = { ".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#" },
+        Z = { "#####", "....#", "...#.", "..#..", ".#...", "#....", "#####" },
+        ["."] = { ".....", ".....", ".....", ".....", ".....", "..#..", "..#.." },
+        ["%"] = { "##..#", "##.#.", "...#.", "..#..", ".#...", ".#.##", "#..##" },
+        [" "] = {},
+        ["?"] = { ".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#.." },
+        ["|"] = { "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.." },
+        [","] = { ".....", ".....", ".....", ".....", "..#..", "..#..", ".#..." },
+        ["("] = { "...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#." },
+        [")"] = { ".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#..." },
+        ["<"] = { "...#.", "..#..", ".#...", "#....", ".#...", "..#..", "...#." },
+        [">"] = { ".#...", "..#..", "...#.", "....#", "...#.", "..#..", ".#..." },
+    }
+
+    -- Side of one dot for a size in "points" (same on every screen density)
+    function Skin.dot(size)
+        return math.max(2, math.floor(Screen:scaleBySize(100) * size / 100 + 0.5))
+    end
+
+    -- A pixel text of at most max_w: smaller dots first (down to 2), then cut with "..".
+    -- nil when a character has no glyph (accents, other alphabets): use native text then
+    function Skin.pixel(fonts, value, size, max_w, color)
+        local text = tostring(value or ""):gsub("·", "|"):gsub("–", "-"):gsub("—", "-")
+            :gsub("«", "<<"):gsub("»", ">>"):gsub("‹", "<"):gsub("›", ">")
+        if text:find("[\128-\255]") then return nil end
+        text = text:upper()
+        local px = Skin.dot(size)
+        if max_w then
+            local min_px = math.min(px, 2)
+            while px > min_px and (#text * 6 - 1) * px > max_w do px = px - 1 end
+            if (#text * 6 - 1) * px > max_w then
+                text = text:sub(1, math.max(1, math.floor((max_w / px + 1) / 6) - 2)) .. ".."
+            end
+        end
+        local glyphs = {}
+        for i = 1, #text do
+            local c = text:sub(i, i)
+            glyphs[i] = fonts.pixel_font[c] or extraGlyphs[c] or extraGlyphs["?"]
+        end
+        return PixelCell:new{ glyphs = glyphs, px = px, color = color or Blitbuffer.COLOR_BLACK,
+            dimen = Geom:new{ w = math.max(1, #text * 6 - 1) * px, h = 7 * px } }
+    end
+
+    local function tableText(fonts, spec, width, large)
+        if fonts.pixel_font then
+            local widget = Skin.pixel(fonts, spec.text, large and 2.2 or 1.7, width)
+            if widget then return widget end
+            spec.max_width = width
+        end
+        return TextWidget:new(spec)
+    end
+
     local function fixedCol(widget, width)
         return LeftContainer:new{
             dimen = Geom:new{ w = width, h = widget:getSize().h },
@@ -3435,7 +3511,7 @@ local ReadingStatsTable = (function()
         headers = headers or { _("DATE"), _("TIME"), _("PAGES"), _("SPEED"), _("DELTA"), _("TOTAL"), _("RANGE") }
         local header_row = HorizontalGroup:new{ align = "center" }
         for i, header_text in ipairs(headers) do
-            local header_widget = TextWidget:new{ text = header_text, face = fonts.header, fgcolor = COLOR_MUTED }
+            local header_widget = tableText(fonts, { text = header_text, face = fonts.header, fgcolor = COLOR_MUTED }, layout.col_width)
             table.insert(header_row, fixedCol(header_widget, layout.col_width))
             if i < #headers then
                 table.insert(header_row, HorizontalSpan:new{ width = 2 * layout.column_gap })
@@ -3459,6 +3535,111 @@ local ReadingStatsTable = (function()
         }
     end
 
+    -- Pixel history: one card per day (or per session). The strip is the whole book, in black
+    -- the pages read that day, always on the same scale
+    local RetroTrack = Widget:extend{}
+    function RetroTrack:getSize() return self.dimen end
+    function RetroTrack:paintTo(bb, x, y)
+        local w, h = self.dimen.w, self.dimen.h
+        local ink = Blitbuffer.COLOR_BLACK
+        bb:paintRect(x, y, w, h, ink)
+        bb:paintRect(x + 2, y + 2, w - 4, h - 4, Blitbuffer.COLOR_WHITE)
+        if self.first and self.last then
+            local a = math.max(0, math.min(1, math.min(self.first, self.last)))
+            local b = math.max(0, math.min(1, math.max(self.first, self.last)))
+            local inner = w - 4
+            local width = math.max(4, math.ceil((b - a) * inner))
+            local left = math.min(math.floor(a * inner), inner - width)
+            bb:paintRect(x + 2 + left, y + 2, width, h - 4, ink)
+        end
+    end
+
+    -- A framed card of outer width w: black title bar, four numbers, position in the book
+    function Skin.card(item, fonts, w, is_session)
+        local border = Skin.dot(1.2)
+        local pad = Screen:scaleBySize(7)
+        local inner = w - 2 * border
+        local body_w = inner - 2 * pad
+        local function text(value, size, width, color)
+            return Skin.pixel(fonts, value, size, width, color)
+        end
+        local date
+        if is_session then
+            date = item.current and "NOW" or os.date("%H:%M", item.start_time)
+        else
+            date = item.date == os.date("%Y-%m-%d") and "TODAY" or formatDate(item.date)
+        end
+        local speed
+        if is_session then
+            speed = formatSpeed(item.pages, item.read_secs or item.duration)
+        else
+            speed = formatSpeed(item.speed_pages, item.speed_secs)
+        end
+        local half = math.floor(body_w / 2)
+        local left, right = text(date, 2.2, half, Blitbuffer.COLOR_WHITE),
+            text(formatDurationCompact(item.duration), 2.2, half, Blitbuffer.COLOR_WHITE)
+        local bar = FrameContainer:new{
+            background = Blitbuffer.COLOR_BLACK, bordersize = 0,
+            padding = 0, padding_left = pad, padding_right = pad,
+            padding_top = math.floor(pad * 0.7), padding_bottom = math.floor(pad * 0.7),
+            HorizontalGroup:new{ align = "center",
+                left, HorizontalSpan:new{ width = body_w - left:getSize().w - right:getSize().w }, right },
+        }
+        local metrics = HorizontalGroup:new{ align = "top" }
+        local col_w = math.floor(body_w / 4)
+        for _i, m in ipairs({ { "PAGES", formatPages(item.pages) }, { "PG/H", (speed:gsub("pg/h", "")) },
+                { "GAIN", formatProgressDelta(item.delta_progress) },
+                { "TOTAL", formatProgressTotal(item.progress) } }) do
+            metrics[#metrics + 1] = fixedCol(VerticalGroup:new{ align = "left",
+                text(m[1], 1.4, col_w - pad), VerticalSpan:new{ width = Screen:scaleBySize(6) },
+                text(m[2], 2.2, col_w - pad) }, col_w)
+        end
+        local first, last
+        if item.ref_total and item.ref_total > 0 and item.first_page and item.last_page then
+            first, last = item.first_page / item.ref_total, item.last_page / item.ref_total
+        end
+        local range = text("P. " .. formatRange(item.first_page, item.last_page, nil), 1.4, half)
+        local body = VerticalGroup:new{ align = "left",
+            metrics,
+            VerticalSpan:new{ width = pad },
+            RetroTrack:new{ first = first, last = last,
+                dimen = Geom:new{ w = body_w, h = Screen:scaleBySize(9) } },
+            VerticalSpan:new{ width = Screen:scaleBySize(3) },
+            CenterContainer:new{ dimen = Geom:new{ w = body_w, h = range:getSize().h }, range },
+        }
+        return FrameContainer:new{ bordersize = border, padding = 0,
+            VerticalGroup:new{ align = "left",
+                bar,
+                FrameContainer:new{ bordersize = 0, padding = pad, body },
+            },
+        }
+    end
+
+    -- Cards one under another, starting at y = 0; hits: the y range of each one
+    local function retroRows(items, fonts, width, is_session)
+        local rows, hits, y = VerticalGroup:new{ align = "left" }, {}, 0
+        local gap = Screen:scaleBySize(7)
+        for idx, item in ipairs(items) do
+            if idx > 1 then
+                rows[#rows + 1] = VerticalSpan:new{ width = gap }
+                y = y + gap
+            end
+            local card = Skin.card(item, fonts, width, is_session)
+            local h = card:getSize().h
+            rows[#rows + 1] = card
+            hits[#hits + 1] = { y_min = y, y_max = y + h, date = item.date }
+            y = y + h
+        end
+        return rows, hits
+    end
+
+    -- How many cards fit in a height
+    function Skin.cardsThatFit(item, fonts, width, height, is_session)
+        local gap = Screen:scaleBySize(7)
+        local h = Skin.card(item, fonts, width, is_session):getSize().h
+        return math.max(1, math.floor((height + gap) / (h + gap)))
+    end
+
     local function buildTableRows(stats_data, fonts, layout)
         local rows = VerticalGroup:new{ align = "left" }
         local today_iso = os.date("%Y-%m-%d")
@@ -3471,7 +3652,7 @@ local ReadingStatsTable = (function()
             local is_today = item.date == today_iso
             local value_face = (is_today and (fonts.cell_bold or fonts.cell)) or fonts.cell
             local function cell(text, face, color)
-                return fixedCol(TextWidget:new{ text = text, face = face, fgcolor = color or COLOR_TEXT }, layout.col_width)
+                return fixedCol(tableText(fonts, { text = text, face = face, fgcolor = color or COLOR_TEXT }, layout.col_width), layout.col_width)
             end
 
             local row = HorizontalGroup:new{
@@ -3508,7 +3689,7 @@ local ReadingStatsTable = (function()
         for idx, s in ipairs(sessions) do
             local face = s.current and (fonts.cell_bold or fonts.cell) or fonts.cell
             local function cell(text, color)
-                return fixedCol(TextWidget:new{ text = text, face = face, fgcolor = color or COLOR_TEXT }, layout.col_width)
+                return fixedCol(tableText(fonts, { text = text, face = face, fgcolor = color or COLOR_TEXT }, layout.col_width), layout.col_width)
             end
             local row = HorizontalGroup:new{
                 align = "center",
@@ -3528,6 +3709,70 @@ local ReadingStatsTable = (function()
             end
         end
         return rows
+    end
+
+    local function buildPaginationBar(fonts, layout, current_page, total_pages)
+        local bar_h  = Screen:scaleBySize(44)
+        local full_w = layout.full_width
+        local can_prev = current_page > 1
+        local can_next = current_page < total_pages
+        local zone_w = math.floor(full_w / 5)
+        local lbl_w  = full_w - zone_w * 4
+
+        local function makeZone(label, enabled, w)
+            return CenterContainer:new{
+                dimen = Geom:new{ w = w, h = bar_h },
+                tableText(fonts, {
+                    text = label,
+                    face = enabled and fonts.cell or fonts.header,
+                }, w),
+            }
+        end
+
+        local function makeSep()
+            return LineWidget:new{
+                dimen = Geom:new{ w = Size.line.thin, h = Screen:scaleBySize(24) },
+                background = Blitbuffer.COLOR_LIGHT_GRAY,
+            }
+        end
+
+        local page_lbl = tableText(fonts, {
+            text = string.format("%d / %d", current_page, total_pages),
+            face = fonts.cell,
+        }, lbl_w)
+        local lbl_zone = CenterContainer:new{
+            dimen = Geom:new{ w = lbl_w, h = bar_h },
+            page_lbl,
+        }
+
+        local bar = HorizontalGroup:new{ align = "center",
+            makeZone("«", can_prev, zone_w), makeSep(),
+            makeZone("‹", can_prev, zone_w), makeSep(),
+            lbl_zone, makeSep(),
+            makeZone("›", can_next, zone_w), makeSep(),
+            makeZone("»", can_next, zone_w),
+        }
+
+        local frame = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE,
+            bordersize = 0,
+            padding = 0,
+            bar,
+        }
+
+        local x0 = 0
+        local x1 = zone_w
+        local x2 = zone_w * 2
+        local x3 = zone_w * 2 + lbl_w
+        local x4 = x3 + zone_w
+
+        local hits = {
+            { enabled = can_prev, target = 1,                x_min = x0, x_max = x1 },
+            { enabled = can_prev, target = current_page - 1, x_min = x1, x_max = x2 },
+            { enabled = can_next, target = current_page + 1, x_min = x3, x_max = x4 },
+            { enabled = can_next, target = total_pages,      x_min = x4, x_max = full_w },
+        }
+        return frame, hits
     end
 
     -- The sessions of one day, in a window over the table (a tap on a day of the table opens it).
@@ -3556,7 +3801,60 @@ local ReadingStatsTable = (function()
         end
     end
 
+    -- Pixel skin: the sessions as cards, with pages when they do not fit
+    function DaySessions:buildPixel()
+        local sw, sh = Screen:getWidth(), Screen:getHeight()
+        local fonts = self.fonts
+        local border = Size.border.window
+        local pad = Screen:scaleBySize(8)
+        local layout = buildLayout(sw - 2 * Size.margin.default - 2 * border, pad, 0)
+        local width = layout.full_width - 2 * pad
+        local list = inOrder(self.sessions)
+        local n = #list
+        local dur = 0
+        for _i, s in ipairs(list) do dur = dur + (s.duration or 0) end
+        local header = FrameContainer:new{ bordersize = 0, padding = pad,
+            VerticalGroup:new{ align = "left",
+                Skin.pixel(fonts, formatDate(self.date), 3, width),
+                VerticalSpan:new{ width = Screen:scaleBySize(5) },
+                Skin.pixel(fonts, string.format("%d %s | %s", n, n == 1 and "SESSION" or "SESSIONS",
+                    formatDurationCompact(dur)), 1.7, width),
+            },
+        }
+        local bar_h = Screen:scaleBySize(44)
+        local avail = sh - 2 * Size.margin.default - 2 * border - header:getSize().h - bar_h - 2 * pad
+        local per_page = Skin.cardsThatFit(list[1], fonts, width, avail, true)
+        local total_pages = math.max(1, math.ceil(n / per_page))
+        self.page = math.max(1, math.min(self.page or 1, total_pages))
+        self.total_pages = total_pages
+        local shown = {}
+        for i = (self.page - 1) * per_page + 1, math.min(n, self.page * per_page) do shown[#shown + 1] = list[i] end
+        local content = VerticalGroup:new{ align = "left",
+            header,
+            FrameContainer:new{ bordersize = 0, padding = 0, padding_left = pad, padding_right = pad,
+                padding_bottom = pad, (retroRows(shown, fonts, width, true)) },
+        }
+        self.bar_hits, self.bar_frame = nil, nil
+        if total_pages > 1 then
+            self.bar_frame, self.bar_hits = buildPaginationBar(fonts, layout, self.page, total_pages)
+            content[#content + 1] = self.bar_frame
+        end
+        self.frame = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE, bordersize = border, padding = 0, content,
+        }
+        self[1] = CenterContainer:new{ dimen = Geom:new{ w = sw, h = sh }, self.frame }
+    end
+
+    function DaySessions:turnTo(page)
+        if page < 1 or page > (self.total_pages or 1) then return end
+        local old = self.frame.dimen
+        self.page = page
+        self:build()
+        UIManager:setDirty("all", "ui", old)
+    end
+
     function DaySessions:build()
+        if self.fonts.pixel_font then return self:buildPixel() end
         local sw, sh = Screen:getWidth(), Screen:getHeight()
         local border = Size.border.window
         local layout = buildLayout(sw - 2 * Size.margin.default - 2 * border, Size.padding.default, Screen:scaleBySize(4))
@@ -3583,12 +3881,12 @@ local ReadingStatsTable = (function()
                 padding_right = layout.padding_h,
                 VerticalGroup:new{
                     align = "left",
-                    TextWidget:new{
+                    tableText(fonts, {
                         text = string.format("%s · %d %s", formatDate(self.date), n, n == 1 and _("session") or _("sessions")),
                         face = fonts.title_main, fgcolor = COLOR_TEXT,
-                    },
+                    }, layout.full_width - 2 * layout.padding_h, true),
                     VerticalSpan:new{ height = Size.padding.tiny or 2 },
-                    TextWidget:new{ text = totals, face = fonts.title_author, fgcolor = COLOR_MUTED },
+                    tableText(fonts, { text = totals, face = fonts.title_author, fgcolor = COLOR_MUTED }, layout.full_width - 2 * layout.padding_h),
                 },
             },
             buildTableHeader(fonts, layout, headers),
@@ -3629,78 +3927,34 @@ local ReadingStatsTable = (function()
         return true
     end
 
-    function DaySessions:onTapClose()
+    function DaySessions:onTapClose(_, ges)
+        -- a tap on the page bar turns the page; anywhere else closes
+        local bar = self.bar_frame and self.bar_frame.dimen
+        if bar and ges and ges.pos and ges.pos.y >= bar.y and ges.pos.y < bar.y + bar.h
+                and ges.pos.x >= bar.x and ges.pos.x < bar.x + bar.w then
+            for _i, hit in ipairs(self.bar_hits) do
+                local x = ges.pos.x - bar.x
+                if hit.enabled and x >= hit.x_min and x <= hit.x_max then
+                    self:turnTo(hit.target)
+                    break
+                end
+            end
+            return true
+        end
         UIManager:close(self, "ui", self.frame.dimen or self.dimen)
         if self.close_callback then self.close_callback() end
         return true
     end
-    DaySessions.onSwipeClose = DaySessions.onTapClose
-    DaySessions.onAnyKeyPressed = DaySessions.onTapClose
-
-    local function buildPaginationBar(fonts, layout, current_page, total_pages)
-        local bar_h  = Screen:scaleBySize(44)
-        local full_w = layout.full_width
-        local can_prev = current_page > 1
-        local can_next = current_page < total_pages
-        local zone_w = math.floor(full_w / 5)
-        local lbl_w  = full_w - zone_w * 4
-
-        local function makeZone(label, enabled, w)
-            return CenterContainer:new{
-                dimen = Geom:new{ w = w, h = bar_h },
-                TextWidget:new{
-                    text = label,
-                    face = enabled and fonts.cell or fonts.header,
-                },
-            }
+    -- Left / right: turn the pages when there are several; any other swipe closes
+    function DaySessions:onSwipeClose(_, ges)
+        local d = ges and ges.direction
+        if (self.total_pages or 1) > 1 and (d == "west" or d == "east" or d == "north") then
+            self:turnTo(self.page + (d == "east" and -1 or 1))
+            return true
         end
-
-        local function makeSep()
-            return LineWidget:new{
-                dimen = Geom:new{ w = Size.line.thin, h = Screen:scaleBySize(24) },
-                background = Blitbuffer.COLOR_LIGHT_GRAY,
-            }
-        end
-
-        local page_lbl = TextWidget:new{
-            text = string.format("%d / %d", current_page, total_pages),
-            face = fonts.cell,
-        }
-        local lbl_zone = CenterContainer:new{
-            dimen = Geom:new{ w = lbl_w, h = bar_h },
-            page_lbl,
-        }
-
-        local bar = HorizontalGroup:new{ align = "center",
-            makeZone("«", can_prev, zone_w), makeSep(),
-            makeZone("‹", can_prev, zone_w), makeSep(),
-            lbl_zone, makeSep(),
-            makeZone("›", can_next, zone_w), makeSep(),
-            makeZone("»", can_next, zone_w),
-        }
-
-        local frame = FrameContainer:new{
-            background = Blitbuffer.COLOR_WHITE,
-            bordersize = 0,
-            padding = 0,
-            bar,
-        }
-
-        local x0 = 0
-        local x1 = zone_w
-        local x2 = zone_w * 2
-        local x3 = zone_w * 2 + lbl_w
-        local x4 = x3 + zone_w
-
-        local hits = {
-            { enabled = can_prev, target = 1,                x_min = x0, x_max = x1 },
-            { enabled = can_prev, target = current_page - 1, x_min = x1, x_max = x2 },
-            { enabled = can_next, target = current_page + 1, x_min = x3, x_max = x4 },
-            { enabled = can_next, target = total_pages,      x_min = x4, x_max = full_w },
-        }
-        return frame, hits
+        return self:onTapClose()
     end
-
+    function DaySessions:onAnyKeyPressed() return self:onTapClose() end
 
     local ReadingStatsTable = InputContainer:extend{
         modal = true,
@@ -3729,7 +3983,8 @@ local ReadingStatsTable = (function()
             summary = Font:getFace("NotoSans-Regular.ttf", 15),
         }
 
-        self.layout = buildLayout(screen_w, Size.padding.default, Screen:scaleBySize(4))
+        self.fonts.pixel_font = self.pixel_font
+        self.layout = buildLayout(screen_w, self.pixel_font and Screen:scaleBySize(10) or Size.padding.default, Screen:scaleBySize(4))
         self.dimen = Geom:new{ w = screen_w, h = screen_h }
         self.stats_plugin = self.ui and self.ui.statistics
         if self.start_page then _current_page = self.start_page end
@@ -3865,6 +4120,7 @@ local ReadingStatsTable = (function()
                 first.speed_secs = first.speed_secs + session_duration
                 if cur_first and (first.first_page == nil or new_day) then first.first_page = cur_first end
                 if cur_last then first.last_page = cur_last end
+                first.ref_total = target_total or first.ref_total
             end
             -- Progress now: TOTAL, and its gain added to ΔPROG of today
             local progress_now = session and session.progress
@@ -3892,6 +4148,7 @@ local ReadingStatsTable = (function()
                 pages = cur_pages,
                 first_page = cur_first,
                 last_page = cur_last,
+                ref_total = target_total,
                 progress = session and session.progress,
                 delta_progress = session and session.delta,
             })
@@ -3918,8 +4175,269 @@ local ReadingStatsTable = (function()
         }
     end
 
+    -- Book progress by reading day: grey what was already read, black what that day added
+    local ProgressChart = Widget:extend{}
+    function ProgressChart:getSize() return self.dimen end
+    function ProgressChart:paintTo(bb, x, y)
+        local w, h = self.dimen.w, self.dimen.h
+        local ink = Blitbuffer.COLOR_BLACK
+        local label_h = self.ticks[1]:getSize().h
+        local axis = self.ticks[3]:getSize().w + Screen:scaleBySize(6)
+        local top = y + math.ceil(label_h / 2)
+        local base = y + h - label_h - Screen:scaleBySize(5)
+        local plot_h = base - top
+        for i, mark in ipairs({ 0, 0.5, 1 }) do
+            local yy = base - math.floor(mark * plot_h)
+            self.ticks[i]:paintTo(bb, x, yy - math.floor(label_h / 2))
+            for xx = x + axis, x + w - 2, Screen:scaleBySize(5) do
+                bb:paintRect(xx, yy, 2, 1, ink)
+            end
+        end
+        bb:paintRect(x + axis, base, w - axis, 2, ink)
+        local slot = math.floor((w - axis) / self.slots)
+        local bw = math.max(3, math.floor(slot * 0.68))
+        for i, day in ipairs(self.days) do
+            local xx = x + axis + (i - 1) * slot + math.floor((slot - bw) / 2)
+            local now = math.floor(math.max(0, math.min(1, day.progress)) * plot_h + 0.5)
+            local before = math.floor(math.max(0, math.min(1, day.previous)) * plot_h + 0.5)
+            before = math.min(before, now)
+            if before > 0 then
+                bb:paintRect(xx, base - before, bw, before, Blitbuffer.COLOR_LIGHT_GRAY)
+            end
+            if now > before then bb:paintRect(xx, base - now, bw, now - before, ink) end
+            local label = day.label
+            if label:getSize().w <= slot then
+                label:paintTo(bb, xx + math.floor((bw - label:getSize().w) / 2), base + Screen:scaleBySize(4))
+            end
+        end
+    end
+
+    -- Twenty blocks: the whole book
+    local Blocks = Widget:extend{}
+    function Blocks:getSize() return self.dimen end
+    function Blocks:paintTo(bb, x, y)
+        local count, gap = 20, Screen:scaleBySize(3)
+        local bw = math.floor((self.dimen.w - (count - 1) * gap) / count)
+        local full = math.floor(math.max(0, math.min(1, self.progress)) * count + 0.001)
+        for i = 1, count do
+            local xx = x + (i - 1) * (bw + gap)
+            bb:paintRect(xx, y, bw, self.dimen.h, Blitbuffer.COLOR_BLACK)
+            if i > full then
+                bb:paintRect(xx + 2, y + 2, bw - 4, self.dimen.h - 4, Blitbuffer.COLOR_WHITE)
+            end
+        end
+    end
+
+    -- Page 1 of the pixel skin: the book at a glance. It fills exactly `height`; the graph
+    -- takes what the rest leaves free (and is left out when there is no room for it)
+    function ReadingStatsTable:buildSummaryPage(width, height)
+        local d, fonts = self._data, self.fonts
+        local days = d.daily_stats
+        local gap = Screen:scaleBySize(10)
+        local small = Screen:scaleBySize(4)
+        local function text(value, size, w, color)
+            return Skin.pixel(fonts, value, size, w, color)
+        end
+        local function space(h) return VerticalSpan:new{ width = h } end
+
+        local progress = tonumber(days[1] and days[1].progress) or 0
+        local speed = getOverallSpeed(d.session_stats)
+        local recent = getFilteredSessionStatsByDates(d.session_stats, days)
+        local pages_read = 0
+        for _i, row in ipairs(d.session_stats) do pages_read = pages_read + (row.pages or 0) end
+
+        local big = text(formatProgressTotal(progress), 5, math.floor(width * 0.62))
+        local side_w = width - big:getSize().w - gap
+        local now = VerticalGroup:new{ align = "right",
+            text("THIS SESSION", 1.4, side_w), space(small),
+            text(formatDurationCompact(d.session_duration), 2.8, side_w), space(small),
+            text(d.session_pages and (formatPages(d.session_pages) .. " PAGES") or "-", 1.7, side_w),
+        }
+        local hero = HorizontalGroup:new{ align = "center",
+            big, HorizontalSpan:new{ width = width - big:getSize().w - now:getSize().w }, now }
+
+        -- rows of three framed numbers
+        local function tiles(items, vpad)
+            local border = Skin.dot(1.2)
+            local tile_w = math.floor((width - 2 * small) / 3)
+            local content_w = tile_w - 2 * border - 2 * small
+            local row = HorizontalGroup:new{ align = "top" }
+            for i, item in ipairs(items) do
+                if i > 1 then row[#row + 1] = HorizontalSpan:new{ width = small } end
+                local value = text(item[2], 2.6, content_w)
+                local name = text(item[1], 1.4, content_w)
+                row[#row + 1] = FrameContainer:new{ bordersize = border, padding = small,
+                    padding_top = vpad, padding_bottom = vpad,
+                    VerticalGroup:new{ align = "left",
+                        fixedCol(name, content_w), space(Screen:scaleBySize(8)), fixedCol(value, content_w) } }
+            end
+            return row
+        end
+
+        local function numberRows(vpad)
+        return VerticalGroup:new{ align = "left",
+            tiles({ { "PAGES READ", formatPages(pages_read) }, { "PAGES / HOUR", speed and string.format("%.0f", speed) or "-" },
+                { "DAYS READ", tostring(d.days_read) } }, vpad), space(small),
+            tiles({ { "READING TIME", formatDurationCompact(d.actual_book_time) },
+                { "SESSION TIME", formatDurationCompact(sumWallDuration(days)) },
+                { "DAILY AVG", formatDurationCompact(getDailyAverageSeconds(days)) } }, vpad), space(small),
+            tiles({ { "AVG SESSION", formatAvgSessionLength(recent) }, { "MEDIAN", getMedianSessionLength(recent) },
+                { "LONGEST", getMaxSessionLength(recent) } }, vpad), space(small),
+            tiles({ { "PAGES / SESSION", getPagesPerSession(recent) },
+                { "PROGRESS / HOUR", (function()
+                    local v = getProgressEfficiency(days)
+                    return v == "-" and v or (v .. "%")
+                end)() },
+                { "LAST DAY GAIN", formatProgressDelta(days[1] and days[1].delta_progress) } }, vpad),
+        }
+        end
+        local numbers = numberRows(small)
+
+        local top = VerticalGroup:new{ align = "left",
+            hero, space(gap),
+            Blocks:new{ progress = progress, dimen = Geom:new{ w = width, h = Screen:scaleBySize(16) } },
+            space(gap),
+        }
+
+        local chart_title = text("PROGRESS BY READING DAY", 1.4, width)
+        local chart_h = height - top:getSize().h - numbers:getSize().h
+            - chart_title:getSize().h - small - 2 * gap
+        if chart_h >= Screen:scaleBySize(60) then
+            -- a graph of moderate height; on tall screens the room left over goes to the
+            -- framed numbers (more air inside) and to the space around the graph
+            local max_h = math.floor(self.screen_h * 0.22)
+            local around = 0
+            if chart_h > max_h then
+                local extra = chart_h - max_h
+                chart_h = max_h
+                local more = math.floor(extra * 0.6 / 8) -- 4 rows, top and bottom
+                numbers = numberRows(small + more)
+                around = math.floor((extra - 8 * more) / 2)
+                top[#top + 1] = space(around)
+            end
+            local slots = 14
+            local bars = {}
+            for i = math.min(#days, slots), 1, -1 do
+                local day, previous = days[i], days[i + 1]
+                if day.progress then
+                    bars[#bars + 1] = {
+                        progress = day.progress,
+                        previous = previous and previous.progress or (day.progress - (day.delta_progress or 0)),
+                        label = text(day.date:sub(-2), 1.4),
+                    }
+                end
+            end
+            top[#top + 1] = chart_title
+            top[#top + 1] = space(small)
+            top[#top + 1] = ProgressChart:new{ days = bars, slots = slots,
+                ticks = { text("0", 1.4), text("50", 1.4), text("100", 1.4) },
+                dimen = Geom:new{ w = width, h = chart_h } }
+            top[#top + 1] = space(2 * gap + around)
+        end
+        top[#top + 1] = numbers
+        -- top was measured above, before the last widgets were added: KOReader keeps that
+        -- size and the offsets of its children, so they have to be computed again
+        top:resetLayout()
+        return top
+    end
+
+    -- The pixel skin, in pages: 1 = summary, 2.. = the reading days as cards. The page bar
+    -- is always at the bottom of the screen, in the same place
+    function ReadingStatsTable:buildDashboard()
+        local d, fonts = self._data, self.fonts
+        local pad = self.layout.padding_h
+        local width = self.layout.full_width - 2 * pad
+        local list = inOrder(d.daily_stats)
+        self._built_oldest_first = _oldest_first
+
+        -- black band with the title (native text when it has accents: the pixel letters have none)
+        local function band(subtitle)
+            local white = Blitbuffer.COLOR_WHITE
+            local title = Skin.pixel(fonts, d.book_title, 2.6, width, white)
+            if not title then
+                title = TextWidget:new{ text = d.book_title, face = fonts.title_main, max_width = width,
+                    fgcolor = white }
+            end
+            return FrameContainer:new{ background = Blitbuffer.COLOR_BLACK, bordersize = 0,
+                padding = 0, padding_left = pad, padding_right = pad, padding_top = pad, padding_bottom = pad,
+                VerticalGroup:new{ align = "left",
+                    LeftContainer:new{ dimen = Geom:new{ w = width, h = title:getSize().h }, title },
+                    VerticalSpan:new{ width = Screen:scaleBySize(5) },
+                    (function()
+                        local hint = Skin.pixel(fonts, "CLASSIC >", 1.4, nil, white)
+                        local left = Skin.pixel(fonts, subtitle, 1.4, width - hint:getSize().w - pad, white)
+                        return HorizontalGroup:new{ align = "center", left,
+                            HorizontalSpan:new{ width = width - left:getSize().w - hint:getSize().w }, hint }
+                    end)(),
+                },
+            }
+        end
+
+        local bar_h = Screen:scaleBySize(44)
+        local band_h = band("A"):getSize().h
+        local body_h = self.screen_h - band_h - bar_h - 2 * pad - Size.line.medium
+        local per_page = list[1] and Skin.cardsThatFit(list[1], fonts, width, body_h, false) or 1
+        local total_pages = 1 + math.ceil(#list / per_page)
+        _current_page = math.max(1, math.min(_current_page, total_pages))
+
+        local subtitle, body, hits
+        if _current_page == 1 then
+            local author = d.book_author or ""
+            subtitle = (author ~= "" and not author:find("[\128-\255]")) and author or "READING SUMMARY"
+            body = self:buildSummaryPage(width, body_h)
+            hits = {}
+        else
+            local shown = {}
+            local first = (_current_page - 2) * per_page + 1
+            for i = first, math.min(#list, first + per_page - 1) do shown[#shown + 1] = list[i] end
+            subtitle = string.format("DAILY LOG | %s | TAP A DAY", _oldest_first and "OLDEST FIRST" or "NEWEST FIRST")
+            body, hits = retroRows(shown, fonts, width, false)
+        end
+
+        local header = band(subtitle)
+        -- top right corner of the band: to the original table (see SessionBookMap:onTap)
+        self._switch_hit = { x_min = math.floor(self.screen_w * 0.75), y_max = header:getSize().h }
+        local rows_top = header:getSize().h + pad
+        self._row_hits = {}
+        for _i, hit in ipairs(hits) do
+            table.insert(self._row_hits, { y_min = rows_top + hit.y_min, y_max = rows_top + hit.y_max, date = hit.date })
+        end
+
+        local content = VerticalGroup:new{ align = "left",
+            header,
+            FrameContainer:new{ bordersize = 0, padding = 0, padding_left = pad, padding_right = pad,
+                padding_top = pad,
+                LeftContainer:new{ dimen = Geom:new{ w = width, h = body:getSize().h }, body } },
+        }
+        local used = header:getSize().h + pad + body:getSize().h
+        local free = self.screen_h - used - bar_h - Size.line.medium
+        if free > 0 then content[#content + 1] = VerticalSpan:new{ width = free } end
+        self._pagination_bar_y = used + math.max(0, free)
+        local bar, bar_hits = buildPaginationBar(fonts, self.layout, _current_page, total_pages)
+        content[#content + 1] = bar
+        content[#content + 1] = LineWidget:new{
+            dimen = Geom:new{ w = self.layout.full_width, h = Size.line.medium },
+            background = Blitbuffer.COLOR_BLACK,
+        }
+        self._pagination_hits = total_pages > 1 and bar_hits or nil
+        self._popup_bottom_y = self._pagination_bar_y + bar:getSize().h + Size.line.medium
+        self._chart_hit, self._xh_hit = nil, nil
+
+        self.popup_frame = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE, bordersize = 0, radius = 0, padding = 0,
+            width = self.screen_w, content,
+        }
+        self[1] = self.popup_frame
+    end
+
+    -- Page to go to when the order changes: the first one with days
+    function ReadingStatsTable:firstPage()
+        return (self.pixel_font and _current_page > 1) and 2 or 1
+    end
+
     function ReadingStatsTable:buildContent()
         if not self._data then self:loadData() end
+        if self.fonts.pixel_font then return self:buildDashboard() end
         local t = debugTimer()
         local d = self._data
         local session_stats = d.session_stats
@@ -3961,8 +4479,8 @@ local ReadingStatsTable = (function()
                 dimen = Geom:new{ w = width, h = 0 },
                 VerticalGroup:new{
                     align = "left",
-                    TextWidget:new{ text = label, face = fonts.stat_label, fgcolor = COLOR_MUTED },
-                    TextWidget:new{ text = value, face = fonts.stat_value, fgcolor = COLOR_TEXT },
+                    tableText(fonts, { text = label, face = fonts.stat_label, fgcolor = COLOR_MUTED }, width),
+                    tableText(fonts, { text = value, face = fonts.stat_value, fgcolor = COLOR_TEXT }, width, true),
                 },
             }
         end
@@ -4048,23 +4566,24 @@ local ReadingStatsTable = (function()
         local session_text = formatSeconds(session_duration)
         if d.session_pages then session_text = session_text .. "  ·  " .. formatPages(d.session_pages) .. "pg" end
         local session_widget = HorizontalGroup:new{
-            TextWidget:new{ text = _("This session") .. "  ", face = fonts.session, fgcolor = COLOR_MUTED },
-            TextWidget:new{ text = session_text, face = fonts.session_bold, fgcolor = COLOR_TEXT },
+            align = "center",
+            tableText(fonts, { text = _("This session") .. "  ", face = fonts.session, fgcolor = COLOR_MUTED }, math.floor(inner_w * 0.4)),
+            tableText(fonts, { text = session_text, face = fonts.session_bold, fgcolor = COLOR_TEXT }, math.floor(inner_w * 0.6), true),
         }
 
-        local note_widget = TextWidget:new{
+        local note_widget = tableText(fonts, {
             text = _("PAGES and SPEED count stable pages"),
             face = fonts.stat_label, fgcolor = COLOR_MUTED,
-        }
+        }, inner_w)
 
-        local summary_widget = TextWidget:new{
+        local summary_widget = tableText(fonts, {
             text = string.format("%s: %s · %s %s · %s %s",
                 _("Summary"),
                 formatDurationCompact(all_time),
                 formatProgressTotal((all_stats[1] and all_stats[1].progress) or 0), _("total"),
                 formatProgressDelta((all_stats[1] and all_stats[1].delta_progress) or 0), _("gain")),
             face = fonts.summary, fgcolor = COLOR_MUTED,
-        }
+        }, inner_w)
 
         local summary_block = VerticalGroup:new{
             align = "left",
@@ -4231,7 +4750,7 @@ local ReadingStatsTable = (function()
     -- Newest first <-> oldest first; the table is built again from its first page
     function ReadingStatsTable:toggleOrder()
         _oldest_first = not _oldest_first
-        self:goToPage(1)
+        self:goToPage(self:firstPage())
     end
 
     -- true when the order was changed (in the window of a day) after the table was built
@@ -4250,7 +4769,7 @@ local ReadingStatsTable = (function()
             local day = self:getDayAt(ty)
             if day then
                 self:showDaySessions(day, function()
-                    if self:orderChanged() then self:goToPage(1) end
+                    if self:orderChanged() then self:goToPage(self:firstPage()) end
                 end)
                 return true
             end
@@ -4290,7 +4809,7 @@ end)()
 function SessionBookMap:showTable(target_page)
     if not self.history_table then
         -- Always start on the first page of the table (it remembers the last page used otherwise)
-        local ok2, tbl = xpcall(function() return ReadingStatsTable:new{ ui = self.ui, start_page = 1, session = self.session,
+        local ok2, tbl = xpcall(function() return ReadingStatsTable:new{ ui = self.ui, start_page = 1, session = self.session, pixel_font = self.pixel_font,
                                                       on_xheight = function() self:showXHeight() end } end,
             debug and debug.traceback or tostring)
         if not ok2 or not tbl then
@@ -4308,6 +4827,24 @@ function SessionBookMap:showTable(target_page)
     self[1] = self.history_table.popup_frame
     -- "all": what is below is repainted too (the page changes the height of the table)
     UIManager:setDirty("all", "ui", self.dimen)
+    return true
+end
+
+-- Top right corner of the table, when the map was opened with the pixel dashboard: dashboard <-> original
+-- table. false when the tap is somewhere else
+function SessionBookMap:switchTableSkin(x, y)
+    local t = self.history_table
+    if not (self.pixel_skin and t) then return false end
+    local zone
+    if self.pixel_font then
+        zone = t._switch_hit
+    else
+        zone = { x_min = math.floor(Screen:getWidth() * 0.75), y_max = Screen:scaleBySize(60) }
+    end
+    if not (zone and x >= zone.x_min and y < zone.y_max) then return false end
+    if self.pixel_font then self.pixel_font = nil else self.pixel_font = self.pixel_skin end
+    self.history_table = nil -- built again with the other look, from its first page
+    self:showTable()
     return true
 end
 
@@ -5177,6 +5714,7 @@ end
 
 function SessionBookMap:onTap(_, ges)
     if self.view_mode == "table" then
+        if self:switchTableSkin(ges.pos.x, ges.pos.y) then return true end
         local target = self:getTablePageAt(ges.pos.x, ges.pos.y)
         if target then
             self:showTable(target)
@@ -5194,7 +5732,7 @@ function SessionBookMap:onTap(_, ges)
             tbl:showDaySessions(day, function()
                 -- order changed in the window: the table follows it, from its first page
                 if tbl:orderChanged() then
-                    tbl:goToPage(1)
+                    tbl:goToPage(tbl:firstPage())
                     self:showTable()
                 end
             end)
@@ -5561,6 +6099,8 @@ function SessionBookMap.show(ui, opts)
         cached_toc = cached_toc,
         session = session,
         initial_view = opts.view,
+        pixel_font = opts.pixel_font,
+        pixel_skin = opts.pixel_font, -- kept while the original table is shown, to come back
     }
     t("first screen built")
     if DEBUG_TIMES then map._show_start = UITime.now() end
@@ -5583,7 +6123,7 @@ end
 -- with the two fingers swipe down.
 return function(PageTextInfo)
     -- view: optional view to open on (nil = the table)
-    function PageTextInfo:onShowSessionBookMap(view)
+    function PageTextInfo:onShowSessionBookMap(view, pixelated)
         if not (self.ui and self.ui.document) then return false end
         local t = debugTimer()
         local session_wpm
@@ -5593,7 +6133,8 @@ return function(PageTextInfo)
         end
         t("getSessionWpm (before the map)")
         local ok, err = xpcall(function()
-            SessionBookMap.show(self.ui, { session_wpm = session_wpm, view = view })
+            SessionBookMap.show(self.ui, { session_wpm = session_wpm, view = view,
+                pixel_font = pixelated and self.pixel_font or nil })
         end, debug and debug.traceback or tostring)
         t("onShowSessionBookMap total (until shown, before the paint)")
         if not ok then

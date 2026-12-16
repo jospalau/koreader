@@ -2278,7 +2278,7 @@ function PageTextInfo:onBottomTap(side, ges)
         -- the corner is split in two: left half the session map, right half the reading of the last days
         local half = Screen:getWidth() * PageTextInfo.bottom_tap_zone.ratio_w / 2
         if ges and ges.pos and ges.pos.x >= half and self:showReadingDaysPanel() then return true end
-        self:onShowSessionBookMap()
+        self:onShowSessionBookMap(nil, true)
         return true
     end
     -- side == "right": the corner is split in two: right half (next to the corner) the top reading sessions, left half
