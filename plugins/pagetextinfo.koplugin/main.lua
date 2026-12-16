@@ -1780,6 +1780,9 @@ end
 
 function PageTextInfo:closeSessionBanner()
     self.session_banner_token = (self.session_banner_token or 0) + 1 -- cancels the pending close
+    local days_panel = self.session_banner_days_panel
+    self.session_banner_days_panel = nil
+    if days_panel then UIManager:close(days_panel) end
     local banner = self.session_banner
     self.session_banner = nil
     if banner then
@@ -1822,6 +1825,9 @@ function PageTextInfo:showSessionBanner()
     self.session_banner = banner
     local token = self.session_banner_token
     UIManager:show(banner, PageTextInfo.session_overlay_kindle and "partial" or "ui", banner.dimen)
+
+    -- Show both lower reading panels for the lifetime of the banner.
+    self:showReadingDaysPanel(true, banner.dimen.h)
 
     -- gone after the same time as the big texts: seconds fully visible + the fade steps
     local fade_colors = self:getOverlayFadeColors(self:getOverlayColor())
@@ -2118,7 +2124,7 @@ end
 -- read that day). A tap on the panel shows / hides the graph of the year on its right (see paintYearGraph); a tap
 -- on the graph goes to the year before (after the oldest one, back to this year); a tap anywhere else or a swipe
 -- closes everything
-function PageTextInfo:showReadingDaysPanel()
+function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
     local topbar = self.view and self.view.topbar
     local goal = topbar and tonumber(topbar.daily_time_goal)
     if not (goal and topbar.paintNumberBadge) then return false end
@@ -2127,7 +2133,7 @@ function PageTextInfo:showReadingDaysPanel()
     local pad = Screen:scaleBySize(3)
     local step = m.side + m.gap
     local bottom = Screen:getHeight() - Screen:scaleBySize((topbar.BOTTOM_LINE_UP or 6) + 4) - m.side
-    local count = math.min(15, math.floor((bottom - 2 * pad + m.gap) / step))
+    local count = math.min(15, math.floor((bottom - (top_limit or 0) - 2 * pad + m.gap) / step))
     if count < 1 then return false end
 
     local days, width = {}, m.side
@@ -2246,11 +2252,18 @@ function PageTextInfo:showReadingDaysPanel()
     end
     local shown = area
     -- menu "Open the year graph with the days panel", on by default
-    if self.settings:nilOrTrue("year_graph_always") then
+    if temporary or self.settings:nilOrTrue("year_graph_always") then
         years = plugin:getReadingYears()
         loadYear()
         panel.show_graph = true
         shown = Geom:new{ x = 0, y = area.y, w = Screen:getWidth(), h = area.h } -- panel and graph
+    end
+    if temporary then
+        -- Like SessionBanner, let gestures reach the reader underneath.
+        panel.ges_events = {}
+        function panel:onTapClose() return false end
+        function panel:onSwipeClose() return false end
+        self.session_banner_days_panel = panel
     end
     UIManager:show(panel, "ui", shown)
     return true
