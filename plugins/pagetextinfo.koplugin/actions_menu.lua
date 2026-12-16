@@ -968,12 +968,14 @@ return function(PageTextInfo)
     function PageTextInfo:showRsyncSettings()
         local MultiInputDialog = require("ui/widget/multiinputdialog")
         local server = G_reader_settings:readSetting("rsync_server") or "192.168.50.252"
+        local ip = getDeviceIP()
+        local prefix = ip and ip:match("^(%d+%.%d+%.%d+%.)%d+$")
         local port = G_reader_settings:readSetting("rsync_port") or "873"
         local dialog
         dialog = MultiInputDialog:new{
             title = _("Rsync server"),
             fields = {
-                { description = _("Server"), text = tostring(server), hint = "192.168.50.252" },
+                { description = _("Server"), text = prefix or tostring(server), hint = "192.168.50.252" },
                 { description = _("Port"), text = tostring(port), hint = "873", input_type = "number" },
             },
             buttons = {
@@ -995,6 +997,11 @@ return function(PageTextInfo)
                             local new_port = util.trim(fields[2] or "")
                             -- same defaults as readerrsync.lua
                             if new_server == "" then new_server = "192.168.50.252" end
+                            -- Do not save an unfinished IPv4 prefix.
+                            if new_server:match("^%d+%.%d+%.%d+%.$") then
+                                UIManager:show(require("ui/widget/infomessage"):new{ text = _("Complete the server IP address") })
+                                return
+                            end
                             local port_num = tonumber(new_port)
                             if not port_num or port_num < 1 or port_num > 65535 then
                                 new_port = "873"
