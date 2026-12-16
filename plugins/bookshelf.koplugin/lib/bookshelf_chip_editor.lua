@@ -2973,6 +2973,7 @@ local function _faceLabels()
         -- "Reading", as the book's long-press menu says it.
         reading   = _("Reading"),
         finished  = _("Finished"),
+        -- [change]
         tbr       = _("TBR"),
         mbr       = _("MBR"),
         on_hold   = _("On hold"),
@@ -3188,6 +3189,7 @@ function Editor:_openFaceOut(draft, on_change)
             -- the order the book's long-press menu sets them.
             { type = "heading", text = _("Reading status") },
             { type = "chips", items = { toggle("unread"), toggle("reading"),
+                -- [change]
                 toggle("on_hold"), toggle("finished"), toggle("tbr"), toggle("mbr") } },
             -- The series reasons together: the same question asked of a
             -- series started and one not.
@@ -4278,6 +4280,7 @@ local function _dirLabels(key)
     if key == "rating" then return _("Lowest first"), _("Highest first") end
     if key == "size" then return _("Smallest first"), _("Largest first") end
     if key == "page_count" or key == "time_left" then return _("Shortest first"), _("Longest first") end
+    -- [change]
     if key == "book_count" or key == "words" or key == "grrating" or key == "grvotes"
         then return _("Fewest first"), _("Most first") end
     if key == "complexity" then return _("Lightest first"), _("Densest first") end
@@ -4409,6 +4412,7 @@ function Editor:_openSort(draft, on_change, on_arranged, on_back, arrange)
         if is_group and sel == 1 then
             add({ type = "heading", text = _("Order the groups by") })
             local keys = { "series_name", "author_surname", "book_count",
+                           -- [change]
                            "last_opened", "date_added", "added_or_opened", "pub_date", "modified_date", "words", "grrating", "grvotes", "complexity" }
             if kind == "decades" then table.insert(keys, 1, "published") end
             add(chips(keys))
@@ -4446,6 +4450,7 @@ function Editor:_openSort(draft, on_change, on_arranged, on_back, arrange)
                 add(c)
             end
             add({ type = "heading", text = _("Book") })
+            -- [change]
             add(chips({ "title", "author_name", "author_surname", "filename", "published", "modified_date" }))
             add({ type = "heading", text = _("Series") })
             add(chips({ "series_name", "series_index", "series_combined", "series_or_title" }))
@@ -4456,6 +4461,7 @@ function Editor:_openSort(draft, on_change, on_arranged, on_back, arrange)
             add(chips({ "read_status", "read_status_active", "favorites_first" }))
             add({ type = "heading", text = _("Size") })
             add(chips({ "page_count", "size", "book_count" }))
+            -- [change]
             add({ type = "heading", text = _("Calibre") })
             add(chips({ "pub_date", "words", "grrating", "grvotes", "complexity" }))
         end

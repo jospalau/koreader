@@ -161,6 +161,7 @@ local function _flushPos()
     _pos.flush()
     if _written(_pos.path()) then _pos_written = now end
 end
+-- [change]
 -- Device-local layout. How many rows and columns fit, and how many rows the top
 -- panel has taken, depend on THIS screen: a phone and an e-reader want different
 -- numbers. In the main file they travelled with a synced settings.lua and put
@@ -183,6 +184,7 @@ local _main_pending = false
 -- out (in memory; it goes with the next main write), or clearing the key
 -- would read the old place back from there.
 local function _dropOldPlace(s, key)
+    -- [change]
     if (POSITION_KEYS[key] or LOCAL_KEYS[key]) and s:readSetting(key) ~= nil then
         s:delSetting(key)
         _main_pending = true
@@ -192,6 +194,7 @@ end
 -- Where each key lives depends on its name alone, so it is worked out once
 -- per key: every read asks (some 1,200-1,500 a page turn on the rig with a
 -- PW5's settings), and the name test made a new string each time.
+-- [change]
 local SUB_STORES = { pos = pos, loc = loc, od = od, mm = mm, hc = hc, opds = opds }
 local _route = {}       -- key -> a SUB_STORES name, or false (the main file)
 local function subStoreFor(key)
@@ -199,6 +202,7 @@ local function subStoreFor(key)
     local r = _route[key]
     if r == nil then
         if POSITION_KEYS[key] then r = "pos"
+        -- [change]
         elseif LOCAL_KEYS[key] then r = "loc"
         elseif key == "ornament_decks" then r = "od"
         elseif key:sub(1, 12) == "micromodule_" then r = "mm"
@@ -359,6 +363,7 @@ function Store.read(key, default)
         local s = _open()
         local v = sub.read(key)
         -- The place as an earlier version kept it, until first saved here.
+        -- [change]
         if v == nil and (POSITION_KEYS[key] or LOCAL_KEYS[key]) then v = s:readSetting(key) end
         if v == nil then return default end
         return v
@@ -489,6 +494,7 @@ function Store.flush()
     if _settings then _settings:flush() end
     _main_pending = false
     _flushPos()
+    -- [change]
     if _loc then _loc.flush() end
 end
 
@@ -497,6 +503,7 @@ end
 -- paging save (a pinch's columns ride it too).
 function Store.flushPending()
     _flushPos()
+    -- [change]
     if _loc then _loc.flush() end
     if _main_pending and _settings then
         _settings:flush()

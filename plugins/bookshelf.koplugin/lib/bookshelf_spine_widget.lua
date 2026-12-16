@@ -1431,6 +1431,7 @@ function SpineWidget:_statusIndicators()
         glyph        = ind.glyph,
         on_hold      = ind.on_hold,
         on_hold_fade = ind.on_hold_fade,
+        -- [change]
         in_hist      = ind.in_hist,
         page_count   = false,
     }
@@ -1624,6 +1625,7 @@ function SpineWidget:_renderShadowedCard(inner)
         end
     end
 
+    -- [change]
     -- 3c. TBR badge (IN FRONT of inner): same centred spot as the on-hold
     --     pause button, but just the bare icon (no circle), with a halo.
     if indicators.glyph == "tbr" and not self.is_bulk_selected then
@@ -1759,6 +1761,7 @@ function SpineWidget:_renderShadowedCard(inner)
         end
     end
 
+    -- [change]
     -- Disabled. The TBR number is drawn centered in the cover in this source
     if false and indicators.glyph == "tbr" and not glyph_top_left then
         local glyph_h = _glyphSize(card_w)

@@ -28,6 +28,7 @@ M.MIN_NAME = "v2025.08"
 -- KOReader's parser makes nothing of, which comes back as 0) is let through:
 -- a custom build is not shut out on a guess.
 function M.tooOld()
+    -- [change]
     return false
 end
 

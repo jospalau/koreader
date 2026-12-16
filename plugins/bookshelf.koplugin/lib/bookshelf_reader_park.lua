@@ -274,6 +274,7 @@ local function _probe(rui)
     local shelf_topmost = _parked_plugin and top == _parked_plugin._widget
     if idle >= IDLE_FINISH_S and shelf_topmost then
         _finishCore("idle")
+        -- [change]
         local InfoMessage = require("ui/widget/infomessage")
         UIManager:show(InfoMessage:new{
             text = "Reading session ended due to inactivity",
@@ -403,6 +404,7 @@ function Park.unpark(live_widget, after_open_callback)
     -- true = KOReader's own delay: 0.8 s on e-ink, 0.4 s elsewhere. Armed so
     -- taps still queued when that lifts are dropped, not delivered (see
     -- lib/bookshelf_input_guard).
+    -- [change]
     -- pcall(function()
     --     local Input = require("device").input
     --     if Input and Input.inhibitInputUntil then
@@ -455,6 +457,7 @@ function Park.finishToMenu()
     local ok_fm, FileManager = pcall(require, "apps/filemanager/filemanager")
     local fm = ok_fm and FileManager and FileManager.instance
     if fm and fm.menu and fm.menu.onShowMenu then
+        -- [change]
         -- pcall(function() fm.menu:onShowMenu() end)
     end
     local InfoMessage = require("ui/widget/infomessage")

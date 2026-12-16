@@ -535,6 +535,7 @@ function BookshelfWidget:init()
             -- short flick; we'd only collide with screenshot gestures by
             -- not bounding.
             GestureRange:new{
+                -- [change]
                 ges = "swipe", direction = "west",
                 range = Geom:new{
                     x = 0,
@@ -547,6 +548,7 @@ function BookshelfWidget:init()
         },
         SwipePrevPage = {
             GestureRange:new{
+                -- [change]
                 ges = "swipe", direction = "east",
                 range = Geom:new{
                     x = 0,
@@ -592,6 +594,7 @@ function BookshelfWidget:init()
                 -- first place.
                 range = Geom:new{
                     x = math.floor(self.width / 8),
+                    -- [change]
                     y = 0,
                     w = self.width - 2 * math.floor(self.width / 8),
                     h = self.height,
@@ -761,6 +764,7 @@ function BookshelfWidget:handleEvent(event)
         -- then, and a menu-intent gesture finishes the close and opens the
         -- real FM menu; see GestureZones.tryLiveZones).
         local ev = event.args[1]
+        -- [change]
         -- No FileManager while a book is parked: its two-finger swipe zone is
         -- absent, so cycle the Calibre sort here.
         if ev and ev.ges == "two_finger_swipe"
@@ -1220,6 +1224,7 @@ function BookshelfWidget:_ornScanWindow()
 end
 
 function BookshelfWidget:_rebuild()
+    -- [change]
     do  -- feeds %sort_label; empty outside a swiped group, so a new chip resets it
         local p = self._drilldown_path
         local t = p and p[#p]
@@ -1961,6 +1966,7 @@ function BookshelfWidget:_rebuild()
         -- trigger has to run on this branch too, or a fresh catalog chip
         -- dead-ends on "No books yet" and nothing ever fetches it.
         self:_opdsAfterPage(self._page_items)
+        -- [change]
         if self._sort_label_stale then
             self._sort_label_stale = nil
             pcall(self.refreshStatusLine, self)
@@ -2516,6 +2522,7 @@ function BookshelfWidget:_rebuild()
     -- onCloseDocument); softRefresh has nothing to bring up to date while
     -- it holds.
     self._tree_fresh = true
+    -- [change]
     -- %sort_label in the status line follows the sort of the shelf now on screen (a new chip or a group left clears it)
     if self._sort_label_stale then
         self._sort_label_stale = nil
@@ -4315,6 +4322,7 @@ function BookshelfWidget:_fetchChipItems(n, want_all)
             within = {}
             for i = 2, #sp do within[#within + 1] = sp[i] end
         end
+        -- [change]
         -- A two-finger swipe inside the folder (_cycleCalibreSort) goes first.
         local ov = tip.payload._sort_override
         if ov then
@@ -4371,6 +4379,7 @@ function BookshelfWidget:_fetchChipItems(n, want_all)
     -- holding groups or folders, or a source that hands back only a window,
     -- stays as it was.
     if not tip and tab and self:_coverSeriesBoxes() then
+        -- [change]
         local all, hint = Repo.getBySource(tab.source, tab.filter, self:_chipSortPriority(tab),
             0, SPINE_ALL_LIMIT, { light_only = true })
         local whole = type(all) == "table" and not (hint and hint > #all)
@@ -4388,6 +4397,7 @@ function BookshelfWidget:_fetchChipItems(n, want_all)
         end
     end
     if tab then
+        -- [change]
         return Repo.getBySource(tab.source, tab.filter, self:_chipSortPriority(tab), offset, LIMIT, fetch_opts)
     end
     return Repo.getBySource({ kind = self.chip }, nil, nil, offset, LIMIT, fetch_opts)
@@ -5238,6 +5248,7 @@ function BookshelfWidget:_openOnDoubleTap(book)
     self:_openBook(book)
 end
 
+-- [change]
 -- Modern replacement for ConfirmBoxYesNo. It takes the same arguments (text,
 -- ok_text, cancel_text, ok_callback, cancel_callback) and has the same look as
 -- the settings and fonts menus: a rounded window, a thin separator under the
@@ -5381,6 +5392,7 @@ end
 -- after_open_callback (optional) is handed to ReaderUI:showReader and runs
 -- with the ready ReaderUI once the document is open — same hook the bookmark
 -- browser's "View in book" uses to jump to a position after opening.
+-- [change]
 function BookshelfWidget:_openBook(book, after_open_callback)
     if not book or not book.filepath then return end
     local function proceed()
@@ -5881,6 +5893,7 @@ function BookshelfWidget:_heroReuse(sig)
         local old = table.remove(kept)
         if old.card and old.card.free then pcall(function() old.card:free() end) end
     end
+    -- [change]
     if found then
         self._hero_card = found
         -- A card kept from an earlier switch carries the status line it was
@@ -6031,6 +6044,7 @@ function BookshelfWidget:_buildHero(content_w, hero_cover_w, hero_cover_h, hero_
                 self:_swapHeroInPlace()
                 return
             end
+            -- [change]
             -- self._tap_selected_fp = nil
             self:_openBook(b)
         end,
@@ -9235,6 +9249,7 @@ function BookshelfWidget:_spineCachedFetch(n)
     -- it every turn, which refetched every turn (device log: 10s builds).
     -- Chip edits invalidate explicitly; the TTL bounds everything else.
     local key = tostring(self.chip) .. "|" .. tip_sig
+    -- [change]
     -- The two-finger sort is part of the list: without it, a shelf switched
     -- back to within the TTL showed the list still in the order left behind.
     local swiped = self._chip_sort
@@ -10766,6 +10781,7 @@ function BookshelfWidget:_buildStartMenuIcon(focused, frame_width)
     function BarsWidget:getSize() return Geom:new{ w = bar_w, h = art_size } end
     local bars_ink = self:_chromeInk()
     function BarsWidget:paintTo(bb, x, y)
+        -- [change]
         local ok, Park = pcall(require, "lib/bookshelf_reader_park")
         if ok and Park and Park.isParked and Park.isParked() then
             return
@@ -10814,6 +10830,7 @@ function BookshelfWidget:_buildMicroModuleIcon(focused, frame_width)
     local GridWidget = Widget:extend{}
     function GridWidget:getSize() return Geom:new{ w = art_size, h = art_size } end
     function GridWidget:paintTo(bb, x, y)
+        -- [change]
         local ok, Park = pcall(require, "lib/bookshelf_reader_park")
         if ok and Park and Park.isParked and Park.isParked() then
             return
@@ -22945,6 +22962,7 @@ function BookshelfWidget:_subShelfItems(tab, offset, limit)
     return out, total
 end
 
+-- [change]
 -- The chip's own sort, with a swipe-picked key first.
 function BookshelfWidget:_chipSortPriority(tab)
     local o = self._chip_sort
@@ -23055,6 +23073,7 @@ function BookshelfWidget:_applyWithinGroupSort(group)
     local TabModel = require("lib/bookshelf_tab_model")
     local tab = TabModel.getById(self.chip)
     local sp  = tab and tab.sort_priority
+    -- [change]
     -- A genre / tag / author... opens in the in-group order of the tab that
     -- lists that kind of group, wherever it is opened from (2+ levels there;
     -- else the current tab's order, as before). The kind -> order map is
@@ -23160,6 +23179,7 @@ function BookshelfWidget:_applyWithinGroupSort(group)
             end
         end
     end
+    -- [change]
     -- Calibre-backed keys are not in the light books_meta either, so a
     -- within-group sort by them saw every book as unknown. Fill them from the
     -- cached Repo.readProgress.
@@ -23576,6 +23596,7 @@ end
 -- so the Off guard still protects against a stale dispatcher action or queued
 -- gesture.
 function BookshelfWidget:_openStartMenu(force)
+    -- [change]
     local ok, Park = pcall(require, "lib/bookshelf_reader_park")
     if ok and Park and Park.isParked and Park.isParked() and not force then
         return
@@ -23591,6 +23612,7 @@ function BookshelfWidget:_openStartMenu(force)
     -- paints first. The re-open targets BookshelfWidget.live because the finish
     -- re-shows a fresh shelf widget; it is no longer parked, so it opens
     -- normally against the FileManager.
+    -- [change]
     -- The Bookshelf overlay patch prevents taps from reaching the reader,
     -- so the reader micro-modules menu does not open when tapping the menu icon while Bookshelf is parked.
     -- Disabled to allow the Bookshelf parked micro-modules menu to be shown instead of forcing the reader to exit.
@@ -23628,6 +23650,7 @@ function BookshelfWidget:_openStartMenu(force)
         logger.warn("[bookshelf] start menu unavailable:", tostring(StartMenu))
         return
     end
+    -- [change]
     local _gt0 = _gettime()
     StartMenu.open(self, self._footer_h_last or Screen:scaleBySize(40),
         self._burger_dimen, "library")
@@ -23642,6 +23665,7 @@ end
 -- placement isn't "fullscreen" -- set only by the explicit gesture action; the
 -- footer button leaves it nil so the placement guard still applies there.
 function BookshelfWidget:_openMicroModulesFullscreen(force)
+    -- [change]
     local ok, Park = pcall(require, "lib/bookshelf_reader_park")
     if ok and Park and Park.isParked and Park.isParked() and not force then
         return

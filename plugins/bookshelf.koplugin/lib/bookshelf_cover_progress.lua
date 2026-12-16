@@ -56,6 +56,7 @@ M.FAV_GLYPH_HEART = "\u{f004}"  -- nf-fa-heart
 -- bundled symbols.ttf cmap (the same cmap lib/bookshelf_nerdfont_names.lua was
 -- generated from, where it is entry "ok_sign", code=0xF058).
 M.GLYPH_DOWNLOADED = "\u{f058}"  -- nf-fa-check_circle
+-- [change]
 M.GLYPH_TBR = "TBR" -- "\u{f00c}" -- tbr
 M.GLYPH_TBRI = "\u{f00c}" -- tbr icon
 M.GLYPH_MBR = "MBR" -- "\u{f00c}\u{f00c}" -- mbr
@@ -266,6 +267,7 @@ function M.decide(book, surface)
             -- book being read or on hold has one worth showing.
             badge_pct  = pct,
         }
+    -- [change]
     elseif status == "tbr" then
         local ReadHistory = require("readhistory")
 
@@ -311,6 +313,7 @@ function M.decide(book, surface)
             on_hold_fade = fade or nil,
             page_count   = want_page_count,
         }
+    -- [change]
     else
         if require("readhistory"):getIndexByFile(book.filepath) and not require("docsettings"):hasSidecarFile(book.filepath) then
             return {

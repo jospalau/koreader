@@ -514,6 +514,7 @@ function ShelfRow.new(opts)
         for _i = 1, #list do
             local fp = is_paths and list[_i] or list[_i].filepath
             if fp then
+                -- [change]
                 local status
                 if _G.all_files and _G.all_files[fp] then
                     status = _G.all_files[fp].status
@@ -666,6 +667,7 @@ function ShelfRow.new(opts)
                 end
             end
             local folder_bulk = folder_k > 0
+            -- [change]
             local folder_cur = false
             local folder_finished
             if show_finished and show_folder_badge and folder_fpaths then
@@ -948,6 +950,7 @@ function ShelfRow.new(opts)
                 -- line below would just repeat it. Reserve the strip height
                 -- anyway (the else branch) so cover bottoms stay aligned with
                 -- the labelled covers in the same row.
+                -- [change]
                 if draw_label and not spine.is_fallback then
                     local util = require("util")
                     local calibre_data = (util.loadCalibreData and util.loadCalibreData()) or {}

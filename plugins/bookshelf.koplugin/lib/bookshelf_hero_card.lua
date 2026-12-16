@@ -1127,6 +1127,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
         end
     end
 
+    -- [change]
     do
         local util = require("util")
         local calibre_data = (util.loadCalibreData and util.loadCalibreData()) or {}
@@ -1551,6 +1552,7 @@ function HeroCard:_renderFull()
             -- read entirely). One hero-sized entry is bounded by the cache's byte
             -- budget and evicted LRU like any other, so the displacement worry
             -- is negligible against eliminating the per-cycle blocking read.
+            -- [change]
             -- skip_cover_cache = true,
         }
     end

@@ -350,6 +350,7 @@ function Bookshelf:sourceChanged(id)
     require("lib/bookshelf_sources").changed(id)
 end
 
+-- [change]
 function Bookshelf:_warmupStartMenuModules()
     -- Warm-up: render each start-menu module once, off-screen, so the first
     -- real _buildPanel doesn't pay one-time costs: requiring the widget
@@ -534,6 +535,7 @@ function Bookshelf:init()
         end)
     end
 
+    -- [change]
     self:_warmupStartMenuModules()
     -- Cache update-related settings on the instance for the menu's text_func
     -- closures. Defaults match bookends: branch empty, source = "release",
@@ -3517,6 +3519,7 @@ end
 function Bookshelf:onResume()
     self:_repaintAfterWake()
     self:backgroundUpdateCheck()
+    -- [change]
     self:_warmupStartMenuModules()
 end
 
@@ -3945,6 +3948,7 @@ function Bookshelf:deletePluginSettings()
     end
 end
 
+-- [change]
 function Bookshelf:onBookshelfRefresh()
     if _live_widget then
         _live_widget._spine_fetch_cache = nil

@@ -1280,6 +1280,7 @@ function ListRow.lineText(record, line, template)
     -- braces render as text beside the value they were modifying.
     local tpl  = ListRow.stripWrapModifier(template or line.template)
     local text = Tokens.expand(tpl, record, nil)
+    -- [change]
     if tpl:find("%authors_short", 1, true) and not isRemote(record) then
         local util = require("util")
         local calibre_data = (util.loadCalibreData and util.loadCalibreData()) or {}

@@ -1713,6 +1713,7 @@ function BookshelfWidget:_commitBookStatus(book, status)
     local DocSettings = require("docsettings")
     local ds = DocSettings:open(book.filepath)
     local summary = ds:readSetting("summary") or {}
+    -- [change]
     -- "mbr" is the absence of a sidecar, so nothing is written for it (below)
     if status ~= "mbr" then
     summary.status   = status
@@ -1722,6 +1723,7 @@ function BookshelfWidget:_commitBookStatus(book, status)
         ds:delSetting("percent_finished")
         ds:delSetting("last_xp")
         ds:delSetting("last_page")
+        -- [change]
         local ReadHistory = require("readhistory")
         if ReadHistory:getIndexByFile(book.filepath) then
             ReadHistory:removeItemByPath(book.filepath)
@@ -1809,6 +1811,7 @@ function BookshelfWidget:_commitBookStatus(book, status)
         BookList.resetBookInfoCache(book.filepath)
     end
 
+    -- [change]
     -- Redraw the file manager list (mosaic or list) behind the shelf, so it shows the new
     -- status. Same recipe as a status change made from the file manager itself: order the
     -- history first (the list reads the TBR position from it), then redraw ONCE on the next
@@ -1988,6 +1991,7 @@ function BookshelfWidget:_actionTileGrid(o)
     return grid, rows
 end
 
+-- [change]
 -- Pestaña "Order": posición del libro dentro de la cola TBR o MBR (ReadHistory.hist).
 local function queueStatus(filepath)
     local info = _G.all_files and _G.all_files[filepath]
@@ -2600,6 +2604,7 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
                 { label = _("Unopened"), key = "new" },
                 { label = _("Reading"),  key = "reading" },
                 { label = _("On hold"),  key = "abandoned" },
+                -- [change]
                 { label = _("TBR"),  key = "tbr" },
                 { label = _("MBR"),  key = "mbr" },
                 { label = _("Finished"), key = "complete" },
@@ -4947,6 +4952,7 @@ function BookshelfWidget:_showBookDetail(book, opts)
     edit_idx = #tabs + 1
     tabs[edit_idx] = edit_tab
 
+    -- [change]
     -- Order: solo para libros en la cola TBR o MBR.
     local order_info = not remote and _G.all_files and _G.all_files[book.filepath]
     if order_info and (order_info.status == "tbr" or order_info.status == "mbr") then
@@ -5077,6 +5083,7 @@ function BookshelfWidget:_showBookDetail(book, opts)
 
     local ReviewsModal = require("lib/bookshelf_reviews_modal")
     modal = ReviewsModal:new(args)
+    -- [change]
     -- Rebuild the whole popup (tab strip included) on tab `active`: for a change
     -- made inside it that adds or removes a tab, e.g. a status change that puts
     -- the book in or takes it out of the TBR/MBR queue (the Order tab). Closing

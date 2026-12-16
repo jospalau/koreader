@@ -166,6 +166,7 @@ Tokens.CATALOGUE = {
     { category = "Style",    token = "[size=-4]",         description = _("Smaller from here on: 4pt below the line's own size ([/size] ends it)") },
     { category = "Style",    token = "[size=+4]",         description = _("Larger from here on; [size=12] sets an exact point size ([/size] ends it)") },
     { category = "Style",    token = "[font=NAME]",       description = _("A different font from here on: replace NAME with a font name ([/font] ends it)") },
+    -- [change]
     { category = "Device",   token = "%version_app",      description = "KOReader App Version" },
     { category = "Progress", token = "%books_total",      description = _("Total books") },
     { category = "Progress", token = "%books_reading",    description = _("Books currently reading") },
@@ -1207,6 +1208,7 @@ Tokens.expanders.disk = function(_b, s)
     return Semantics.disk(s and s.disk_bytes)
 end
 
+-- [change]
 local function bookCountExpander(bucket)
     return function()
         local ok, BookCounts = pcall(require, "bookcounts")
@@ -1609,6 +1611,7 @@ function Tokens.expand(format, book, state)
     result = expandDatetimeBraces(result, state)
     result = expandConditionals(result, book, state)
     result = Tokens.expandCalibreBraces(result, book)
+    -- [change]
     result = Tokens.expandCalibre2Braces(result, book)
     result = expandPublishedBraces(result, book)
     local names = tokenNamesByLengthDesc()
@@ -1667,6 +1670,7 @@ function Tokens.menuPreview(format, book, state)
     -- %description IS a real token, so expanding first substitutes the blurb
     -- and leaves a literal "{x4}" stranded in the middle of the preview.
     local src = Tokens.expandCalibreBraces(format or "", book)
+    -- [change]
     src = Tokens.expandCalibre2Braces(src, book)
     src = src:gsub("(%%[%a_]+){[%w_,]*}", "%1")
     -- The same strip for the delimited %<token> form. The pattern above only

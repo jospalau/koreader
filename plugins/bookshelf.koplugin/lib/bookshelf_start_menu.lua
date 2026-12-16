@@ -374,6 +374,7 @@ function StartMenu:init()
     if Device:isTouchDevice() then
         self.ges_events = {
             TapDismiss = { GestureRange:new{ ges = "tap", range = self.dimen } },
+            -- [change]
             -- A swipe anywhere while the start menu is open always dismisses it,
             -- regardless of where it lands (root panel, flyout, or pager) — unlike
             -- a tap, a swipe has no competing in-panel action to disambiguate.
@@ -967,6 +968,7 @@ function StartMenu:_buildPanel(entries, w, folder_id)
         rows[#rows + 1] = { row = row, entry = add_entry }
     end
     for _i, entry in ipairs(entries) do
+        -- [change]
         -- local t_row = require("socket").gettime()
         local is_focused = self._focus and self._cursor_shown and self._focus.entry_id == entry.id
         local row
@@ -977,6 +979,7 @@ function StartMenu:_buildPanel(entries, w, folder_id)
         else
             row = self:_buildRow(entry, w, is_focused, in_flyout)
         end
+        -- [change]
         -- if entry.type == "module" then
         --     print(string.format("[bookshelf] _buildPanel module=%s %.1f ms",
         --     tostring(entry.module), (require("socket").gettime() - t_row) * 1000))
@@ -2109,6 +2112,7 @@ function StartMenu:handleEvent(event)
         end)
 end
 
+-- [change]
 function StartMenu:onSwipeDismiss(_arg, ges)
     self:_close()
     return true

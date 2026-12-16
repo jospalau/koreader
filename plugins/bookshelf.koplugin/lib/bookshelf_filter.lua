@@ -330,6 +330,7 @@ function Filter.statusValues()
         { value = "reading",  label = tr("Reading")  },
         { value = "on_hold",  label = tr("On hold")  },
         { value = "finished", label = tr("Finished") },
+        -- [change]
         { value = "tbr",      label = tr("To be read")   },
         { value = "mbr",      label = tr("Must be read") },
     }

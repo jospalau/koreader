@@ -766,6 +766,7 @@ local function _fallbackLook(label)
     return { r = r, g = g, b = b, aspect = nil, sampled = false }
 end
 
+-- [change]
 -- _heightJitterFrac(key) -> multiplier in [0.82, 1.0]
 -- Deterministic per book, so a spine's height stays fixed across
 -- repaints/scrolls. Only shrinks, so the tallest spine keeps the full budget.
@@ -1361,6 +1362,7 @@ end
 -- marked finished, so a shelf can show off what has been read, and every book
 -- put on hold.
 SpineShelf.FACE_REASONS = { "favorites", "first", "first_unread", "reading",
+                            -- [change]
                             "finished", "on_hold", "tbr", "mbr", "unread", "standalone",
                             "recent", "collection", "random" }
 -- Random (issue 626): about one book in this many faces out.
@@ -1710,6 +1712,7 @@ function SpineShelf.randomPick(fp, one_in, seed)
     return h % one_in == 0
 end
 
+-- [change]
 -- hasQueueStatus(src, status) -> the book is in that queue ("tbr" or "mbr").
 -- The status in _G.all_files wins over the record's, as for the spine's status
 -- glyph (_statusGlyph).
@@ -1750,6 +1753,7 @@ function SpineShelf.facesOut(face_spec, f, src, fav, face_recent)
         -- (Repo.readProgress); both spellings are taken.
         or (face_spec.finished and (src.status == "finished" or src.status == "complete"))
         or (face_spec.on_hold and (src.status == "on_hold" or src.status == "abandoned"))
+        -- [change]
         or (face_spec.tbr and SpineShelf.hasQueueStatus(src, "tbr"))
         or (face_spec.mbr and SpineShelf.hasQueueStatus(src, "mbr"))
         or (face_spec.unread and SpineShelf.isUnread(src))
@@ -1840,6 +1844,7 @@ function SpineShelf.isUnread(src)
         return false
     end
     local st = src.status
+    -- [change]
     return st == nil or st == "new" or st == "unread" or st == "tbr"
 end
 
@@ -2409,6 +2414,7 @@ function SpineShelf.spineFaded(book)
 end
 
 local function _statusGlyph(book)
+    -- [change]
     -- Live: el estado en _G.all_files manda sobre el calculado al planificar.
     local live = _G.all_files and book and _G.all_files[book.filepath]
     if live and live.status and book.status ~= live.status then
@@ -2423,6 +2429,7 @@ local function _statusGlyph(book)
         end
         return g
     end
+-- [change]
 if book and book._spine_status_checked and book.status == nil
             and not require("readhistory"):getIndexByFile(book.filepath) then
         -- Checked at plan time and genuinely never opened: nothing for
@@ -2436,6 +2443,7 @@ if book and book._spine_status_checked and book.status == nil
     if d.glyph == "complete_bookmark" or d.glyph == "complete_tickbox" then
         return CoverProgress.GLYPH_BOOKMARK_CHECK
     end
+    -- [change]
     if d.glyph == "tbr" then
         return tostring(d.in_hist or "?"), BFont.getUIFontFace() or "cfont"
     end
@@ -2719,6 +2727,7 @@ function SpineBookSlot:_renderKey(night)
         e.look and string.format("%d,%d,%d", e.look.r or 0, e.look.g or 0, e.look.b or 0) or "-",
         -- A lying book's render has no rounding of its own (flat_ramp).
         e.look and e.look.flat_ramp and "F" or "-",
+        -- [change]
         -- Glifo de estado (para TBR es el número): si cambia, el render cacheado deja de valer
         "g:" .. tostring((_statusGlyph(self.book))),
     }, "|")
@@ -5028,6 +5037,7 @@ function SpineShelf.faceOutPaths(items, opts)
     local out, books = {}, {}
     if SpineShelf.faceOutEmpty(face_spec) then return out, books end
     local by_status = not face_spec.all and (face_spec.first_unread or face_spec.reading
+        -- [change]
         or face_spec.finished or face_spec.on_hold or face_spec.tbr or face_spec.mbr
         or face_spec.unread or face_spec.standalone)
     local flat = SpineShelf._flattenItems(items or {})
@@ -5941,6 +5951,7 @@ function SpineShelf.plan(items, opts)
         aspect, look, shape_pages, height_aspect = SpineShelf.bookShape(look,
             SpineShelf.thicknessPages(thick), opts.same_size)
         local h = SpineLayout.spineHeight(budget, height_aspect)
+        -- [change]
         if not opts.same_size and not face_out then
             local jitter_key = (bk and bk.filepath) or (src and src.filepath) or label
             h = math.floor(h * _heightJitterFrac(jitter_key) + 0.5)

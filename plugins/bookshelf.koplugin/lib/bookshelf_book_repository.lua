@@ -1190,6 +1190,7 @@ local function _calibreMetadataFor(filepath)
                                 BookshelfSettings.read("calibre_metadata"))
 end
 
+-- [change]
 -- Repo.getModifiedDate(filepath): "YYYY-MM-DD" si el libro está marcado como
 -- terminado en _G.all_files (poblado por filemanagermenu.lua, sin coste de
 -- DocSettings:open()), o nil si no está terminado / no hay dato.
@@ -1572,6 +1573,7 @@ function Repo.buildBookMeta(filepath, opts)
     -- light-meta builder has its own), so a Calibre-only series never got one.
     local cb_series = cb and type(cb.series) == "string" and cb.series ~= ""
                       and cb.series or nil
+    -- [change]
     local page_count = Repo._calibreField(filepath, "pages") -- or info.pages
     --page_count = page_count or info.pages
     local pub_date = Repo._calibreField(filepath, "pubdate", function(v)
@@ -1642,6 +1644,7 @@ function Repo.buildBookMeta(filepath, opts)
                            and info.description)
                        or nil,
         page_count  = info.pages,
+        -- [change]
         pub_date    = pub_date or nil,
         modified_date = modified_date or nil,
         words       = words or nil,
@@ -1799,6 +1802,7 @@ local function _buildLightMetaFromInfo(fp, info)
     local title    = text.title
 
     local genres, genre_sources = genreData(fp, cb, info, cp)
+    -- [change]
     local page_count = Repo._calibreField(fp, "pages")
     local pub_date = Repo._calibreField(fp, "pubdate", function(v)
         return tonumber(tostring(v):sub(1, 4))
@@ -1868,6 +1872,7 @@ local function _buildLightMetaFromInfo(fp, info)
         genre_sources = genre_sources,
         title       = title,
         lang        = text.lang,
+        -- [change]
         page_count  = page_count,
         pub_date    = pub_date or nil,
         modified_date = modified_date or nil,
@@ -1920,6 +1925,7 @@ local _progress_cache, PROGRESS_CACHE_TTL
 -- it had just been working on. The comment above buildBook's seed already
 -- demanded the two mirror each other; this makes it structural rather than a
 -- promise.
+-- [change]
 local function _writeProgressCache(filepath, pct, status, rating, page_count, page_num, page_src, pub_date, modified_date, words, grrating, grvotes, complexity_score)
     _progress_cache[filepath] = {
         pct        = pct,
@@ -1928,6 +1934,7 @@ local function _writeProgressCache(filepath, pct, status, rating, page_count, pa
         page_count = page_count,
         page_num   = page_num,
         page_src   = page_src,
+        -- [change]
         pub_date   = pub_date,
         modified_date = modified_date,
         words       = words,
@@ -2180,6 +2187,7 @@ function Repo.buildBook(filepath, opts)
     -- belongs to Repo.pageCountFor. This value also seeds the progress cache
     -- below, so it must match what readProgress would compute for this file,
     -- which is why it starts from the SIDECAR count and not from BIM's.
+    -- [change]
     local cal_pages = tonumber(Repo._calibreField(filepath, "pages"))
     local fallback_page_count
     if ds_page_src == "stable" then
@@ -2246,6 +2254,7 @@ function Repo.buildBook(filepath, opts)
         ds_page_src = _scannedPageCount(filepath) and "store" or "filename"
     end
     _writeProgressCache(filepath, tonumber(book.book_pct), book.status,
+                        -- [change]
                         book.rating, fallback_page_count, book.page_num, ds_page_src, book.pub_date, book.modified_date, book.words, book.grrating, book.grvotes, book.complexity_score)
     return book
 end
@@ -2958,12 +2967,14 @@ end
 -- touched by reading, so chips sorted on them keep their cache.
 local READ_STATE_SORT_TOKENS = {
     "s:last_opened:", "s:percent_read:", "s:read_status", "s:rating:",
+    -- [change]
     "s:added_or_opened:", "s:page_count",
 }
 -- The same sorts by key, for caches that spell the priority differently.
 local READ_STATE_SORT_KEYS = {
     last_opened = true, percent_read = true, read_status = true,
     read_status_active = true, rating = true, added_or_opened = true,
+    -- [change]
     percent_natural = true, page_count = true,
 }
 function Repo.invalidateReadStateCache()
@@ -3267,12 +3278,14 @@ function Repo.readProgress(filepath)
     local cached = _progress_cache[filepath]
     if cached then
         return cached.pct, cached.status, cached.rating, cached.page_count,
+        -- [change]
         cached.page_num, cached.page_src, cached.pub_date, cached.modified_date,
         cached.words, cached.grrating, cached.grvotes, cached.complexity_score
     end
     -- page_src: which rung answered the page count -- "stable", "render",
     -- "store" or "filename". The sixth return; the spine's thickness needs
     -- to know (issue 387, SpineShelf.thicknessPages).
+    -- [change]
     local pct, status, rating, page_count, page_num, page_src, pub_date, modified_date, words, grrating, grvotes, complexity_score
     -- What the sidecar said, kept in the book facts store with the sidecar's
     -- mtime (Repo._progressFromFacts): one stat while it is unchanged,
@@ -3354,6 +3367,7 @@ function Repo.readProgress(filepath)
     end
     -- #159: last-resort filename fallback (see pageCountFromFilename), matching
     -- buildBook's progress-cache seed so the sort key / badge agree.
+    -- [change]
     if page_src ~= "stable" then
         local cal = tonumber(Repo._calibreField(filepath, "pages"))
         if cal and cal > 0 then
@@ -3398,6 +3412,7 @@ function Repo.readProgress(filepath)
         if n < 1 then n = 1 end
         page_num = n
     end
+    -- [change]
     _writeProgressCache(filepath, pct, status, rating, page_count, page_num, page_src, pub_date, modified_date, words, grrating, grvotes, complexity_score)
     return pct, status, rating, page_count, page_num, page_src, pub_date, modified_date, words, grrating, grvotes, complexity_score
 end
@@ -5315,6 +5330,7 @@ function Repo.getAll(path, limit, offset, sort_priority, filter, opts)
         -- by either is a no-op unless we hydrate them from the sidecar here.
         if k == "rating"       then needs.rating     = true end
         if k == "page_count"   then needs.page_count = true end
+        -- [change]
         if k == "pub_date"     then needs.pub_date    = true end
         if k == "modified_date" then needs.modified_date    = true end
         if k == "words"        then needs.words    = true end
@@ -5454,6 +5470,7 @@ function Repo.getAll(path, limit, offset, sort_priority, filter, opts)
             end
         end
     end
+    -- [change]
     if needs.percent or needs.status or needs.rating or needs.page_count or needs.pub_date or needs.modified_date or needs.words or needs.grrating or needs.grvotes or needs.complexity then
         -- Route through Repo.readProgress so steady-state re-runs of this
         -- prefetch (cache TTL expired, but progress cache still warm) skip
@@ -5472,11 +5489,13 @@ function Repo.getAll(path, limit, offset, sort_priority, filter, opts)
         -- actually reorders. Only written when that key is in the priority.
         for _i, e in ipairs(entries) do
             if e.attr and e.attr.mode == "file" then
+                -- [change]
                 local pct, status, rating, page_count, _page_num, _page_src, pub_date, modified_date, words, grrating, grvotes, complexity_score = Repo.readProgress(e.fp)
                 e._pct    = pct
                 e._status = status
                 if needs.rating     then e.rating     = Repo.effectiveRating(e.fp, rating) end
                 if needs.page_count then e.page_count = page_count end
+                -- [change]
                 if needs.pub_date then e.pub_date = pub_date end
                 if needs.modified_date then e.modified_date = modified_date end
                 if needs.words then e.words = words end
@@ -5940,6 +5959,7 @@ local function _groupShapeCmp(priority_or_key)
     else
         priority = priority_or_key
     end
+    -- [change]
     local cmp = SortEngine.chainedComparator(priority)
     -- Group shapes carry no words / pub_date / grrating / grvotes / complexity, so those
     -- sorts saw every group as unknown. Fill them lazily from the members.
@@ -6772,6 +6792,7 @@ _recordMatches = function(b, compiled)
             if b._status == nil then b._status = _normalizeStatus(status) end
             if b.rating  == nil then b.rating  = rating end
             if b._pct    == nil then b._pct    = pct end
+            -- [change]
             if page_count ~= nil then b.page_count = page_count end
         else
             if b._status == nil then b._status = "unread" end
@@ -6870,6 +6891,7 @@ local function _hydrateGroupShape(shape, within_priority, filter, light_only)
             and within_priority and #within_priority > 0 and meta and #meta > 1 then
         local SortEngine = require("lib/bookshelf_sort_engine")
         local meta_copy = {}
+        -- [change]
         -- Calibre-backed keys (pub_date / words / GR / pages / modified) are not
         -- in the light books_meta, so a within-priority on them saw every book
         -- as unknown and the group cover never followed it. Fill them on COPIES
@@ -7060,6 +7082,7 @@ end
 _statusForFp = function(fp)
     if not fp then return "unread" end
 
+    -- [change]
     -- Modo historial: usa el estado ya cargado en all_files (sin abrir el sidecar)
     if G_reader_settings:isTrue("top_manager_infmandhistory") then
         local entry = _G.all_files and _G.all_files[fp]
@@ -7514,6 +7537,7 @@ local function _prefetchSortProgress(recs, sort_priority, tag)
                 b._pct       = pct
                 b._status    = status
                 b.rating     = b.rating or Repo.effectiveRating(b.filepath, rating)
+                -- [change]
                 b.page_count = page_count or b.page_count
                 full_read    = full_read + 1
             else
@@ -9976,6 +10000,7 @@ function Repo.getBySource(source, filter, sort_priority, offset, limit, opts)
         if Filter.isActive(filter) then
             local compiled_e = Filter.compile(filter, Repo.filterOpts())
             local kept = {}
+            -- [change]
             if filter.statuses["mbr"] then
                 local ok_bl, BookList = pcall(require, "ui/widget/booklist")
                 local rh = getReadHistory()

@@ -120,6 +120,7 @@ local STATUS_RANK_ACTIVE   = {
     finished = 4, complete = 4,
 }
 
+-- [change]
 local STATUS_RANK_FINISHED = {
     finished = 1, complete = 1,
     reading = 2,
@@ -713,6 +714,7 @@ SortEngine.KEYS = {
                         comparator = function(a, b)
                             return cmp(isFavourite(a) and 1 or 2, isFavourite(b) and 1 or 2)
                         end },
+    -- [change]
     read_status_finished = { label = tr("Finished/Reading/Unread"),
                              short = tr("Finished 1st"),
                              comparator = function(a, b)
@@ -811,6 +813,7 @@ SortEngine.KEYS = {
                         comparator = function(a, b)
                             return cmp(a.collection_order, b.collection_order)
                         end },
+    -- [change]
     -- Book record: a.pub_date (publication year/date; nil = unknown)
     pub_date        = { label = tr("Publication date"), short = tr("Pub. date"),
                         comparator = function(a, b)
@@ -851,6 +854,7 @@ SortEngine.ORDER = {
     "series_name", "series_index", "series_combined", "series_or_title",
     "last_opened", "date_added", "added_or_opened",
     "percent_read", "time_left", "rating",
+    -- [change]
     "read_status", "read_status_active", "favorites_first", "read_status_finished",
     "size", "page_count", "book_count", "words", "grrating", "grvotes", "complexity", "published"
 }

@@ -18,6 +18,7 @@
 
 local GestureZones = {}
 
+-- [change]
 -- Set per gesture by tryLiveZones; read by _forwardToHost.
 local _gesture_allowed = false
 
@@ -122,6 +123,7 @@ function GestureZones.tryReaderPluginZones(ev, rui)
     end, nil)
 end
 
+-- [change]
 -- tryParkedBottomLeftTap(ev, rui) -> boolean
 -- Hot parking: the FileManager's "filemanager_tap_bottom_left" zone (tap in
 -- the bottom left corner = library session map, FileManager:initGesListener)
@@ -236,6 +238,7 @@ local function carriesGesture(event)
     return false
 end
 
+-- [change]
 -- Only these multiswipes are forwarded to the reader parked under the shelf
 -- (so it can be unparked). Other gestures are not forwarded to it.
 local ALLOWED_MULTISWIPES = { ["east north"] = true, ["west south"] = true }
@@ -251,6 +254,7 @@ local function _forwardToHost(host, event, self_widget)
         local ok, consumed = pcall(host.handleEvent, host, event)
         return (ok and consumed) and true or false
     end
+    -- [change]
     -- Parked reader: only the allowed multiswipes get through
     if host == require("apps/reader/readerui").instance and not _gesture_allowed then
         return false
@@ -260,6 +264,7 @@ local function _forwardToHost(host, event, self_widget)
     -- nil restores the normal class method; pcall so an error still restores.
     local saved_onClose = rawget(host, "onClose")
     host.onClose = function() return true end
+    -- [change]
     -- print("GZ send event:", event and event.handler)
     local ok, consumed = pcall(host.handleEvent, host, event)
     host.onClose = saved_onClose
@@ -316,6 +321,7 @@ end
 -- opts.open_book: the view may sit over the book being read (the
 -- micro-modules view and its editor, opened from inside a book).
 function GestureZones.tryLiveZones(ev, opts)
+    -- [change]
     _gesture_allowed = ev ~= nil and ev.ges == "multiswipe"
         and ALLOWED_MULTISWIPES[ev.multiswipe_directions] == true
     if not ev then return false end
@@ -324,6 +330,7 @@ function GestureZones.tryLiveZones(ev, opts)
     local ok_fm, FM = pcall(require, "apps/filemanager/filemanager")
     if ok_fm and FM and host == FM.instance then return GestureZones.tryFMZones(ev, host) end
     if GestureZones.tryReaderPluginZones(ev, host) then return true end
+    -- [change]
     -- Multiswipe east-south: finish the deferred close and open the FM menu
     if ev.ges == "multiswipe" and ev.multiswipe_directions == "east south" then
         Park.finishToMenu()

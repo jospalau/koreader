@@ -49,6 +49,7 @@ local MAX_CHARS  = 280 -- long quotes truncated on a word boundary
 local _cache    -- { key = <string>, data = <quote table> | false }
 local _nonce    = 0   -- session nonce; reroll() bumps it (in-memory only)
 local _last_text      -- untruncated text of the last shown quote
+-- [change]
 local _last_fp        -- book of the last shown quote
 -- Per-book %quote token (issue #174): a separate cache so the token's random
 -- per-book pick is independent of the module's daily all-books pick. Keyed by
@@ -623,6 +624,7 @@ function Quotes.ofTheDay()
                 and type(stored.data) == "table" then
             _cache = { key = key, data = stored.data }
             _last_text = stored.data.text
+            -- [change]
             _last_fp = stored.data.filepath
             return stored.data
         end
@@ -645,6 +647,7 @@ function Quotes.ofTheDay()
         end
         local all = total + #files
         if all == 0 then return nil end
+        -- [change]
         -- After a tap (reroll): jump to a random quote from a DIFFERENT book
         if _nonce > 0 then
             local others, before = {}, 0
@@ -677,6 +680,7 @@ function Quotes.ofTheDay()
     end
     if pick then
         _last_text = pick.text
+        -- [change]
         _last_fp = pick.filepath
         data = {
             text = truncateQuote(pick.text), title = pick.title,
