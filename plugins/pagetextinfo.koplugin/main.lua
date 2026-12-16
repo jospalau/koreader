@@ -1820,9 +1820,260 @@ function PageTextInfo:getLastDaysMinutes(count)
     return minutes
 end
 
+-- 5 x 7 pixel letters of the year graph (only the ones it writes). A field of the plugin, not a local: this file is
+-- close to the limit of locals of Lua
+PageTextInfo.pixel_font = {
+    ["0"] = { ".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###." },
+    ["1"] = { "..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###." },
+    ["2"] = { ".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####" },
+    ["3"] = { "####.", "....#", "....#", ".###.", "....#", "....#", "####." },
+    ["4"] = { "...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#." },
+    ["5"] = { "#####", "#....", "####.", "....#", "....#", "#...#", ".###." },
+    ["6"] = { "..##.", ".#...", "#....", "####.", "#...#", "#...#", ".###." },
+    ["7"] = { "#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..." },
+    ["8"] = { ".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###." },
+    ["9"] = { ".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.." },
+    ["+"] = { ".....", "..#..", "..#..", "#####", "..#..", "..#..", "....." },
+    ["-"] = { ".....", ".....", ".....", "#####", ".....", ".....", "....." },
+    A = { ".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#" },
+    B = { "####.", "#...#", "#...#", "####.", "#...#", "#...#", "####." },
+    D = { "####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####." },
+    E = { "#####", "#....", "#....", "####.", "#....", "#....", "#####" },
+    F = { "#####", "#....", "#....", "####.", "#....", "#....", "#...." },
+    G = { ".###.", "#...#", "#....", "#.###", "#...#", "#...#", ".###." },
+    H = { "#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#" },
+    I = { ".###.", "..#..", "..#..", "..#..", "..#..", "..#..", ".###." },
+    J = { "..###", "...#.", "...#.", "...#.", "...#.", "#..#.", ".##.." },
+    L = { "#....", "#....", "#....", "#....", "#....", "#....", "#####" },
+    M = { "#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#" },
+    N = { "#...#", "##..#", "##..#", "#.#.#", "#..##", "#..##", "#...#" },
+    O = { ".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###." },
+    R = { "####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#" },
+    S = { ".####", "#....", "#....", ".###.", "....#", "....#", "####." },
+    T = { "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.." },
+    Y = { "#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.." },
+    ["/"] = { "....#", "....#", "...#.", "..#..", ".#...", "#....", "#...." },
+}
+
+-- Width in pixels of a text written with paintPixelText (px = side of one dot)
+function PageTextInfo:getPixelTextWidth(text, px)
+    return math.max(0, #text * 6 - 1) * px
+end
+
+function PageTextInfo:paintPixelText(bb, x, y, text, px)
+    for i = 1, #text do
+        local glyph = PageTextInfo.pixel_font[text:sub(i, i)] -- nil for a space
+        if glyph then
+            for row, bits in ipairs(glyph) do
+                for col = 1, #bits do
+                    if bits:sub(col, col) == "#" then
+                        bb:paintRect(x + (i - 1) * 6 * px + (col - 1) * px, y + (row - 1) * px, px, px,
+                            Blitbuffer.COLOR_BLACK)
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- Years with saved reading, newest first; this year is always the first one
+function PageTextInfo:getReadingYears()
+    local current = os.date("*t").year
+    local years = { current }
+    local ok, conn = pcall(SQ3.open, DataStorage:getSettingsDir() .. "/statistics.sqlite3", "ro")
+    if ok and conn then
+        pcall(function()
+            local res = conn:exec([[
+                SELECT DISTINCT strftime('%Y', start_time, 'unixepoch', 'localtime')
+                FROM wpm_stat_data WHERE duration > 0 ORDER BY 1 DESC;]])
+            if res then
+                for i = 1, #res[1] do
+                    local year = tonumber(res[1][i])
+                    if year and year < current then years[#years + 1] = year end
+                end
+            end
+        end)
+        conn:close()
+    end
+    return years
+end
+
+-- Minutes read in each day of a past year, by day of the year (same source and rounding as getLastDaysMinutes)
+function PageTextInfo:getPastYearMinutes(year, days)
+    local from = os.time{ year = year, month = 1, day = 1, hour = 0 }
+    local to = os.time{ year = year + 1, month = 1, day = 1, hour = 0 }
+    local seconds = {}
+    local ok, conn = pcall(SQ3.open, DataStorage:getSettingsDir() .. "/statistics.sqlite3", "ro")
+    if ok and conn then
+        pcall(function()
+            local res = conn:exec(string.format([[
+                SELECT date(start_time, 'unixepoch', 'localtime'), sum(duration)
+                FROM wpm_stat_data WHERE start_time >= %d AND start_time < %d GROUP BY 1;]], from, to))
+            if res then
+                for i = 1, #res[1] do seconds[res[1][i]] = tonumber(res[2][i]) or 0 end
+            end
+        end)
+        conn:close()
+    end
+    local minutes = {}
+    for yday = 1, days do
+        local day = os.date("%Y-%m-%d", os.time{ year = year, month = 1, day = yday, hour = 12 })
+        minutes[yday] = math.ceil((seconds[day] or 0) / 60)
+    end
+    return minutes
+end
+
+-- Figures of a year for the graph: one entry per week (Monday to Sunday) with the average minutes a day. This year
+-- counts up to today, a past year all of its days
+function PageTextInfo:getYearReading(goal, year)
+    local t = os.date("*t")
+    year = year or t.year
+    local function noon(month, day) return os.date("*t", os.time{ year = year, month = month, day = day, hour = 12 }) end
+    local offset = (noon(1, 1).wday + 5) % 7 -- days of the first week that belong to the year before (Monday = 0)
+    local year_days = noon(12, 31).yday
+    local days, minutes = year_days, nil
+    if year == t.year then
+        days = t.yday
+        local last = self:getLastDaysMinutes(days) -- today first
+        minutes = {}
+        for yday = 1, days do minutes[yday] = last[days - yday + 1] end
+    else
+        minutes = self:getPastYearMinutes(year, days)
+    end
+    local data = {
+        year = year, weeks = {}, months = {}, total = 0, days = days, goal_days = 0,
+        n_weeks = math.ceil((offset + year_days) / 7),
+    }
+    for yday = 1, days do
+        local done = minutes[yday]
+        local w = math.floor((offset + yday - 1) / 7) + 1
+        local week = data.weeks[w] or { sum = 0, days = 0 }
+        week.sum, week.days = week.sum + done, week.days + 1
+        data.weeks[w] = week
+        data.total = data.total + done
+        if done >= goal then data.goal_days = data.goal_days + 1 end
+    end
+    for _w, week in pairs(data.weeks) do week.avg = week.sum / week.days end
+    for month = 1, 12 do -- week in which each month starts
+        data.months[month] = math.floor((offset + noon(month, 1).yday - 1) / 7) + 1
+    end
+    -- how the year is going: what has been read against the daily goal times the days counted
+    data.expected = goal * days
+    data.balance = data.total - data.expected
+    return data
+end
+
+-- The graph of the year inside area: stacks of small squares, one stack per week. Solid squares: the week reached the
+-- daily goal on average; hollow squares: it did not. Dashed line: the goal
+function PageTextInfo:paintYearGraph(bb, area, data, goal, line)
+    local black = Blitbuffer.COLOR_BLACK
+    bb:paintRect(area.x, area.y, area.w, area.h, Blitbuffer.COLOR_WHITE)
+    bb:paintRect(area.x, area.y, area.w, line, black)
+    bb:paintRect(area.x, area.y + area.h - line, area.w, line, black)
+    bb:paintRect(area.x + area.w - line, area.y, line, area.h, black)
+
+    local pad = Screen:scaleBySize(8)
+    local px = math.max(2, math.floor(Screen:scaleBySize(3) / 2 + 0.5)) -- dot of the small letters
+
+    -- top, first row: the year in big letters and, on the right, how far ahead or behind the daily goal it is
+    local year = tostring(data.year)
+    local big = px * 2
+    self:paintPixelText(bb, area.x + pad, area.y + pad, year, big)
+    local diff = math.abs(data.balance)
+    local amount = diff < 60 and string.format("%dM", diff) or string.format("%dH", math.floor(diff / 60 + 0.5))
+    local balance = data.balance >= 0 and ("+" .. amount .. " AHEAD") or ("-" .. amount .. " BEHIND")
+    self:paintPixelText(bb, area.x + area.w - pad - self:getPixelTextWidth(balance, big), area.y + pad, balance, big)
+
+    -- second row: read / goal up to this day, and the days that reached the goal (a third row when they do not fit)
+    local read = string.format("%dH READ / %dH GOAL", math.floor(data.total / 60 + 0.5),
+        math.floor(data.expected / 60 + 0.5))
+    local met = string.format("DAYS %d/%d", data.goal_days, data.days)
+    local row_y = area.y + pad + 7 * big + pad
+    local header_h = 7 * big + pad + 7 * px
+    self:paintPixelText(bb, area.x + pad, row_y, read, px)
+    local met_x = area.x + area.w - pad - self:getPixelTextWidth(met, px)
+    if met_x < area.x + pad + self:getPixelTextWidth(read, px) + 2 * pad then
+        row_y = row_y + 7 * px + pad
+        header_h = header_h + 7 * px + pad
+        met_x = area.x + pad
+    end
+    self:paintPixelText(bb, met_x, row_y, met, px)
+
+    -- scale: minutes a day, at least a bit over the goal so that its line is inside
+    local max_avg = goal * 1.25
+    for _w, week in pairs(data.weeks) do max_avg = math.max(max_avg, week.avg) end
+    local tick = 15
+    for _i, step in ipairs({ 15, 30, 60, 120, 240, 360 }) do
+        tick = step
+        if max_avg / step <= 5 then break end
+    end
+    local top_value = math.ceil(max_avg / tick) * tick
+
+    local label_w = self:getPixelTextWidth(tostring(top_value), px)
+    local plot_x = area.x + pad + label_w + pad
+    local plot_w = area.x + area.w - pad - plot_x
+    local plot_top = area.y + pad + header_h + 2 * pad
+    local axis_y = area.y + area.h - pad - 7 * px - pad
+    local plot_h = axis_y - plot_top
+    local col_w = math.floor(plot_w / data.n_weeks)
+    if col_w < 3 or plot_h < 10 * px then return end -- no room
+    plot_x = plot_x + math.floor((plot_w - col_w * data.n_weeks) / 2)
+    plot_w = col_w * data.n_weeks
+
+    -- marks of the scale: number and a dotted line
+    for value = 0, top_value, tick do
+        local y = axis_y - math.floor(value * plot_h / top_value + 0.5)
+        local text = tostring(value)
+        self:paintPixelText(bb, area.x + pad + label_w - self:getPixelTextWidth(text, px), y - math.floor(7 * px / 2),
+            text, px)
+        if value > 0 then
+            for x = plot_x, plot_x + plot_w - px, 6 * px do bb:paintRect(x, y, px, 1, black) end
+        end
+    end
+
+    -- the stacks of squares
+    local gap = math.max(1, math.floor(col_w / 6))
+    local side = col_w - gap
+    local pitch = side + gap
+    local border = math.max(1, math.floor(side / 6))
+    local rows = math.floor(plot_h / pitch)
+    for w, week in pairs(data.weeks) do
+        if week.sum > 0 then
+            -- at least one square for a week with something read
+            local n = math.max(1, math.floor(week.avg / top_value * plot_h / pitch + 0.5))
+            local x = plot_x + (w - 1) * col_w + math.floor(gap / 2)
+            for i = 1, math.min(n, rows) do
+                local y = axis_y - i * pitch
+                bb:paintRect(x, y, side, side, black)
+                if week.avg < goal and side > 2 * border then
+                    bb:paintRect(x + border, y + border, side - 2 * border, side - 2 * border, Blitbuffer.COLOR_WHITE)
+                end
+            end
+        end
+    end
+
+    -- goal: dashed line over the stacks, white around it so that it is seen on the solid ones
+    local goal_y = axis_y - math.floor(goal * plot_h / top_value + 0.5)
+    for x = plot_x, plot_x + plot_w - 1, 7 * px do
+        local len = math.min(4 * px, plot_x + plot_w - x)
+        bb:paintRect(x, goal_y - px, len, 3 * px, Blitbuffer.COLOR_WHITE)
+        bb:paintRect(x, goal_y, len, px, black)
+    end
+
+    -- axis and months (initials)
+    bb:paintRect(plot_x, axis_y, plot_w, line, black)
+    for month, w in ipairs(data.months) do
+        local x = plot_x + (w - 1) * col_w
+        bb:paintRect(x, axis_y, line, pad, black)
+        self:paintPixelText(bb, x + line + px, axis_y + pad, ("JFMAMJJASOND"):sub(month, month), px)
+    end
+end
+
 -- Thin panel stuck to the left side, above the bottom corner: one box per day, newest on top, as the daily goal box of
 -- the top bar (outline: minutes left to the goal; solid "+N": goal reached, N minutes over; angry pixel robot: nothing
--- read that day). A tap or swipe closes it
+-- read that day). A tap on the panel shows / hides the graph of the year on its right (see paintYearGraph); a tap
+-- on the graph goes to the year before (after the oldest one, back to this year); a tap anywhere else or a swipe
+-- closes everything
 function PageTextInfo:showReadingDaysPanel()
     local topbar = self.view and self.view.topbar
     local goal = topbar and tonumber(topbar.daily_time_goal)
@@ -1849,6 +2100,17 @@ function PageTextInfo:showReadingDaysPanel()
     local area = Geom:new{ x = 0, y = bottom - height, w = width + 2 * pad, h = height }
     local everywhere = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
     local GestureRange = require("ui/gesturerange")
+    -- the graph of the year takes the rest of the width, same top and bottom
+    local graph_area = Geom:new{ x = area.w, y = area.y, w = Screen:getWidth() - area.w, h = area.h }
+    -- read from the database only when the graph is asked for, each year once
+    local years, year_data
+    local year_index, cache = 1, {}
+    local plugin = self
+    local function loadYear()
+        local year = years[year_index]
+        cache[year] = cache[year] or plugin:getYearReading(goal, year)
+        year_data = cache[year]
+    end
     local panel
     panel = InputContainer:new{
         dimen = everywhere,
@@ -1861,6 +2123,7 @@ function PageTextInfo:showReadingDaysPanel()
     }
     function panel:paintTo(bb)
         local line = math.max(1, m.t)
+        if self.show_graph then plugin:paintYearGraph(bb, graph_area, year_data, goal, line) end
         bb:paintRect(area.x, area.y, area.w, area.h, Blitbuffer.COLOR_WHITE)
         bb:paintRect(area.x, area.y, area.w, line, Blitbuffer.COLOR_BLACK)
         bb:paintRect(area.x, area.y + area.h - line, area.w, line, Blitbuffer.COLOR_BLACK)
@@ -1900,13 +2163,42 @@ function PageTextInfo:showReadingDaysPanel()
             end
         end
     end
-    function panel:onTapClose()
+    function panel:onTapClose(_arg, ges)
+        local pos = ges and ges.pos
+        if pos and pos.x >= area.x and pos.x < area.x + area.w and pos.y >= area.y and pos.y < area.y + area.h then
+            if self.show_graph then
+                self.show_graph = false
+                UIManager:setDirty("all", "ui", graph_area) -- the page under it is painted again
+            else
+                years = years or plugin:getReadingYears()
+                loadYear()
+                self.show_graph = true
+                UIManager:setDirty(self, "ui", graph_area)
+            end
+            return true
+        end
+        if self.show_graph and pos and pos.x >= graph_area.x and pos.y >= graph_area.y
+                and pos.y < graph_area.y + graph_area.h then
+            if #years > 1 then
+                year_index = year_index % #years + 1
+                loadYear()
+                UIManager:setDirty(self, "ui", graph_area)
+            end
+            return true
+        end
         UIManager:close(self)
         return true
     end
-    panel.onSwipeClose = panel.onTapClose
+    function panel:onSwipeClose()
+        UIManager:close(self)
+        return true
+    end
     function panel:onCloseWidget()
-        UIManager:setDirty(nil, "ui", area)
+        local closed = area
+        if self.show_graph then
+            closed = Geom:new{ x = 0, y = area.y, w = Screen:getWidth(), h = area.h }
+        end
+        UIManager:setDirty(nil, "ui", closed)
     end
     UIManager:show(panel, "ui", area)
     return true
