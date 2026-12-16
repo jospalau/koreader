@@ -4677,26 +4677,23 @@ function ShowLongestSessionsWindow:onSwipe(arg, ges)
     if ges.direction == "south" then
         return self:onClose()
     end
-    -- one finger east / west on the lower half of the window: previous / next day or month (the same as with two
-    -- fingers, see onMonthSwipe), year of the finished books or order of the sessions list. On the upper half, and on
-    -- the other views, it changes the view as always
+    -- one finger east / west anywhere on the window: previous / next day or month (the same as with two fingers, see
+    -- onMonthSwipe), year of the finished books or order of the sessions list. Outside the window, and on the views
+    -- without any of these, it changes the view as always
     if (ges.direction == "east" or ges.direction == "west") and self:isOnWindow(ges) then
-        local d = self[1][1].dimen
         local view = VIEWS[self.current_view]
-        if ges.pos.y >= d.y + d.h / 2 then
-            if view.build == buildMonthView or (view.build == buildTodayView and self.today_mode ~= "all_hours") then
-                return self:onMonthSwipe(arg, ges)
+        if view.build == buildMonthView or (view.build == buildTodayView and self.today_mode ~= "all_hours") then
+            return self:onMonthSwipe(arg, ges)
+        end
+        if view.finished_years or view.session_sorts then
+            local direction = require("ui/bidi").flipDirectionIfMirroredUILayout(ges.direction)
+            local step = direction == "west" and -1 or 1
+            if view.finished_years then
+                self:changeFinishedYear(step)
+            else
+                self:changeSessionSort(step)
             end
-            if view.finished_years or view.session_sorts then
-                local direction = require("ui/bidi").flipDirectionIfMirroredUILayout(ges.direction)
-                local step = direction == "west" and -1 or 1
-                if view.finished_years then
-                    self:changeFinishedYear(step)
-                else
-                    self:changeSessionSort(step)
-                end
-                return true
-            end
+            return true
         end
     end
     local BD = require("ui/bidi")
