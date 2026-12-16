@@ -1740,14 +1740,21 @@ function SessionBanner:paintTo(bb, x, y)
     local x0 = math.floor((sw - 24 * hour_w) / 2)
     local square_w = hour_w - 2 * m.gap
     local step = m.cell_h + m.gap
+    local dot = math.max(1, math.min(m.px, square_w, m.cell_h))
     for h = 0, 23 do
         local left = x0 + h * hour_w + m.gap
         local minutes = (self.hours[h] or 0) / 60
+        local n = 0
         if minutes >= 1 then
-            -- at least one square for an hour with something read
-            local n = math.max(1, math.min(cfg.rows, math.floor(minutes / 60 * cfg.rows + 0.5)))
-            for i = 1, n do
-                bb:paintRect(left, m.axis_y - i * step, square_w, m.cell_h, black)
+            n = math.max(1, math.min(cfg.rows, math.floor(minutes / 60 * cfg.rows + 0.5)))
+        end
+        for i = 1, cfg.rows do
+            local top = m.axis_y - i * step
+            if i <= n then
+                bb:paintRect(left, top, square_w, m.cell_h, black)
+            else
+                bb:paintRect(left + math.floor((square_w - dot) / 2),
+                    top + math.floor((m.cell_h - dot) / 2), dot, dot, black)
             end
         end
         if h % 6 == 0 or h == 23 then
