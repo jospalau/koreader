@@ -540,6 +540,10 @@ function FileSearcher:onShowSearchResults(not_cached, results, show_recent)
         _recreate_func = function() self:onShowSearchResults(not_cached) end,
     }
     self.booklist_menu.close_callback = function()
+        if _G.history_status_changed then
+            _G.history_status_changed = false
+            UIManager:broadcastEvent(require("ui/event"):new("BookshelfRefresh"))
+        end
         self:refreshFileManager()
         if self.ui.history.booklist_menu then
             self.ui.history:fetchStatuses(false)
