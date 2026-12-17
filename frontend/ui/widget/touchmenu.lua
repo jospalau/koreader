@@ -40,6 +40,125 @@ local Screen = Device.screen
 
 local DGENERIC_ICON_SIZE = G_defaults:readSetting("DGENERIC_ICON_SIZE")
 
+-- ===== Menu style: groups in the Tools tab and a light tab bar =====
+-- Switched by the flags in pagetextinfo's main.lua; without the plugin the menu is the normal one
+local Widget = require("ui/widget/widget")
+
+local function menuStyle(name)
+    local flags = package.loaded["pagetextinfo_menu_style"]
+    return flags and flags[name] or false
+end
+
+local GROUP_ROW_HEIGHT = 34   -- dp of a row in the grouped menu
+local GROUP_TITLE_HEIGHT = 26 -- dp of a group title
+local GROUPS = { "READING", "BOOKS & CLOUD", "TOOLS" }
+local GROUP_BY_ID = {
+    statistics = 1, exporter = 1, read_timer = 1, progress_sync = 1,
+    calibre = 2, cloudstorage = 2, wallabag = 2, news_downloader = 2, text_editor = 2, move_to_archive = 2,
+    profiles = 3, qrclipboard = 3, more_tools = 3,
+}
+
+-- Plugins are told apart by their name; anything unknown is a tool
+local function groupOf(item)
+    local group = item.id and GROUP_BY_ID[item.id]
+    if group then return group end
+    local text = tostring(item.text_func and item.text_func() or item.text or ""):lower()
+    if text:find("read") or text:find("rewind") or text:find("page text") or text:find("highlight") then return 1 end
+    if text:find("store") or text:find("cloud") or text:find("book") then return 2 end
+    return 3
+end
+
+-- Put the Tools tab in order of groups. In place, so that the positions used by the menu search stay right
+local function groupToolsTab(tab)
+    local is_tools = tab.id == "tools"
+    for _, item in ipairs(tab) do
+        if item.id == "more_tools" then is_tools = true end
+    end
+    if not is_tools then return end
+    local groups = {}
+    for _, item in ipairs(tab) do
+        local n = groupOf(item)
+        groups[n] = groups[n] or {}
+        table.insert(groups[n], item)
+    end
+    local i = 0
+    for n = 1, #GROUPS do
+        for k, item in ipairs(groups[n] or {}) do
+            i = i + 1
+            tab[i] = item
+            item.menu_group_title = k == 1 and GROUPS[n] or nil
+        end
+    end
+    tab.menu_grouped = true
+end
+
+local function accentColor()
+    local Common = package.loaded["reading_common"]
+    if Common and Common.colorOn() and G_reader_settings:nilOrTrue("pagetextinfo_pixel_color") then
+        return Common.uiColor("accent"), Common
+    end
+end
+
+local function fill(bb, x, y, w, h)
+    local color, Common = accentColor()
+    if color then return Common.rect(bb, x, y, w, h, color) end
+    return bb:paintRect(x, y, w, h, Blitbuffer.COLOR_BLACK)
+end
+
+-- Line under the icons: thin and gray, with a thick mark under the open tab
+local LightBarLine = Widget:extend{
+    width = 0,
+    empty_segments = nil, -- where the open tab is
+}
+
+function LightBarLine:getSize()
+    return Geom:new{ w = self.width, h = Screen:scaleBySize(3) }
+end
+
+function LightBarLine:paintTo(bb, x, y)
+    local h = self:getSize().h
+    bb:paintRect(x, y + h - Size.line.thin, self.width, Size.line.thin, Blitbuffer.COLOR_DARK_GRAY)
+    for _, segment in ipairs(self.empty_segments or {}) do
+        fill(bb, x + segment.s, y, segment.e - segment.s, h)
+    end
+end
+
+-- Title of a group, with a dotted line above all but the first one
+local GroupTitle = Widget:extend{
+    width = 0,
+    text = "",
+    rule = false,
+}
+
+function GroupTitle:init()
+    self.label = TextWidget:new{
+        text = self.text,
+        face = Font:getFace("smallinfofont", 14),
+        bold = true,
+        fgcolor = accentColor() or Blitbuffer.COLOR_BLACK,
+    }
+    self.dimen = Geom:new{ w = self.width, h = Screen:scaleBySize(GROUP_TITLE_HEIGHT) }
+end
+
+function GroupTitle:getSize()
+    return self.dimen
+end
+
+function GroupTitle:paintTo(bb, x, y)
+    local margin = Size.span.horizontal_default
+    if self.rule then
+        local dot = Screen:scaleBySize(2)
+        for xx = x + margin, x + self.width - margin - dot, 3 * dot do
+            bb:paintRect(xx, y, dot, Size.line.medium, Blitbuffer.COLOR_DARK_GRAY)
+        end
+    end
+    self.label:paintTo(bb, x + 2 * margin, y + self.dimen.h - self.label:getSize().h)
+end
+
+function GroupTitle:free()
+    self.label:free()
+end
+
 --[[
 TouchMenuItem widget
 --]]
@@ -105,6 +224,16 @@ function TouchMenuItem:init()
     -- FrameContainer default paddings minus the checked widget width
     local text_max_width = self.dimen.w - 2*Size.padding.default - checked_widget:getSize().w
     local text = getMenuText(self.item)
+    local right_arrow
+    if self.grouped and (self.item.sub_item_table or self.item.sub_item_table_func) and not BD.mirroredUILayout() then
+        text = self.item.text_func and self.item.text_func() or self.item.text
+        right_arrow = TextWidget:new{
+            text = "\u{25B8}",
+            face = self.face,
+            fgcolor = item_enabled ~= false and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY,
+        }
+        text_max_width = text_max_width - right_arrow:getSize().w - 3*Size.padding.large
+    end
     local face = self.face
     local forced_baseline, forced_height
     if self.item.font_func then
@@ -144,6 +273,15 @@ function TouchMenuItem:init()
             text_widget,
         },
     }
+
+    if right_arrow then
+        local row = self.item_frame[1]
+        local space = self.dimen.w - 2*Size.padding.default - row[1]:getSize().w - text_widget:getSize().w
+            - right_arrow:getSize().w - Size.padding.large
+        table.insert(row, HorizontalSpan:new{ width = math.max(0, space) })
+        table.insert(row, right_arrow)
+        row:resetLayout()
+    end
 
     self._underline_container = UnderlineContainer:new{
         vertical_align = "center",
@@ -374,7 +512,10 @@ function TouchMenuBar:init()
         end
 
         if k == 1 then
-            self.bar_sep = LineWidget:new{
+            self.bar_sep = menuStyle("light_bar") and LightBarLine:new{
+                width = self.width,
+                empty_segments = { { s = _start_seg, e = _end_seg } },
+            } or LineWidget:new{
                 dimen = Geom:new{
                     w = self.width,
                     h = Size.line.thick,
@@ -388,7 +529,7 @@ function TouchMenuBar:init()
         end
 
         local icon_sep = LineWidget:new{
-            style = k == 1 and "solid" or "none",
+            style = k == 1 and not menuStyle("light_bar") and "solid" or "none",
             dimen = Geom:new{
                 w = icon_sep_width,
                 h = self.height,
@@ -435,6 +576,9 @@ function TouchMenuBar:init()
                 else
                     sep.style = current_icon and "solid" or "none"
                 end
+            end
+            if menuStyle("light_bar") then -- no lines between the icons
+                for _, sep in ipairs(self.icon_seps) do sep.style = "none" end
             end
             self.menu:switchMenuTab(k)
         end
@@ -517,6 +661,13 @@ local TouchMenu = FocusManager:extend{
 }
 
 function TouchMenu:init()
+    if menuStyle("groups") then
+        for _, tab in ipairs(self.tab_item_table) do groupToolsTab(tab) end
+    end
+    if menuStyle("tight") then -- every tab and submenu
+        self.item_height = Screen:scaleBySize(GROUP_ROW_HEIGHT)
+        self.max_per_page_default = 16
+    end
     self.screen_size = Screen:getSize()
     -- We won't include self.bordersize in our width calculations, so that
     -- borders are pushed off-(screen-)width and so not visible.
@@ -695,6 +846,7 @@ function TouchMenu:init()
 
     local menu_height = self.height and math.min(self.height, self.screen_size.h) or self.screen_size.h
     local items_height = menu_height - self.bar:getSize().h - self.footer_top_margin:getSize().h - self.footer:getSize().h
+    self.items_height = items_height
     self.max_per_page = math.floor(items_height / (self.item_height + self.split_height))
 
     self.bar:switchToTab(self.last_index or 1)
@@ -704,6 +856,13 @@ function TouchMenu:updateItems(target_page, target_item_id)
     local item_table_nb = #self.item_table
     if item_table_nb == 0 then return end
     self.perpage = math.min(self.max_per_page, self.item_table.max_per_page or self.max_per_page_default)
+    local grouped = self.item_table.menu_grouped
+    local row_height = self.item_height
+    if grouped then -- tighter rows, and room for the titles
+        row_height = Screen:scaleBySize(GROUP_ROW_HEIGHT)
+        self.perpage = math.max(1, math.floor((self.items_height - #GROUPS * Screen:scaleBySize(GROUP_TITLE_HEIGHT))
+            / (row_height + self.split_height)))
+    end
     self.page_num = math.ceil(item_table_nb / self.perpage)
     if target_item_id ~= nil then -- show menu page with target item
         for i, v in ipairs(self.item_table) do
@@ -730,12 +889,20 @@ function TouchMenu:updateItems(target_page, target_item_id)
         if i <= item_table_nb then
             local item = self.item_table[i]
             item.idx = i
+            if grouped and item.menu_group_title then
+                table.insert(self.item_group, GroupTitle:new{
+                    width = self.item_width,
+                    text = item.menu_group_title,
+                    rule = c > 1,
+                })
+            end
             local item_tmp = TouchMenuItem:new{
+                grouped = grouped,
                 item = item,
                 menu = self,
                 dimen = Geom:new{
                     w = self.item_width,
-                    h = self.item_height,
+                    h = row_height,
                 },
                 show_parent = self.show_parent,
             }
@@ -744,7 +911,7 @@ function TouchMenu:updateItems(target_page, target_item_id)
                 table.insert(self.layout, {[self.cur_tab] = item_tmp}) -- for the focusmanager
             end
             if c ~= self.perpage and i ~= item_table_nb then
-                table.insert(self.item_group, item.separator and self.split_line or self.split_span)
+                table.insert(self.item_group, item.separator and not grouped and self.split_line or self.split_span)
             end
         else
             -- item not enough to fill the whole page, break out of loop

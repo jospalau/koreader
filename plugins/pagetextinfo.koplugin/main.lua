@@ -107,6 +107,15 @@ local PageTextInfo = InputContainer:extend{
     is_doc_only = false,
 }
 
+-- Style of KOReader's top menu (read by the modified touchmenu.lua). Off unless enabled in this plugin's menu;
+-- read once at load, so a change needs a restart
+local menu_style = G_reader_settings:isTrue("pagetextinfo_menu_style")
+package.loaded["pagetextinfo_menu_style"] = {
+    tight = menu_style,     -- shorter rows in every tab and submenu
+    groups = menu_style,    -- Tools tab in groups, with the arrows at the right
+    light_bar = menu_style, -- thin tab bar with a color mark under the open tab
+}
+
 PageTextInfo.readability_table = dofile("plugins/pagetextinfo.koplugin/readability_table.lua")
 PageTextInfo.genres_table = dofile("plugins/pagetextinfo.koplugin/genres_table.lua")
 
@@ -5264,6 +5273,15 @@ This is to be active only if the option flash buttons and menu items or the opti
                     end,
                 },
                 {
+                    text = _("Compact menu style"),
+                    help_text = _([[Shorter menu rows, the Tools tab in groups and a thinner tab bar. Takes effect after a restart.]]),
+                    checked_func = function() return G_reader_settings:isTrue("pagetextinfo_menu_style") end,
+                    callback = function()
+                        G_reader_settings:flipNilOrFalse("pagetextinfo_menu_style")
+                        UIManager:askForRestart()
+                    end,
+                },
+                {
                     text = _("Enable minimum flashes"),
                     checked_func = function() return self.settings:isTrue("enable_minimum_flashes") end,
                     help_text = _([[Allow to flash some elements like quick menu buttons even though the option flash buttons and menu items is not checked.]]),
@@ -5534,6 +5552,15 @@ This is to be active only if the option flash buttons and menu items or the opti
                         self.settings:saveSetting("enable_extra_refreshes", enable_extra_refreshes)
                         self.settings:flush()
                         return true
+                    end,
+                },
+                {
+                    text = _("Compact menu style"),
+                    help_text = _([[Shorter menu rows, the Tools tab in groups and a thinner tab bar. Takes effect after a restart.]]),
+                    checked_func = function() return G_reader_settings:isTrue("pagetextinfo_menu_style") end,
+                    callback = function()
+                        G_reader_settings:flipNilOrFalse("pagetextinfo_menu_style")
+                        UIManager:askForRestart()
                     end,
                 },
                 {
