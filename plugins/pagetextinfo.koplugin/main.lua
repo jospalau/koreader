@@ -2158,11 +2158,134 @@ function PageTextInfo:paintYearGraph(bb, area, data, goal, line)
     end
 end
 
+-- Time read in each hour of the day (0-23) along a year, in minutes: every saved page counts in the hour it started
+function PageTextInfo:getYearHours(year)
+    local from = os.time{ year = year, month = 1, day = 1, hour = 0 }
+    local to = os.time{ year = year + 1, month = 1, day = 1, hour = 0 }
+    local seconds = {}
+    local ok, conn = pcall(SQ3.open, DataStorage:getSettingsDir() .. "/statistics.sqlite3", "ro")
+    if ok and conn then
+        pcall(function()
+            local res = conn:exec(string.format([[
+                SELECT CAST(strftime('%%H', start_time, 'unixepoch', 'localtime') AS INTEGER), sum(duration)
+                FROM wpm_stat_data WHERE start_time >= %d AND start_time < %d GROUP BY 1;]], from, to))
+            if res then
+                for i = 1, #res[1] do seconds[tonumber(res[1][i])] = tonumber(res[2][i]) or 0 end
+            end
+        end)
+        conn:close()
+    end
+    -- the session in progress is not saved yet
+    local start = self.view and self.view.topbar and self.view.topbar.start_session_time
+    if start and start >= from and start < to then
+        local hour = tonumber(os.date("%H", start))
+        seconds[hour] = (seconds[hour] or 0) + os.time() - start
+    end
+    local data = { year = year, hours = {} }
+    for hour = 0, 23 do data.hours[hour] = (seconds[hour] or 0) / 60 end
+    return data
+end
+
+-- The other view of the graph of the year (swipe up): one column per hour of the day, the height being the only
+-- measure. Under it, the time read at night (20:00 to 04:59) and by day
+function PageTextInfo:paintYearHours(bb, area, data, line)
+    bb = self:pixelCanvas(bb)
+    local black, white = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
+    bb:paintRect(area.x, area.y, area.w, area.h, white)
+    bb:paintRect(area.x, area.y, area.w, line, black)
+    bb:paintRect(area.x, area.y + area.h - line, area.w, line, black)
+    bb:paintRect(area.x + area.w - line, area.y, line, area.h, black)
+
+    local pad = Screen:scaleBySize(8)
+    local px = math.max(2, math.floor(Screen:scaleBySize(3) / 2 + 0.5))
+    local big = px * 2
+    local function isNight(hour) return hour >= 20 or hour < 5 end
+    local function amount(minutes)
+        if minutes < 60 then return string.format("%dM", math.floor(minutes + 0.5)) end
+        return string.format("%dH", math.floor(minutes / 60 + 0.5))
+    end
+    local function right(text, y, dot)
+        self:paintPixelText(bb, area.x + area.w - pad - self:getPixelTextWidth(text, dot), y, text, dot)
+    end
+    local peak, max, night, day = 0, 0, 0, 0
+    for hour = 0, 23 do
+        local minutes = data.hours[hour]
+        if minutes > max then peak, max = hour, minutes end
+        if isNight(hour) then night = night + minutes else day = day + minutes end
+    end
+
+    self:paintPixelText(bb, area.x + pad, area.y + pad, tostring(data.year), big)
+    local row_y = area.y + pad + 7 * big + pad
+    self:paintPixelText(bb, area.x + pad, row_y, "WHEN YOU READ", px)
+    if max > 0 then
+        right(isNight(peak) and "NIGHT OWL" or peak < 12 and "EARLY BIRD" or "DAY READER", area.y + pad, big)
+        right(string.format("TOP %02d:00 / %s", peak, amount(max)), row_y, px)
+    end
+
+    -- scale in hours (minutes while no hour of the day reaches one)
+    local unit = max >= 60 and 60 or 1
+    local top, tick = math.max(1, max / unit), 1
+    for _i, step in ipairs({ 1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000 }) do
+        tick = step
+        if top / step <= 7 then break end
+    end
+    local top_value = math.ceil(top / tick) * tick
+    local suffix = unit == 60 and "H" or "M"
+    local label_w = self:getPixelTextWidth(top_value .. suffix, px)
+
+    local col = math.floor((area.w - 3 * pad - label_w) / 24)
+    local plot_x = area.x + pad + label_w + pad
+    local legend_y = area.y + area.h - pad - 7 * px
+    local axis_y = legend_y - pad - 7 * px - pad
+    local plot_h = axis_y - (row_y + 7 * px + 2 * pad)
+    local pitch = math.max(3, math.floor(plot_h / 20))
+    local rows = math.floor(plot_h / pitch)
+    if col < 3 or rows < 4 then return end -- no room
+    local side = pitch - math.max(1, math.floor(pitch / 5))
+    local bw = math.max(3, math.floor(col * 0.7))
+    local every = self:getPixelTextWidth("00", px) + 4 * px > col and 2 or 1 -- a clear gap between hours
+    -- marks of the scale: number and a dotted line
+    local full_h = rows * pitch
+    for value = 0, top_value, tick do
+        local y = axis_y - math.floor(value * full_h / top_value + 0.5)
+        local text = value == 0 and "0" or value .. suffix
+        self:paintPixelText(bb, area.x + pad + label_w - self:getPixelTextWidth(text, px), y - math.floor(7 * px / 2),
+            text, px)
+        if value > 0 then
+            for x = plot_x, plot_x + 24 * col - px, 6 * px do bb:paintRect(x, y, px, 1, black) end
+        end
+    end
+    for hour = 0, 23 do
+        local x = plot_x + hour * col
+        local minutes = data.hours[hour]
+        if minutes > 0 then
+            local bx = x + math.floor((col - bw) / 2)
+            for r = 1, math.max(1, math.floor(minutes / unit / top_value * rows + 0.5)) do
+                local y = axis_y - r * pitch
+                bb:paintRect(bx, y, bw, side, black)
+            end
+        end
+        if hour % every == 0 then
+            local label = string.format("%02d", hour)
+            self:paintPixelText(bb, x + math.floor((col - self:getPixelTextWidth(label, px)) / 2), axis_y + line + 5 * px + math.floor(pad / 2),
+                label, px)
+        end
+    end
+    bb:paintRect(plot_x, axis_y, 24 * col, line, black)
+
+    -- under the graph, the time read at night (left) and by day (right)
+    local night_text, day_text = "NIGHT 20-05: " .. amount(night), "DAY 05-20: " .. amount(day)
+    self:paintPixelText(bb, area.x + pad, legend_y, night_text, px)
+    if area.w - 2 * pad - self:getPixelTextWidth(day_text, px) > self:getPixelTextWidth(night_text, px) + pad then
+        right(day_text, legend_y, px)
+    end
+end
+
 -- Thin panel stuck to the left side, above the bottom corner: one box per day, newest on top, as the daily goal box of
 -- the top bar (outline: minutes left to the goal; solid "+N": goal reached, N minutes over; angry pixel robot: nothing
 -- read that day). A tap on the panel shows / hides the graph of the year on its right (see paintYearGraph); a tap
--- on the graph goes to the year before (after the oldest one, back to this year); a tap anywhere else or a swipe
--- closes everything
+-- on the graph goes to the year before (after the oldest one, back to this year); a swipe up on it toggles between
+-- the weeks and the hours of the day; a tap anywhere else or another swipe closes everything
 function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
     local topbar = self.view and self.view.topbar
     local goal = topbar and tonumber(topbar.daily_time_goal)
@@ -2199,6 +2322,7 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
         local year = years[year_index]
         cache[year] = cache[year] or plugin:getYearReading(goal, year)
         year_data = cache[year]
+        year_data.hours = year_data.hours or plugin:getYearHours(year).hours
     end
     local panel
     panel = InputContainer:new{
@@ -2212,7 +2336,13 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
     }
     function panel:paintTo(bb)
         local line = math.max(1, m.t)
-        if self.show_graph then plugin:paintYearGraph(bb, graph_area, year_data, goal, line) end
+        if self.show_graph then
+            if self.by_hour then
+                plugin:paintYearHours(bb, graph_area, year_data, line)
+            else
+                plugin:paintYearGraph(bb, graph_area, year_data, goal, line)
+            end
+        end
         local screen_bb = bb
         local bb = plugin:pixelCanvas(screen_bb)
         bb:paintRect(area.x, area.y, area.w, area.h, Blitbuffer.COLOR_WHITE)
@@ -2285,8 +2415,12 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
     function panel:onSwipeClose(_arg, ges)
         local pos, dir = ges and ges.pos, ges and ges.direction
         if self.show_graph and pos and pos.x >= graph_area.x and pos.y >= graph_area.y
-                and pos.y < graph_area.y + graph_area.h and (dir == "east" or dir == "west") then
-            if #years > 1 then
+                and pos.y < graph_area.y + graph_area.h
+                and (dir == "east" or dir == "west" or dir == "north") then
+            if dir == "north" then
+                self.by_hour = not self.by_hour
+                UIManager:setDirty(self, "ui", graph_area)
+            elseif #years > 1 then
                 year_index = (year_index - 1 + (dir == "east" and 1 or -1)) % #years + 1
                 loadYear()
                 UIManager:setDirty(self, "ui", graph_area)
