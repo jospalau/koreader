@@ -3013,7 +3013,7 @@ function TopBar:paintBadgeShape(bb, left, top, w, h, radius, t, filled, ink, sol
     local buf = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8A)
     local tx = ink and math.floor((w - ink.w) / 2) - ink.x
     local ty = ink and math.floor((h - ink.h) / 2) - ink.y
-    local tone = not self.no_tone and self:getToneColor()
+    local tone = self:getToneColor()
     for yy = 0, h - 1 do
         for xx = 0, w - 1 do
             -- distance from the center of the pixel to the border (negative inside)
@@ -4329,11 +4329,10 @@ function TopBar:paintToDisabled(bb, x, y)
                 x + TopBar.MARGIN_SIDES + self.goal_widget_container[1]:getSize().w / 2, Screen:getHeight())
         end
         if self.settings:nilOrTrue("page_badges") then
-            self.no_tone = true -- the page numbers stay black
             self:paintPageBadges(bb, x + math.floor(Screen:getWidth() / 2), self:getGoalBadgesCenter())
-            self.no_tone = nil
         else
-            self.current_page_widget_container:paintTo(bb, x + math.floor(Screen:getWidth() / 2), Screen:getHeight())-- - TopBar.MARGIN_BOTTOM_CURRENT_PAGE)
+            self:paintToned(self.current_page_widget_container, self.current_page_widget_container[1], bb,
+                x + math.floor(Screen:getWidth() / 2), Screen:getHeight())-- - TopBar.MARGIN_BOTTOM_CURRENT_PAGE)
         end
     end
 
@@ -4405,7 +4404,7 @@ function TopBar:paintToDisabled(bb, x, y)
     local x_pos = parent_x + parent_width + math.floor(self.chapter_pages_left_widget[1]:getSize().w / 2)
     local y_pos = Screen:getHeight()
     if not (self.ui.bookends and self.ui.bookends.enabled) and not self.settings:nilOrTrue("page_badges") then
-        self.chapter_pages_left_widget:paintTo(bb, x_pos, y_pos)
+        self:paintToned(self.chapter_pages_left_widget, self.chapter_pages_left_text, bb, x_pos, y_pos)
     end
 end
 

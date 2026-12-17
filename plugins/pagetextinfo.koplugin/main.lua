@@ -4992,27 +4992,35 @@ end
 
 -- Menu entry "Pixel dashboard": its three panels (session_book_map.lua) and, for the color, those of the center tap.
 -- Global settings, both on by default. The tone is the "Interface color" of the other views.
-function PageTextInfo:pixelDashboardMenuItem()
-    local function toggle(text, key, enabled_func)
+function PageTextInfo:pixelMenuItem(which)
+    -- off_by_default: unchecked until the user turns it on
+    local function toggle(text, key, enabled_func, off_by_default)
         return {
             text = text,
             enabled_func = enabled_func,
-            checked_func = function() return G_reader_settings:nilOrTrue(key) end,
+            checked_func = function()
+                if off_by_default then return G_reader_settings:isTrue(key) end
+                return G_reader_settings:nilOrTrue(key)
+            end,
             callback = function()
-                G_reader_settings:flipNilOrTrue(key)
+                if off_by_default then
+                    G_reader_settings:flipNilOrFalse(key)
+                else
+                    G_reader_settings:flipNilOrTrue(key)
+                end
                 G_reader_settings:flush()
+                -- repaint the page and what is on it (topbar indicators, panels) with or without color
+                local Common = package.loaded["reading_common"]
+                if Common then Common.colorOn() end -- the shared colors follow the setting first
+                UIManager:setDirty("all", "ui")
             end,
         }
     end
-    return {
-        text = _("Pixel dashboard"),
-        sub_item_table = {
-            toggle(_("Open it with the bottom left tap"), "pagetextinfo_pixel_dashboard"),
-            toggle(_("In color"), "pagetextinfo_pixel_color",
-                function() return PageTextInfo.screenHasColor() end),
-            self:uiColorMenuItem(),
-        },
-    }
+    if which == "color" then
+        return toggle(_("Color in reading views"), "pagetextinfo_pixel_color",
+            function() return PageTextInfo.screenHasColor() end)
+    end
+    return toggle(_("Pixel version of the book panel"), "pagetextinfo_pixel_dashboard", nil, true)
 end
 
 function PageTextInfo:addToMainMenu(menu_items)
@@ -5118,7 +5126,8 @@ function PageTextInfo:addToMainMenu(menu_items)
                 },
                 self:overlayColorMenuItem(),
                 self:uiColorMenuItem(),
-                self:pixelDashboardMenuItem(),
+                self:pixelMenuItem("color"),
+                self:pixelMenuItem(),
                 {
                     text_func = function()
                         return T(_("Big texts duration: %1 s"), self:getOverlayHold())
@@ -5593,7 +5602,8 @@ This is to be active only if the option flash buttons and menu items or the opti
                 },
                 self:overlayColorMenuItem(),
                 self:uiColorMenuItem(),
-                self:pixelDashboardMenuItem(),
+                self:pixelMenuItem("color"),
+                self:pixelMenuItem(),
                 {
                     text_func = function()
                         return T(_("Big texts duration: %1 s"), self:getOverlayHold())

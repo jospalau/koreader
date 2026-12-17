@@ -6246,7 +6246,7 @@ return function(PageTextInfo)
         t("getSessionWpm (before the map)")
         local ok, err = xpcall(function()
             SessionBookMap.show(self.ui, { session_wpm = session_wpm, view = view,
-                pixel_font = pixelated and G_reader_settings:nilOrTrue("pagetextinfo_pixel_dashboard")
+                pixel_font = pixelated and G_reader_settings:isTrue("pagetextinfo_pixel_dashboard")
                     and self.pixel_font or nil })
         end, debug and debug.traceback or tostring)
         t("onShowSessionBookMap total (until shown, before the paint)")
