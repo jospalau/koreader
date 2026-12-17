@@ -2015,7 +2015,7 @@ function PageTextInfo:getYearReading(goal, year)
         minutes = self:getPastYearMinutes(year, days)
     end
     local data = {
-        year = year, weeks = {}, months = {}, total = 0, days = days, goal_days = 0,
+        year = year, weeks = {}, months = {}, month_minutes = {}, total = 0, days = days, goal_days = 0,
         n_weeks = math.ceil((offset + year_days) / 7),
     }
     for yday = 1, days do
@@ -2025,6 +2025,8 @@ function PageTextInfo:getYearReading(goal, year)
         week.sum, week.days = week.sum + done, week.days + 1
         data.weeks[w] = week
         data.total = data.total + done
+        local month = tonumber(os.date("%m", os.time{ year = year, month = 1, day = yday, hour = 12 }))
+        data.month_minutes[month] = (data.month_minutes[month] or 0) + done
         if done >= goal then data.goal_days = data.goal_days + 1 end
     end
     for _w, week in pairs(data.weeks) do week.avg = week.sum / week.days end
@@ -2088,7 +2090,7 @@ function PageTextInfo:paintYearGraph(bb, area, data, goal, line)
     local plot_x = area.x + pad + label_w + pad
     local plot_w = area.x + area.w - pad - plot_x
     local plot_top = area.y + pad + header_h + 2 * pad
-    local axis_y = area.y + area.h - pad - 7 * px - pad
+    local axis_y = area.y + area.h - pad - 2 * 7 * px - 2 * px - pad -- two rows below: initial and time of the month
     local plot_h = axis_y - plot_top
     local col_w = math.floor(plot_w / data.n_weeks)
     if col_w < 3 or plot_h < 10 * px then return end -- no room
@@ -2139,8 +2141,20 @@ function PageTextInfo:paintYearGraph(bb, area, data, goal, line)
     bb:paintRect(plot_x, axis_y, plot_w, line, black)
     for month, w in ipairs(data.months) do
         local x = plot_x + (w - 1) * col_w
+        local width = ((data.months[month + 1] or data.n_weeks + 1) - w) * col_w
         bb:paintRect(x, axis_y, line, pad, black)
-        self:paintPixelText(bb, x + line + px, axis_y + pad, ("JFMAMJJASOND"):sub(month, month), px)
+        -- initial and hours read, both centred under the columns of the month. No unit (the header already gives
+        -- hours); a month with something read is at least 1; nothing for an empty month or one still to come
+        local function centred(text, y)
+            local dot = px
+            while dot > 1 and self:getPixelTextWidth(text, dot) > width - 2 do dot = dot - 1 end
+            self:paintPixelText(bb, x + math.floor((width - self:getPixelTextWidth(text, dot)) / 2), y, text, dot)
+        end
+        centred(("JFMAMJJASOND"):sub(month, month), axis_y + pad)
+        local minutes = data.month_minutes[month]
+        if minutes and minutes > 0 then
+            centred(tostring(math.max(1, math.floor(minutes / 60 + 0.5))), axis_y + pad + 7 * px + 2 * px)
+        end
     end
 end
 
@@ -2266,7 +2280,19 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
         UIManager:close(self)
         return true
     end
-    function panel:onSwipeClose()
+    -- On the graph: a swipe to the right goes to the year before, to the left to the year after (around at the
+    -- ends, like the tap). Any other swipe closes
+    function panel:onSwipeClose(_arg, ges)
+        local pos, dir = ges and ges.pos, ges and ges.direction
+        if self.show_graph and pos and pos.x >= graph_area.x and pos.y >= graph_area.y
+                and pos.y < graph_area.y + graph_area.h and (dir == "east" or dir == "west") then
+            if #years > 1 then
+                year_index = (year_index - 1 + (dir == "east" and 1 or -1)) % #years + 1
+                loadYear()
+                UIManager:setDirty(self, "ui", graph_area)
+            end
+            return true
+        end
         UIManager:close(self)
         return true
     end

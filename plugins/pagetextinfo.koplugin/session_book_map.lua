@@ -3578,17 +3578,32 @@ local ReadingStatsTable = (function()
     function RetroTrack:getSize() return self.dimen end
     function RetroTrack:paintTo(bb, x, y)
         local w, h = self.dimen.w, self.dimen.h
-        local ink = Skin.ink()
+        local ink, white = Skin.ink(), Blitbuffer.COLOR_WHITE
         bb = Skin.canvas(bb)
-        bb:paintRect(x, y, w, h, ink)
-        bb:paintRect(x + 2, y + 2, w - 4, h - 4, Blitbuffer.COLOR_WHITE)
+        -- a row of small squares, like the graphs: solid = read now, hollow = before it, a dot = still ahead
+        local side = h
+        local gap = math.max(1, math.floor(side / 5))
+        local count = math.max(1, math.floor((w + gap) / (side + gap)))
+        local x0 = x + math.floor((w - (count * (side + gap) - gap)) / 2)
+        local border = math.max(1, math.floor(side / 6))
+        local dot = math.max(2, math.floor(side / 4))
+        local from, to = count + 1, 0
         if self.first and self.last then
             local a = math.max(0, math.min(1, math.min(self.first, self.last)))
             local b = math.max(0, math.min(1, math.max(self.first, self.last)))
-            local inner = w - 4
-            local width = math.max(4, math.ceil((b - a) * inner))
-            local left = math.min(math.floor(a * inner), inner - width)
-            bb:paintRect(x + 2 + left, y + 2, width, h - 4, ink)
+            from = math.min(count, math.floor(a * count) + 1)
+            to = math.max(from, math.min(count, math.ceil(b * count))) -- at least one square
+        end
+        for i = 1, count do
+            local xx = x0 + (i - 1) * (side + gap)
+            if i <= to then
+                bb:paintRect(xx, y, side, side, ink)
+                if i < from then
+                    bb:paintRect(xx + border, y + border, side - 2 * border, side - 2 * border, white)
+                end
+            else
+                bb:paintRect(xx + math.floor((side - dot) / 2), y + math.floor((side - dot) / 2), dot, dot, ink)
+            end
         end
     end
 
@@ -4213,40 +4228,80 @@ local ReadingStatsTable = (function()
         }
     end
 
-    -- Book progress by reading day: grey what was already read, black what that day added
+    -- Book progress by reading day, drawn like the graph of the year: stacks of blocks. Hollow blocks:
+    -- already read before that day; solid: added that day. Dashed line: where the book is now
     local ProgressChart = Widget:extend{}
     function ProgressChart:getSize() return self.dimen end
     function ProgressChart:paintTo(bb, x, y)
         local w, h = self.dimen.w, self.dimen.h
-        local ink = Skin.ink()
+        local ink, white = Skin.ink(), Blitbuffer.COLOR_WHITE
         bb = Skin.canvas(bb)
-        local label_h = self.ticks[1]:getSize().h
-        local axis = self.ticks[3]:getSize().w + Screen:scaleBySize(6)
-        local top = y + math.ceil(label_h / 2)
-        local base = y + h - label_h - Screen:scaleBySize(5)
-        local plot_h = base - top
-        for i, mark in ipairs({ 0, 0.5, 1 }) do
-            local yy = base - math.floor(mark * plot_h)
-            self.ticks[i]:paintTo(bb, x, yy - math.floor(label_h / 2))
-            for xx = x + axis, x + w - 2, Screen:scaleBySize(5) do
-                bb:paintRect(xx, yy, 2, 1, ink)
+        local dot = Skin.dot(1.4) -- the dot of the small letters
+        local count = #self.days
+        if count == 0 then return end
+        local label_h = self.days[1].label:getSize().h
+        local mark_h = Screen:scaleBySize(4)
+        local base = y + h - label_h - mark_h - 2
+        -- no scale: each stack carries its percentage, so room for it is kept above the plot
+        local plot_h = base - y - label_h - 2 * dot
+
+        -- the blocks: one wide rectangle per row, 20 rows for the whole book (10 on a low graph)
+        local slot = math.floor(w / self.slots)
+        local rows = plot_h >= 20 * 6 and 20 or 10
+        local pitch = math.max(3, math.floor(plot_h / rows))
+        local side = pitch - math.max(1, math.floor(pitch / 5)) -- height of a block
+        local bw = math.max(3, math.floor(slot * 0.7))
+        local border = math.max(1, math.floor(side / 6))
+
+        local function rows_of(value)
+            return math.floor(math.max(0, math.min(1, value)) * rows + 0.5)
+        end
+        -- with many days: the percentages lose the "%" and, when still too tight, get smaller dots; the day
+        -- numbers are written every other day
+        local full_fits, short_fits, day_fits = true, true, true
+        for _, day in ipairs(self.days) do
+            if day.value:getSize().w > slot - 3 * dot then full_fits = false end
+            if day.short:getSize().w > slot - 3 * dot then short_fits = false end
+            if day.label:getSize().w > slot - dot then day_fits = false end
+        end
+        local tops = {}
+        for i, day in ipairs(self.days) do
+            local left = x + (i - 1) * slot
+            local stack_x = left + math.floor((slot - bw) / 2)
+            local now, before = rows_of(day.progress), rows_of(day.previous)
+            -- a day with something read always shows one solid square
+            if day.progress > day.previous then
+                now = math.max(now, 1)
+                before = math.min(before, now - 1)
+            end
+            for r = 1, now do
+                local yy = base - r * pitch
+                bb:paintRect(stack_x, yy, bw, side, ink)
+                if r <= before and side > 2 * border then
+                    bb:paintRect(stack_x + border, yy + border, bw - 2 * border, side - 2 * border, white)
+                end
+            end
+            tops[i] = base - now * pitch
+            -- axis mark at the start of each day, and its number (counting back from the last one)
+            bb:paintRect(left, base, 2, mark_h, ink)
+            if day_fits or (count - i) % 2 == 0 then
+                local lw = day.label:getSize().w
+                day.label:paintTo(bb, left + math.floor((slot - lw) / 2), base + mark_h + 2)
             end
         end
-        bb:paintRect(x + axis, base, w - axis, 2, ink)
-        local slot = math.floor((w - axis) / self.slots)
-        local bw = math.max(3, math.floor(slot * 0.68))
-        for i, day in ipairs(self.days) do
-            local xx = x + axis + (i - 1) * slot + math.floor((slot - bw) / 2)
-            local now = math.floor(math.max(0, math.min(1, day.progress)) * plot_h + 0.5)
-            local before = math.floor(math.max(0, math.min(1, day.previous)) * plot_h + 0.5)
-            before = math.min(before, now)
-            if before > 0 then
-                bb:paintRect(xx, base - before, bw, before, Skin.ink("light"))
-            end
-            if now > before then bb:paintRect(xx, base - now, bw, now - before, ink) end
-            local label = day.label
-            if label:getSize().w <= slot then
-                label:paintTo(bb, xx + math.floor((bw - label:getSize().w) / 2), base + Screen:scaleBySize(4))
+        bb:paintRect(x, base, w, 2, ink)
+
+        -- the percentages, from the last day backwards: one that would run into the next one is left out
+        local free_until = x + w
+        for i = count, 1, -1 do
+            local day = self.days[i]
+            local label = full_fits and day.value or short_fits and day.short or day.tiny
+            local size = label:getSize()
+            local xx = x + (i - 1) * slot + math.floor((slot - size.w) / 2)
+            xx = math.max(x, math.min(xx, x + w - size.w))
+            if xx + size.w <= free_until then
+                label:paintTo(bb, xx, tops[i] - size.h - dot)
+                free_until = xx - dot
             end
         end
     end
@@ -4370,22 +4425,24 @@ local ReadingStatsTable = (function()
                 around = math.floor((extra - 8 * more) / 2)
                 top[#top + 1] = space(around)
             end
-            local slots = 14
+            local max_days = 30
             local bars = {}
-            for i = math.min(#days, slots), 1, -1 do
+            for i = math.min(#days, max_days), 1, -1 do
                 local day, previous = days[i], days[i + 1]
                 if day.progress then
                     bars[#bars + 1] = {
                         progress = day.progress,
                         previous = previous and previous.progress or (day.progress - (day.delta_progress or 0)),
                         label = text(day.date:sub(-2), 1.4),
+                        value = text(string.format("%.0f%%", day.progress * 100), 1.4),
+                        short = text(string.format("%.0f", day.progress * 100), 1.4),
+                        tiny = text(string.format("%.0f", day.progress * 100), 1),
                     }
                 end
             end
             top[#top + 1] = chart_title
             top[#top + 1] = space(small)
-            top[#top + 1] = ProgressChart:new{ days = bars, slots = slots,
-                ticks = { text("0", 1.4), text("50", 1.4), text("100", 1.4) },
+            top[#top + 1] = ProgressChart:new{ days = bars, slots = math.max(14, #bars),
                 dimen = Geom:new{ w = width, h = chart_h } }
             top[#top + 1] = space(2 * gap + around)
         end
