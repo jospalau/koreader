@@ -668,6 +668,10 @@ function FileManagerHistory:onShowHistMBR()
     self:fetchStatusesOut(false)
     self:updateItemTable()
     self.booklist_menu.close_callback = function()
+        if _G.history_status_changed then
+            _G.history_status_changed = false
+            UIManager:broadcastEvent(require("ui/event"):new("BookshelfRefresh"))
+        end
         if self.files_updated then -- refresh Filemanager list of files
             if self.ui.file_chooser then
                 self.ui.file_chooser:refreshPath()
@@ -704,6 +708,10 @@ function FileManagerHistory:onShowHistTBR()
     self:fetchStatusesOut(false)
     self:updateItemTable()
     self.booklist_menu.close_callback = function()
+        if _G.history_status_changed then
+            _G.history_status_changed = false
+            UIManager:broadcastEvent(require("ui/event"):new("BookshelfRefresh"))
+        end
         if self.files_updated then -- refresh Filemanager list of files
             if self.ui.file_chooser then
                 self.ui.file_chooser:refreshPath()
