@@ -433,6 +433,10 @@ msgstr "カタログの更新はすでにバックグラウンドで進行中で
 msgid "Catalog refresh is already in progress."
 msgstr "カタログの更新はすでに実行中です。"
 
+# en-hash: d46f3f65b68dd7b3380c2fc9407639b4
+msgid "Catalog signature"
+msgstr "カタログの署名"
+
 # en-hash: 646e1f1324e200b3910e35ea3f015960
 msgid "Catalog source"
 msgstr "カタログソース"
@@ -821,9 +825,17 @@ msgstr "キャッシュされた README ファイルを %d 件削除しました
 msgid "Deleted '%s'."
 msgstr "'%s' を削除しました。"
 
-# en-hash: d76149b30a3ec56e39b839c43f7356e1
-msgid "Direct GitHub API"
-msgstr "直接 GitHub API"
+# en-hash: f054e6d3a522b6189fb17855c75eb2fd
+msgid "Direct GitHub API (deprecated)"
+msgstr "GitHub API 直接 (非推奨)"
+
+# en-hash: 434a92610a0a73cffac1a03be0099df3
+msgid "Direct GitHub API mode will be removed in a future version. The Storefront catalog now updates every hour.\n\nIf you rely on Direct API mode, please tell us why:\n%s"
+msgstr "GitHub API 直接モードは今後のバージョンで削除されます。Storefront カタログは1時間ごとに更新されるようになりました。\n\n直接モードが必要な場合は、理由をお知らせください：\n%s"
+
+# en-hash: c64146a64fe5f1cb82b22d589753ed36
+msgid "Direct GitHub API mode will be removed in a future version. The Storefront catalog updates every hour."
+msgstr "GitHub API 直接モードは今後のバージョンで削除されます。Storefront カタログは1時間ごとに更新されます。"
 
 # en-hash: bcfaccebf745acfd5e75351095a5394a
 msgid "Disable"
@@ -900,6 +912,10 @@ msgstr "ダウンロードオプション — %s"
 # en-hash: 7d3fa636928d0df549cd855a7386d3af
 msgid "Download options — %s (%s)"
 msgstr "ダウンロードオプション — %s (%s)"
+
+# en-hash: 5fa4cfa1a6f6266dad0f81b3fe890057
+msgid "Download verification failed. The file did not match the expected checksum."
+msgstr "ダウンロードの検証に失敗しました。ファイルが想定のチェックサムと一致しません。"
 
 # en-hash: e85285aa51f48a24767f5aad52bb0211
 msgid "Downloaded %d wallpapers (%d failed)."
@@ -1225,6 +1241,10 @@ msgstr "フォント"
 msgid "Font '%s' deleted."
 msgstr "フォント '%s' を削除しました。"
 
+# en-hash: e53d3396d2e6e10579c3f6766869ea4c
+msgid "Font catalog signature"
+msgstr "フォントカタログの署名"
+
 # en-hash: 717e550de76db6127ae7dd11389f0976
 msgid "Font files not found for %s."
 msgstr "%s のフォントファイルが見つかりません。"
@@ -1433,6 +1453,10 @@ msgstr "%s をインストール中…"
 msgid "Insufficient storage space to download %d wallpapers.\n\nRequired: %s\nAvailable: %s"
 msgstr "壁紙 %d 枚をダウンロードするための空き容量が不足しています。\n\n必要容量: %s\n利用可能: %s"
 
+# en-hash: 4bbb8f967da6d1a610596d7257179c2b
+msgid "Invalid"
+msgstr "無効"
+
 # en-hash: ce90675d97fd997c33b628127c70ee68
 msgid "Invalid archive reader"
 msgstr "無効なアーカイブリーダー"
@@ -1441,9 +1465,17 @@ msgstr "無効なアーカイブリーダー"
 msgid "Invalid extraction parameters"
 msgstr "無効な展開パラメーター"
 
+# en-hash: a85f373f79485ab7e0b1553c4310327a
+msgid "Invalid patch file name."
+msgstr "無効なパッチファイル名です。"
+
 # en-hash: e9de67466fdd1133ec97e3390e4474f0
 msgid "Invalid patch target filename."
 msgstr "パッチ対象のファイル名が無効です。"
+
+# en-hash: ca4bb0fb393180c3c02f96665eef831e
+msgid "Invalid plugin archive."
+msgstr "無効なプラグインアーカイブです。"
 
 # en-hash: eccf3939b72861834197e6233af9d5d9
 msgid "Invalid selection."
@@ -1464,6 +1496,10 @@ msgstr "1ページあたりの項目数"
 # en-hash: 344fee1b8e1e7edcd682d019ec9cdaca
 msgid "Items per page: %d"
 msgstr "1ページあたりの項目数: %d"
+
+# en-hash: 8e27deeacddc1b836ceb68cd8c2a8532
+msgid "Keep for Now"
+msgstr "今は維持"
 
 # en-hash: 6ae8e1a8a7c0ed909275ac9b2f85ab55
 msgid "Last Updated (Newest)"
@@ -1604,6 +1640,14 @@ msgstr "一致するパッチ: %s (リポジトリ: %s / %s)"
 # en-hash: 87bd468c77a1b9b62ceff408774062a9
 msgid "Matching plugin: %s — tap to cancel"
 msgstr "照合中のプラグイン: %s — タップでキャンセル"
+
+# en-hash: 5cdee6d184ca85bc5bb0de9e9c1ffbee
+msgid "Memory Conductor (experimental)"
+msgstr "Memory Conductor (試験的)"
+
+# en-hash: ed782bfa5d293d3eb3da107bbf2b8db9
+msgid "Memory Conductor is a Storefront feature that helps stop KOReader from running out of memory and closing unexpectedly.\n\nIt makes plugins take turns when they do heavy work in the background, so some tasks may start up to 30 seconds late.\n\nThis is experimental. If another plugin starts acting up, turn it off."
+msgstr "Memory Conductor は、KOReader がメモリ不足で予期せず終了するのを防ぐのに役立つ Storefront の機能です。\n\nプラグインの重いバックグラウンド処理を順番に実行するため、一部の処理の開始が最大30秒遅れることがあります。\n\nこの機能は試験的です。他のプラグインの動作がおかしくなったら、オフにしてください。"
 
 # en-hash: 1b00479b9973909bf7d7e52b0a542a08
 msgid "Minimum stars"
@@ -1913,6 +1957,10 @@ msgstr "スクリーンセーバーフォルダに壁紙が見つかりません
 msgid "None selected"
 msgstr "選択なし"
 
+# en-hash: 8dff1db0ccc7a61ba7e293a5b3124888
+msgid "Not Now"
+msgstr "後で"
+
 # en-hash: 2b8d3061f885c676130053230eb8a5d1
 msgid "Not matched with a repository."
 msgstr "リポジトリに関連付けられていません。"
@@ -1920,6 +1968,10 @@ msgstr "リポジトリに関連付けられていません。"
 # en-hash: 9ba66a9f92056682b7d86a38b4bc18c0
 msgid "Not set"
 msgstr "未設定"
+
+# en-hash: caa8ea1127b2b7c0610d7505036d25a3
+msgid "Not signed"
+msgstr "署名なし"
 
 # en-hash: b824b95a16fec03d414f383007c2418c
 msgid "Note: Archive contained extra plugin folder(s) that were skipped: %s"
@@ -1948,6 +2000,10 @@ msgstr "オフ"
 # en-hash: 3153c6cc9bfae333965e0f6ce3b2097c
 msgid "Offline Regular"
 msgstr "オフライン Regular"
+
+# en-hash: 521c36a31c2762741cf0f8890cbe05e3
+msgid "On"
+msgstr "オン"
 
 # en-hash: c3bf447eabe632720a3aa1a7ce401274
 msgid "Open"
@@ -2537,6 +2593,14 @@ msgstr "クラウドで共有"
 msgid "Share via Cloud Shortcode…"
 msgstr "クラウドのショートコードで共有…"
 
+# en-hash: 373983cd752d3cb51dd6d5f235ea2bea
+msgid "Share your screensavers at:"
+msgstr "スクリーンセーバーの共有はこちら:"
+
+# en-hash: a6b81fd617c4f1b94f83049793cac3cd
+msgid "Show QR Code"
+msgstr "QRコードを表示"
+
 # en-hash: e07a73b7f6a6887a98684040bfebc396
 msgid "Show needs update"
 msgstr "要更新のみ表示"
@@ -2677,9 +2741,21 @@ msgstr "Storefront (キュレーション)"
 msgid "Storefront cache refreshed."
 msgstr "ストアフロントのキャッシュを更新しました。"
 
+# en-hash: bcb833d9dfde0df7791c9fa25a45412b
+msgid "Storefront has an experimental feature called Memory Conductor that can help prevent this. It makes plugins take turns when they do heavy work in the background.\n\nYou can change this later in Storefront's settings."
+msgstr "Storefront には、これを防ぐのに役立つ試験的な機能「Memory Conductor」があります。プラグインの重いバックグラウンド処理を順番に実行します。\n\nこの設定は後から Storefront の設定で変更できます。"
+
 # en-hash: 979936c531edc87a0ad5e09bea0c7ef2
 msgid "Storefront is up to date (v%s)."
 msgstr "Storefrontは最新です (v%s)。"
+
+# en-hash: 8d0ce54222ba69d8e96dfb0338d1e50d
+msgid "Storefront noticed that KOReader closed unexpectedly last time. This can happen when a device runs out of memory."
+msgstr "前回、KOReader が予期せず終了したことを Storefront が検出しました。端末のメモリが不足すると起こることがあります。"
+
+# en-hash: d45b2ecc54bc0a299bef1def8f4bfb9f
+msgid "Storefront noticed that KOReader closed unexpectedly last time. Your device was low on memory."
+msgstr "前回、KOReader が予期せず終了したことを Storefront が検出しました。端末のメモリが少なくなっていました。"
 
 # en-hash: 8decbc8ca8cf516ff56a0aa25ef650e0
 msgid "Storefront refresh failed: "
@@ -2705,6 +2781,10 @@ msgstr "画面全体に合わせて拡大"
 msgid "Style: "
 msgstr "スタイル: "
 
+# en-hash: 7325cff6f2242547800514ad8720bbfe
+msgid "Submit your own"
+msgstr "自分の作品を投稿"
+
 # en-hash: b4dea082889b319864c2981cedfedb6b
 msgid "Submitting vote..."
 msgstr "投票を送信中..."
@@ -2712,6 +2792,10 @@ msgstr "投票を送信中..."
 # en-hash: df30b0a7f63ac7248425b965ff0c47b8
 msgid "Successfully updated %d item(s)."
 msgstr "%d 個の項目を更新しました。"
+
+# en-hash: 37689bfd2061f029e3f7600a10316e70
+msgid "Switch to Catalog"
+msgstr "カタログに切替"
 
 # en-hash: 5b0930e019a80668fb3a71f966038113
 msgid "Switch to installed patches"
@@ -2824,6 +2908,14 @@ msgstr "透明オーバーレイ（読書画面の上に表示）"
 # en-hash: 87c4c4558e9a94b6d2e94fe7a408b616
 msgid "Trigger on every startup (testing)"
 msgstr "起動ごとに実行 (テスト用)"
+
+# en-hash: f07c0dd201036cd5f7cf5ca90f4d9787
+msgid "Turn Off"
+msgstr "オフにする"
+
+# en-hash: 446d6a99c5be36ebd6e36c49ccf74f73
+msgid "Turn On"
+msgstr "オンにする"
 
 # en-hash: a1fa27779242b4902f7ae3bdd5c6d508
 msgid "Type"
@@ -2996,6 +3088,10 @@ msgstr "ユーザー"
 # en-hash: a07df8665a5e8ade90f822d03b1ad148
 msgid "User Installed"
 msgstr "ユーザー追加"
+
+# en-hash: 3f68e67dc6c397aaa9d1c24c356f754f
+msgid "Verified"
+msgstr "検証済み"
 
 # en-hash: c75e442b6637b50312241c2ed46ef563
 msgid "Verifying repository %s/%s..."
@@ -3240,6 +3336,10 @@ msgstr "'%s' のインストールに失敗しました。"
 # en-hash: 961f347bf5a8870fdba8d55abf430777
 msgid "err_network_failed"
 msgstr "ネットワークエラー: カタログをダウンロードできません。"
+
+# en-hash: ae37493da069bf2b7744a2844bc94baf
+msgid "err_subprocess_unavailable"
+msgstr "このデバイスではバックグラウンドダウンロードを利用できません。"
 
 # en-hash: 75a119f679c1502c27ae4eb42fec6ab7
 msgid "err_uninstall_failed"

@@ -10,7 +10,11 @@ local DB_DIRECTORY = ffiUtil.joinPath(DataStorage:getDataDir(), "cache/Storefron
 local PLUGINS_FILE = ffiUtil.joinPath(DB_DIRECTORY, "storefront_plugins.json")
 local PATCHES_FILE = ffiUtil.joinPath(DB_DIRECTORY, "storefront_patches.json")
 local FONTS_FILE = ffiUtil.joinPath(DB_DIRECTORY, "storefront_fonts.json")
-
+local CACHE_FILES = {
+    plugin = PLUGINS_FILE,
+    patch = PATCHES_FILE,
+    font = FONTS_FILE,
+}
 local _loaded = false
 local _data = {
     plugin = { fetched_at = 0, repos = {} },
@@ -37,19 +41,10 @@ local function writeJsonFile(filepath, data)
         logger.err("Storefront: failed to serialize cache", serialized)
         return false
     end
-    local temp_path = filepath .. ".tmp"
-    local file, err = io.open(temp_path, "w")
-    if not file then
-        logger.err("Storefront: failed to open temp cache file for writing", err)
-        return false
-    end
-    file:write(serialized)
-    file:close()
-    
-    local ok_rename, rename_err = os.rename(temp_path, filepath)
-    if not ok_rename then
-        logger.err("Storefront: failed to rename cache file", rename_err)
-        os.remove(temp_path)
+    -- On a full disk the old file stays in place instead of being replaced by a truncated one
+    local ok_write, write_err = require("storefront_utils").writeFileAtomic(filepath, serialized)
+    if not ok_write then
+        logger.err("Storefront: failed to write cache file", filepath, write_err)
         return false
     end
     return true
@@ -74,6 +69,21 @@ local function readJsonFile(filepath)
 end
 
 local _seeding_in_progress = false
+local _seed_deferred = false
+
+--- Whether a background catalog fetch is running (its child process is building the cache).
+---@param CatalogClient table|nil|false already-loaded storefront_net_catalog, if any
+---@return boolean
+local function isCatalogFetchRunning(CatalogClient)
+    if CatalogClient == nil then
+        CatalogClient = package.loaded["storefront_net_catalog"]
+    end
+    if type(CatalogClient) ~= "table" or type(CatalogClient.isRefreshing) ~= "function" then
+        return false
+    end
+    local ok, running = pcall(CatalogClient.isRefreshing)
+    return ok and running == true
+end
 
 local function saveCachedCount(kind, count)
     local ok_set, StorefrontSettings = pcall(require, "storefront_settings")
@@ -125,6 +135,10 @@ end
 
 function Cache.init()
     if _seeding_in_progress then return end
+    if _loaded and _seed_deferred and not isCatalogFetchRunning() then
+        -- The fetch we waited for ended without swapping in new files: seed now
+        _loaded = false
+    end
     if _loaded then
         return
     end
@@ -146,12 +160,27 @@ function Cache.init()
     local has_patches = _data.patch and _data.patch.repos and #_data.patch.repos > 0
     local has_fonts   = _data.font and _data.font.repos and #_data.font.repos > 0
     
+    _seed_deferred = false
     if not has_plugins or not has_patches or not has_fonts then
+        local ok_cat, CatalogClient = pcall(require, "storefront_net_catalog")
+        if isCatalogFetchRunning(ok_cat and CatalogClient) then
+            -- A catalog fetch is already building fresh files in its child process.
+            -- Parsing the bundled catalog here too would put both at their memory peak
+            -- together; the fetch's swap invalidates this cache when it finishes.
+            _seed_deferred = true
+            logger.info("Storefront cache incomplete, waiting for the running catalog fetch instead of seeding")
+        end
+    end
+    if (not has_plugins or not has_patches or not has_fonts) and not _seed_deferred then
         _seeding_in_progress = true
         logger.info("Storefront cache incomplete (plugins:", tostring(has_plugins), "patches:", tostring(has_patches), "fonts:", tostring(has_fonts), "), seeding from bundled catalog...")
         local ok_cat, CatalogClient = pcall(require, "storefront_net_catalog")
         if ok_cat and CatalogClient and CatalogClient.loadBundledCatalog then
-            CatalogClient.loadBundledCatalog()
+            CatalogClient.loadBundledCatalog({
+                plugin = has_plugins,
+                patch = has_patches,
+                font = has_fonts,
+            })
             plugins_data = readJsonFile(PLUGINS_FILE)
             if plugins_data then _data.plugin = plugins_data end
             patches_data = readJsonFile(PATCHES_FILE)
@@ -169,6 +198,16 @@ function Cache.init()
             saveCachedCount(k, #_data[k].repos)
         end
     end
+end
+function Cache.peekCount(kind)
+    kind = kind or "plugin"
+    if _loaded and _data[kind] and type(_data[kind].repos) == "table" then
+        return #_data[kind].repos
+    end
+    local path = CACHE_FILES[kind]
+    if not path then return 0 end
+    local data = readJsonFile(path)
+    return data and type(data.repos) == "table" and #data.repos or 0
 end
 
 function Cache.purgeMem()
@@ -266,6 +305,7 @@ function Cache.storeRepos(kind, repos, custom_fetched_at, custom_generated_ts)
             record.category = tostring(repo.category or "Serif")
             record.license = tostring(repo.license or "OFL")
             record.download_url = tostring(repo.download_url or "")
+            record.digest = type(repo.digest) == "string" and repo.digest or nil
         end
         table.insert(list, record)
     end
@@ -428,6 +468,46 @@ function Cache.countRepos(kind)
     return _data[kind] and _data[kind].repos and #_data[kind].repos or 0
 end
 
+-- Mirrors is_installable_patch_path() in tools/build_catalog.py; keep the two in sync.
+local DEV_FOLDER_NAMES = {
+    spec = true, specs = true, test = true, tests = true,
+    tools = true, scripts = true, [".github"] = true,
+}
+local DEV_FILENAMES = { ["spec_helper.lua"] = true, ["spec_runner.lua"] = true }
+
+---True for test/build code shipped inside patch repos (spec/, tests/, *_spec.lua, ...).
+---@param path string|nil repo-relative path
+---@return boolean
+function Cache.isDevLuaPath(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local normalized = path:gsub("\\", "/"):lower()
+    for segment in normalized:gmatch("([^/]+)/") do
+        if DEV_FOLDER_NAMES[segment] then return true end
+    end
+    local filename = (normalized:match("([^/]+)$") or normalized):gsub("%.disabled$", "")
+    return DEV_FILENAMES[filename] == true
+        or filename:match("_spec%.lua$") ~= nil
+        or filename:match("_test%.lua$") ~= nil
+end
+
+---True when a repo path is a user patch KOReader would run: frontend/userpatch.lua
+---only executes "<digits>-<name>.lua" (".disabled" is how users switch one off).
+---@param path string|nil repo-relative path
+---@return boolean
+function Cache.isInstallablePatchPath(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local filename = path:gsub("\\", "/"):match("([^/]+)$")
+    if not filename then return false end
+    local base = filename:gsub("%.disabled$", "")
+    if not base:match("^%d+%-.+%.lua$") then return false end
+    return not Cache.isDevLuaPath(path)
+end
+
+local function isInstallableEntry(entry)
+    return type(entry) == "table"
+        and Cache.isInstallablePatchPath(entry.path ~= "" and entry.path or entry.filename)
+end
+
 function Cache.storePatchFiles(repo_id, entries, source_pushed_at, skip_save)
     repo_id = tonumber(repo_id)
     if not repo_id then return end
@@ -442,16 +522,19 @@ function Cache.storePatchFiles(repo_id, entries, source_pushed_at, skip_save)
     local patch_files = {}
     if entries then
         for _, entry in ipairs(entries) do
-            table.insert(patch_files, {
-                path = tostring(entry.path or ""),
-                filename = tostring(entry.filename or ""),
-                branch = tostring(entry.branch or ""),
-                sha = tostring(entry.sha or ""),
-                size = tonumber(entry.size) or 0,
-                download_url = tostring(entry.download_url or ""),
-                fetched_at = fetched_at,
-                source_pushed_at = tostring(source_pushed_at or ""),
-            })
+            -- Every writer (catalog import, tree refetch, patch manager) passes through here.
+            if isInstallableEntry(entry) then
+                table.insert(patch_files, {
+                    path = tostring(entry.path or ""),
+                    filename = tostring(entry.filename or ""),
+                    branch = tostring(entry.branch or ""),
+                    sha = tostring(entry.sha or ""),
+                    size = tonumber(entry.size) or 0,
+                    download_url = tostring(entry.download_url or ""),
+                    fetched_at = fetched_at,
+                    source_pushed_at = tostring(source_pushed_at or ""),
+                })
+            end
         end
     end
     repo.patch_files = patch_files
@@ -501,7 +584,10 @@ function Cache.listPatchFiles(repo_id)
     end
     local copy = {}
     for _, file in ipairs(repo.patch_files) do
-        table.insert(copy, file)
+        -- Rows cached before the filter existed may still hold dev/helper files.
+        if isInstallableEntry(file) then
+            table.insert(copy, file)
+        end
     end
     table.sort(copy, function(a, b)
         return tostring(a.filename):lower() < tostring(b.filename):lower()

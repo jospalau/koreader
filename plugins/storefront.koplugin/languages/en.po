@@ -326,6 +326,9 @@ msgstr "Catalog refresh is already in progress in the background."
 msgid "Catalog refresh is already in progress."
 msgstr "Catalog refresh is already in progress."
 
+msgid "Catalog signature"
+msgstr "Catalog signature"
+
 msgid "Catalog source"
 msgstr "Catalog source"
 
@@ -617,8 +620,14 @@ msgstr "Deleted %d cached README file(s); %d failed."
 msgid "Deleted '%s'."
 msgstr "Deleted '%s'."
 
-msgid "Direct GitHub API"
-msgstr "Direct GitHub API"
+msgid "Direct GitHub API (deprecated)"
+msgstr "Direct GitHub API (deprecated)"
+
+msgid "Direct GitHub API mode will be removed in a future version. The Storefront catalog now updates every hour.\n\nIf you rely on Direct API mode, please tell us why:\n%s"
+msgstr "Direct GitHub API mode will be removed in a future version. The Storefront catalog now updates every hour.\n\nIf you rely on Direct API mode, please tell us why:\n%s"
+
+msgid "Direct GitHub API mode will be removed in a future version. The Storefront catalog updates every hour."
+msgstr "Direct GitHub API mode will be removed in a future version. The Storefront catalog updates every hour."
 
 msgid "Disable"
 msgstr "Disable"
@@ -676,6 +685,9 @@ msgstr "Download options — %s"
 
 msgid "Download options — %s (%s)"
 msgstr "Download options — %s (%s)"
+
+msgid "Download verification failed. The file did not match the expected checksum."
+msgstr "Download verification failed. The file did not match the expected checksum."
 
 msgid "Downloaded %d wallpapers (%d failed)."
 msgstr "Downloaded %d wallpapers (%d failed)."
@@ -920,6 +932,9 @@ msgstr "Font"
 msgid "Font '%s' deleted."
 msgstr "Font '%s' deleted."
 
+msgid "Font catalog signature"
+msgstr "Font catalog signature"
+
 msgid "Font files not found for %s."
 msgstr "Font files not found for %s."
 
@@ -1076,14 +1091,23 @@ msgstr "Installing %s…"
 msgid "Insufficient storage space to download %d wallpapers.\n\nRequired: %s\nAvailable: %s"
 msgstr "Insufficient storage space to download %d wallpapers.\n\nRequired: %s\nAvailable: %s"
 
+msgid "Invalid"
+msgstr "Invalid"
+
 msgid "Invalid archive reader"
 msgstr "Invalid archive reader"
 
 msgid "Invalid extraction parameters"
 msgstr "Invalid extraction parameters"
 
+msgid "Invalid patch file name."
+msgstr "Invalid patch file name."
+
 msgid "Invalid patch target filename."
 msgstr "Invalid patch target filename."
+
+msgid "Invalid plugin archive."
+msgstr "Invalid plugin archive."
 
 msgid "Invalid selection."
 msgstr "Invalid selection."
@@ -1099,6 +1123,9 @@ msgstr "Items per page"
 
 msgid "Items per page: %d"
 msgstr "Items per page: %d"
+
+msgid "Keep for Now"
+msgstr "Keep for Now"
 
 msgid "Last Updated (Newest)"
 msgstr "Last Updated (Newest)"
@@ -1204,6 +1231,12 @@ msgstr "Matching patches: %s (repos: %s / %s)"
 
 msgid "Matching plugin: %s — tap to cancel"
 msgstr "Matching plugin: %s — tap to cancel"
+
+msgid "Memory Conductor (experimental)"
+msgstr "Memory Conductor (experimental)"
+
+msgid "Memory Conductor is a Storefront feature that helps stop KOReader from running out of memory and closing unexpectedly.\n\nIt makes plugins take turns when they do heavy work in the background, so some tasks may start up to 30 seconds late.\n\nThis is experimental. If another plugin starts acting up, turn it off."
+msgstr "Memory Conductor is a Storefront feature that helps stop KOReader from running out of memory and closing unexpectedly.\n\nIt makes plugins take turns when they do heavy work in the background, so some tasks may start up to 30 seconds late.\n\nThis is experimental. If another plugin starts acting up, turn it off."
 
 msgid "Minimum stars"
 msgstr "Minimum stars"
@@ -1436,11 +1469,17 @@ msgstr "No wallpapers found in your screensavers folder.\n\nBrowse the Screensav
 msgid "None selected"
 msgstr "None selected"
 
+msgid "Not Now"
+msgstr "Not Now"
+
 msgid "Not matched with a repository."
 msgstr "Not matched with a repository."
 
 msgid "Not set"
 msgstr "Not set"
+
+msgid "Not signed"
+msgstr "Not signed"
 
 msgid "Note: Archive contained extra plugin folder(s) that were skipped: %s"
 msgstr "Note: Archive contained extra plugin folder(s) that were skipped: %s"
@@ -1462,6 +1501,9 @@ msgstr "Off"
 
 msgid "Offline Regular"
 msgstr "Offline Regular"
+
+msgid "On"
+msgstr "On"
 
 msgid "Open"
 msgstr "Open"
@@ -1904,6 +1946,12 @@ msgstr "Share Cloud"
 msgid "Share via Cloud Shortcode…"
 msgstr "Share via Cloud Shortcode…"
 
+msgid "Share your screensavers at:"
+msgstr "Share your screensavers at:"
+
+msgid "Show QR Code"
+msgstr "Show QR Code"
+
 msgid "Show needs update"
 msgstr "Show needs update"
 
@@ -2009,8 +2057,17 @@ msgstr "Storefront (Curated)"
 msgid "Storefront cache refreshed."
 msgstr "Storefront cache refreshed."
 
+msgid "Storefront has an experimental feature called Memory Conductor that can help prevent this. It makes plugins take turns when they do heavy work in the background.\n\nYou can change this later in Storefront's settings."
+msgstr "Storefront has an experimental feature called Memory Conductor that can help prevent this. It makes plugins take turns when they do heavy work in the background.\n\nYou can change this later in Storefront's settings."
+
 msgid "Storefront is up to date (v%s)."
 msgstr "Storefront is up to date (v%s)."
+
+msgid "Storefront noticed that KOReader closed unexpectedly last time. This can happen when a device runs out of memory."
+msgstr "Storefront noticed that KOReader closed unexpectedly last time. This can happen when a device runs out of memory."
+
+msgid "Storefront noticed that KOReader closed unexpectedly last time. Your device was low on memory."
+msgstr "Storefront noticed that KOReader closed unexpectedly last time. Your device was low on memory."
 
 msgid "Storefront refresh failed: "
 msgstr "Storefront refresh failed: "
@@ -2030,11 +2087,17 @@ msgstr "Stretch image to fill entire screen"
 msgid "Style: "
 msgstr "Style: "
 
+msgid "Submit your own"
+msgstr "Submit your own"
+
 msgid "Submitting vote..."
 msgstr "Submitting vote..."
 
 msgid "Successfully updated %d item(s)."
 msgstr "Successfully updated %d item(s)."
+
+msgid "Switch to Catalog"
+msgstr "Switch to Catalog"
 
 msgid "Switch to installed patches"
 msgstr "Switch to installed patches"
@@ -2119,6 +2182,12 @@ msgstr "Transparent overlay (page content visible behind)"
 
 msgid "Trigger on every startup (testing)"
 msgstr "Trigger on every startup (testing)"
+
+msgid "Turn Off"
+msgstr "Turn Off"
+
+msgid "Turn On"
+msgstr "Turn On"
 
 msgid "Type"
 msgstr "Type"
@@ -2248,6 +2317,9 @@ msgstr "User"
 
 msgid "User Installed"
 msgstr "User Installed"
+
+msgid "Verified"
+msgstr "Verified"
 
 msgid "Verifying repository %s/%s..."
 msgstr "Verifying repository %s/%s..."
@@ -2431,6 +2503,9 @@ msgstr "Installation failed for '%s'."
 
 msgid "err_network_failed"
 msgstr "Network error: Unable to download catalog."
+
+msgid "err_subprocess_unavailable"
+msgstr "Background downloads are not available on this device."
 
 msgid "err_uninstall_failed"
 msgstr "Uninstallation failed for '%s'."

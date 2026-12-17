@@ -433,6 +433,10 @@ msgstr "Katalog-Aktualisierung läuft bereits im Hintergrund."
 msgid "Catalog refresh is already in progress."
 msgstr "Katalogaktualisierung läuft bereits."
 
+# en-hash: d46f3f65b68dd7b3380c2fc9407639b4
+msgid "Catalog signature"
+msgstr "Katalogsignatur"
+
 # en-hash: 646e1f1324e200b3910e35ea3f015960
 msgid "Catalog source"
 msgstr "Katalog-Quelle"
@@ -821,9 +825,17 @@ msgstr "%d zwischengespeicherte README-Datei(en) gelöscht; %d fehlgeschlagen."
 msgid "Deleted '%s'."
 msgstr "'%s' gelöscht."
 
-# en-hash: d76149b30a3ec56e39b839c43f7356e1
-msgid "Direct GitHub API"
-msgstr "Direkte GitHub-API"
+# en-hash: f054e6d3a522b6189fb17855c75eb2fd
+msgid "Direct GitHub API (deprecated)"
+msgstr "Direkte GitHub-API (veraltet)"
+
+# en-hash: 434a92610a0a73cffac1a03be0099df3
+msgid "Direct GitHub API mode will be removed in a future version. The Storefront catalog now updates every hour.\n\nIf you rely on Direct API mode, please tell us why:\n%s"
+msgstr "Der direkte GitHub-API-Modus wird in einer künftigen Version entfernt. Der Storefront-Katalog wird jetzt stündlich aktualisiert.\n\nWenn du auf den Modus angewiesen bist, sag uns bitte warum:\n%s"
+
+# en-hash: c64146a64fe5f1cb82b22d589753ed36
+msgid "Direct GitHub API mode will be removed in a future version. The Storefront catalog updates every hour."
+msgstr "Der direkte GitHub-API-Modus wird in einer künftigen Version entfernt. Der Storefront-Katalog wird stündlich aktualisiert."
 
 # en-hash: bcfaccebf745acfd5e75351095a5394a
 msgid "Disable"
@@ -900,6 +912,10 @@ msgstr "Download-Optionen — %s"
 # en-hash: 7d3fa636928d0df549cd855a7386d3af
 msgid "Download options — %s (%s)"
 msgstr "Download-Optionen — %s (%s)"
+
+# en-hash: 5fa4cfa1a6f6266dad0f81b3fe890057
+msgid "Download verification failed. The file did not match the expected checksum."
+msgstr "Download-Prüfung fehlgeschlagen. Die Datei passt nicht zur erwarteten Prüfsumme."
 
 # en-hash: e85285aa51f48a24767f5aad52bb0211
 msgid "Downloaded %d wallpapers (%d failed)."
@@ -1225,6 +1241,10 @@ msgstr "Schriftart"
 msgid "Font '%s' deleted."
 msgstr "Schriftart '%s' gelöscht."
 
+# en-hash: e53d3396d2e6e10579c3f6766869ea4c
+msgid "Font catalog signature"
+msgstr "Schriftkatalog-Signatur"
+
 # en-hash: 717e550de76db6127ae7dd11389f0976
 msgid "Font files not found for %s."
 msgstr "Schriftdateien für %s nicht gefunden."
@@ -1433,6 +1453,10 @@ msgstr "%s wird installiert…"
 msgid "Insufficient storage space to download %d wallpapers.\n\nRequired: %s\nAvailable: %s"
 msgstr "Nicht genügend Speicherplatz, um %d Hintergrundbilder herunterzuladen.\n\nErforderlich: %s\nVerfügbar: %s"
 
+# en-hash: 4bbb8f967da6d1a610596d7257179c2b
+msgid "Invalid"
+msgstr "Ungültig"
+
 # en-hash: ce90675d97fd997c33b628127c70ee68
 msgid "Invalid archive reader"
 msgstr "Ungültiger Archivleser"
@@ -1441,9 +1465,17 @@ msgstr "Ungültiger Archivleser"
 msgid "Invalid extraction parameters"
 msgstr "Ungültige Entpackungsparameter"
 
+# en-hash: a85f373f79485ab7e0b1553c4310327a
+msgid "Invalid patch file name."
+msgstr "Ungültiger Patch-Dateiname."
+
 # en-hash: e9de67466fdd1133ec97e3390e4474f0
 msgid "Invalid patch target filename."
 msgstr "Ungültiger Ziel-Dateiname für Patch."
+
+# en-hash: ca4bb0fb393180c3c02f96665eef831e
+msgid "Invalid plugin archive."
+msgstr "Ungültiges Plugin-Archiv."
 
 # en-hash: eccf3939b72861834197e6233af9d5d9
 msgid "Invalid selection."
@@ -1464,6 +1496,10 @@ msgstr "Einträge pro Seite"
 # en-hash: 344fee1b8e1e7edcd682d019ec9cdaca
 msgid "Items per page: %d"
 msgstr "Einträge pro Seite: %d"
+
+# en-hash: 8e27deeacddc1b836ceb68cd8c2a8532
+msgid "Keep for Now"
+msgstr "Vorerst behalten"
 
 # en-hash: 6ae8e1a8a7c0ed909275ac9b2f85ab55
 msgid "Last Updated (Newest)"
@@ -1604,6 +1640,14 @@ msgstr "Passende Patches: %s (Repos: %s / %s)"
 # en-hash: 87bd468c77a1b9b62ceff408774062a9
 msgid "Matching plugin: %s — tap to cancel"
 msgstr "Plugin verknüpfen: %s — zum Abbrechen tippen"
+
+# en-hash: 5cdee6d184ca85bc5bb0de9e9c1ffbee
+msgid "Memory Conductor (experimental)"
+msgstr "Memory Conductor (experimentell)"
+
+# en-hash: ed782bfa5d293d3eb3da107bbf2b8db9
+msgid "Memory Conductor is a Storefront feature that helps stop KOReader from running out of memory and closing unexpectedly.\n\nIt makes plugins take turns when they do heavy work in the background, so some tasks may start up to 30 seconds late.\n\nThis is experimental. If another plugin starts acting up, turn it off."
+msgstr "Memory Conductor ist eine Storefront-Funktion, die verhindern hilft, dass KOReader der Speicher ausgeht und es sich unerwartet schließt.\n\nPlugins wechseln sich bei aufwendiger Hintergrundarbeit ab, daher starten manche Aufgaben bis zu 30 Sekunden später.\n\nDies ist experimentell. Falls ein anderes Plugin Probleme macht, schalte es aus."
 
 # en-hash: 1b00479b9973909bf7d7e52b0a542a08
 msgid "Minimum stars"
@@ -1913,6 +1957,10 @@ msgstr "Keine Hintergrundbilder im Bildschirmschoner-Ordner gefunden.\n\nDurchsu
 msgid "None selected"
 msgstr "Keine ausgewählt"
 
+# en-hash: 8dff1db0ccc7a61ba7e293a5b3124888
+msgid "Not Now"
+msgstr "Nicht jetzt"
+
 # en-hash: 2b8d3061f885c676130053230eb8a5d1
 msgid "Not matched with a repository."
 msgstr "Nicht mit einem Repository verknüpft."
@@ -1920,6 +1968,10 @@ msgstr "Nicht mit einem Repository verknüpft."
 # en-hash: 9ba66a9f92056682b7d86a38b4bc18c0
 msgid "Not set"
 msgstr "Nicht gesetzt"
+
+# en-hash: caa8ea1127b2b7c0610d7505036d25a3
+msgid "Not signed"
+msgstr "Nicht signiert"
 
 # en-hash: b824b95a16fec03d414f383007c2418c
 msgid "Note: Archive contained extra plugin folder(s) that were skipped: %s"
@@ -1948,6 +2000,10 @@ msgstr "Aus"
 # en-hash: 3153c6cc9bfae333965e0f6ce3b2097c
 msgid "Offline Regular"
 msgstr "Offline-Normal"
+
+# en-hash: 521c36a31c2762741cf0f8890cbe05e3
+msgid "On"
+msgstr "An"
 
 # en-hash: c3bf447eabe632720a3aa1a7ce401274
 msgid "Open"
@@ -2537,6 +2593,14 @@ msgstr "Cloud-Freigabe"
 msgid "Share via Cloud Shortcode…"
 msgstr "Über Cloud-Shortcode teilen…"
 
+# en-hash: 373983cd752d3cb51dd6d5f235ea2bea
+msgid "Share your screensavers at:"
+msgstr "Teile deine Bildschirmschoner unter:"
+
+# en-hash: a6b81fd617c4f1b94f83049793cac3cd
+msgid "Show QR Code"
+msgstr "QR-Code zeigen"
+
 # en-hash: e07a73b7f6a6887a98684040bfebc396
 msgid "Show needs update"
 msgstr "Zeige ausstehende Updates"
@@ -2677,9 +2741,21 @@ msgstr "Storefront (Kuratiert)"
 msgid "Storefront cache refreshed."
 msgstr "Storefront-Cache aktualisiert."
 
+# en-hash: bcb833d9dfde0df7791c9fa25a45412b
+msgid "Storefront has an experimental feature called Memory Conductor that can help prevent this. It makes plugins take turns when they do heavy work in the background.\n\nYou can change this later in Storefront's settings."
+msgstr "Storefront hat eine experimentelle Funktion namens Memory Conductor, die das verhindern kann. Plugins wechseln sich damit bei aufwendiger Hintergrundarbeit ab.\n\nDu kannst das später in den Storefront-Einstellungen ändern."
+
 # en-hash: 979936c531edc87a0ad5e09bea0c7ef2
 msgid "Storefront is up to date (v%s)."
 msgstr "Storefront ist aktuell (v%s)."
+
+# en-hash: 8d0ce54222ba69d8e96dfb0338d1e50d
+msgid "Storefront noticed that KOReader closed unexpectedly last time. This can happen when a device runs out of memory."
+msgstr "Storefront hat bemerkt, dass KOReader sich letztes Mal unerwartet geschlossen hat. Das kann passieren, wenn einem Gerät der Speicher ausgeht."
+
+# en-hash: d45b2ecc54bc0a299bef1def8f4bfb9f
+msgid "Storefront noticed that KOReader closed unexpectedly last time. Your device was low on memory."
+msgstr "Storefront hat bemerkt, dass KOReader sich letztes Mal unerwartet geschlossen hat. Dein Gerät hatte wenig Speicher."
 
 # en-hash: 8decbc8ca8cf516ff56a0aa25ef650e0
 msgid "Storefront refresh failed: "
@@ -2705,6 +2781,10 @@ msgstr "Bild auf den gesamten Bildschirm strecken"
 msgid "Style: "
 msgstr "Stil: "
 
+# en-hash: 7325cff6f2242547800514ad8720bbfe
+msgid "Submit your own"
+msgstr "Eigene einreichen"
+
 # en-hash: b4dea082889b319864c2981cedfedb6b
 msgid "Submitting vote..."
 msgstr "Stimme abgeben..."
@@ -2712,6 +2792,10 @@ msgstr "Stimme abgeben..."
 # en-hash: df30b0a7f63ac7248425b965ff0c47b8
 msgid "Successfully updated %d item(s)."
 msgstr "%d Element(e) erfolgreich aktualisiert."
+
+# en-hash: 37689bfd2061f029e3f7600a10316e70
+msgid "Switch to Catalog"
+msgstr "Zum Katalog"
 
 # en-hash: 5b0930e019a80668fb3a71f966038113
 msgid "Switch to installed patches"
@@ -2824,6 +2908,14 @@ msgstr "Transparentes Overlay (Seiteninhalt dahinter sichtbar)"
 # en-hash: 87c4c4558e9a94b6d2e94fe7a408b616
 msgid "Trigger on every startup (testing)"
 msgstr "Bei jedem Start auslösen (Testen)"
+
+# en-hash: f07c0dd201036cd5f7cf5ca90f4d9787
+msgid "Turn Off"
+msgstr "Ausschalten"
+
+# en-hash: 446d6a99c5be36ebd6e36c49ccf74f73
+msgid "Turn On"
+msgstr "Einschalten"
 
 # en-hash: a1fa27779242b4902f7ae3bdd5c6d508
 msgid "Type"
@@ -2996,6 +3088,10 @@ msgstr "Benutzer"
 # en-hash: a07df8665a5e8ade90f822d03b1ad148
 msgid "User Installed"
 msgstr "Benutzer"
+
+# en-hash: 3f68e67dc6c397aaa9d1c24c356f754f
+msgid "Verified"
+msgstr "Verifiziert"
 
 # en-hash: c75e442b6637b50312241c2ed46ef563
 msgid "Verifying repository %s/%s..."
@@ -3240,6 +3336,10 @@ msgstr "Installation von '%s' fehlgeschlagen."
 # en-hash: 961f347bf5a8870fdba8d55abf430777
 msgid "err_network_failed"
 msgstr "Netzwerkfehler: Katalog konnte nicht heruntergeladen werden."
+
+# en-hash: ae37493da069bf2b7744a2844bc94baf
+msgid "err_subprocess_unavailable"
+msgstr "Downloads im Hintergrund sind auf diesem Gerät nicht verfügbar."
 
 # en-hash: 75a119f679c1502c27ae4eb42fec6ab7
 msgid "err_uninstall_failed"

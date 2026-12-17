@@ -15,21 +15,21 @@ local function getHttpModule(url)
     return require("socket.http")
 end
 
-local ok_cfg, StorefrontConfig = pcall(require, "storefront_config")
-if not ok_cfg then
-    ok_cfg, StorefrontConfig = pcall(require, "storefront_configuration")
-end
-if not ok_cfg then
-    StorefrontConfig = {}
-end
-
 local CatalogClient = {}
+
+-- Cache files are written with full error checks, so a full disk leaves a missing
+-- file (and the previous cache) rather than a truncated one that fails to decode.
+local function writeChecked(path, content, mode)
+    return require("storefront_utils").writeFileChecked(path, content, mode)
+end
+local function writeAtomic(path, content, mode)
+    return require("storefront_utils").writeFileAtomic(path, content, mode)
+end
 
 local DEFAULT_CATALOG_URL = "https://ultimatejimmy.github.io/storefront.koplugin/catalog.json"
 local USER_AGENT = "Mozilla/5.0 (compatible; KOReader-Storefront/1.0)"
 
 local StorefrontSettings = require("storefront_settings")
-local CATALOG_URL_KEY = "catalog_url"
 local CATALOG_ETAG_KEY = "catalog_etag"
 
 -- In the catalog subprocess, ETags go to this table instead of settings: the child's
@@ -96,14 +96,27 @@ function CatalogClient.clearStoredEtag()
     StorefrontSettings:flush()
 end
 
+-- The catalog URL used to be overridable by hand-editing settings. Clear any
+-- leftover value so those devices go back to the official catalog.
+if StorefrontSettings:readSetting("catalog_url") ~= nil then
+    StorefrontSettings:delSetting("catalog_url")
+    CatalogClient.clearStoredEtag()
+end
+
+-- Screensaver catalogs: the Storefront CDN first, then GitHub Pages and raw GitHub
+-- (see storefront_mirrors). An unreachable CDN is skipped for a while.
+local Mirrors = require("storefront_mirrors")
+local CDN_SCREENSAVER_CATALOG_URL = Mirrors.CDN_BASE .. "/screensavers.unified.lite.json"
+local CDN_RB_CATALOG_URL = Mirrors.CDN_BASE .. "/readerbackdrop.lite.json"
+local CDN_COLLECTIONS_CATALOG_URL = Mirrors.CDN_BASE .. "/collections.lite.json"
 local DEFAULT_SCREENSAVER_CATALOG_URL = "https://ultimatejimmy.github.io/storefront-screensavers/screensavers.unified.lite.json"
 local FALLBACK_SCREENSAVER_CATALOG_URL = "https://raw.githubusercontent.com/ultimatejimmy/storefront-screensavers/main/screensavers.unified.lite.json"
 local LEGACY_SCREENSAVER_CATALOG_URL = "https://ultimatejimmy.github.io/storefront-screensavers/screensavers.lite.json"
 local SCREENSAVER_CATALOG_ETAG_KEY = "screensaver_catalog_etag"
 local SCREENSAVER_CATALOG_LAST_FETCHED_KEY = "screensaver_catalog_last_fetched"
 
-local DEFAULT_RB_CATALOG_URL = "https://raw.githubusercontent.com/ultimatejimmy/storefront-screensavers/main/readerbackdrop.lite.json"
-local FALLBACK_RB_CATALOG_URL = "https://ultimatejimmy.github.io/storefront-screensavers/readerbackdrop.lite.json"
+local DEFAULT_RB_CATALOG_URL = "https://ultimatejimmy.github.io/storefront-screensavers/readerbackdrop.lite.json"
+local FALLBACK_RB_CATALOG_URL = "https://raw.githubusercontent.com/ultimatejimmy/storefront-screensavers/main/readerbackdrop.lite.json"
 local RB_CATALOG_ETAG_KEY = "readerbackdrop_catalog_etag"
 
 local DEFAULT_COLLECTIONS_CATALOG_URL = "https://ultimatejimmy.github.io/storefront-screensavers/collections.lite.json"
@@ -241,25 +254,7 @@ function CatalogClient.setLastFetchedScreensavers(timestamp)
 end
 
 function CatalogClient.getCatalogUrl()
-    local saved = StorefrontSettings:readSetting(CATALOG_URL_KEY)
-    if type(saved) == "string" and saved ~= "" then
-        return saved
-    end
-    if StorefrontConfig.catalog_url and StorefrontConfig.catalog_url ~= "" then
-        return StorefrontConfig.catalog_url
-    end
     return DEFAULT_CATALOG_URL
-end
-
-function CatalogClient.setCatalogUrl(url)
-    url = url and url:gsub("^%s+", ""):gsub("%s+$", "") or ""
-    if url == "" or url == DEFAULT_CATALOG_URL then
-        StorefrontSettings:delSetting(CATALOG_URL_KEY)
-    else
-        StorefrontSettings:saveSetting(CATALOG_URL_KEY, url)
-    end
-    CatalogClient.clearStoredEtag()
-    StorefrontSettings:flush()
 end
 
 local function newTableSink(target)
@@ -279,7 +274,7 @@ end
 
 local FALLBACK_CATALOG_URL = "https://raw.githubusercontent.com/ultimatejimmy/storefront.koplugin/main/catalog.json"
 
-local function requestWithRedirects(target_url, sink_fn, extra_headers)
+local function requestOnceWithRedirects(target_url, sink_fn, extra_headers)
     local socketutil = require("socketutil")
     local current_url = target_url
     local max_redirects = 5
@@ -374,16 +369,121 @@ local function requestWithRedirects(target_url, sink_fn, extra_headers)
     return false, "too many redirects", nil
 end
 
+-- Skips the CDN while it is marked unreachable, and marks it so after a
+-- connection failure; every other URL is requested exactly as before.
+local function requestWithRedirects(target_url, sink_fn, extra_headers)
+    if Mirrors.isCdn(target_url) and not Mirrors.cdnAvailable() then
+        return false, 0, nil
+    end
+    local ok, code, headers = requestOnceWithRedirects(target_url, sink_fn, extra_headers)
+    if not ok then Mirrors.noteFailure(target_url, code) end
+    return ok, code, headers
+end
+
+--- Like saveEtag, for numbers: goes through the parent when in the subprocess.
+local function saveNumber(key, value)
+    if CatalogClient._count_sink then
+        CatalogClient._count_sink[key] = string.format("%.0f", value)
+        return
+    end
+    StorefrontSettings:saveSetting(key, value)
+    StorefrontSettings:flush()
+end
+
+-- A mismatch is shown as invalid only after this many checks in a row, spread
+-- over at least this long. GitHub Pages caches files for 10 minutes, so right
+-- after a rebuild it can serve a new catalog with the previous signature.
+local MISMATCH_CHECKS = 3
+local MISMATCH_SECONDS = 30 * 60
+
+--- Records a mismatch. Returns true once it has lasted too long to be caching.
+local function mismatchPersists(prefix)
+    local now = os.time()
+    local count = (tonumber(StorefrontSettings:readSetting(prefix .. "mismatch_count")) or 0) + 1
+    local since = tonumber(StorefrontSettings:readSetting(prefix .. "mismatch_since")) or 0
+    -- Start over on the first mismatch, or if the device clock went backwards.
+    if count == 1 or since > now then
+        count, since = 1, now
+        saveNumber(prefix .. "mismatch_since", since)
+    end
+    saveNumber(prefix .. "mismatch_count", count)
+    return count >= MISMATCH_CHECKS and now - since >= MISMATCH_SECONDS
+end
+
+--- Checks a catalog's signature and records the result for Settings.
+--- Informational for now: nothing is blocked, and no error here affects the fetch.
+--- @param kind string "catalog" or "fonts"
+local function checkCatalogSignature(catalog_url, catalog_sha256, kind)
+    local prefix = kind .. "_sig_"
+    local ok, err = pcall(function()
+        local Trust = require("storefront_catalog_trust")
+        local chunks = {}
+        local sig_url = Trust.sigUrlFor(catalog_url)
+        if sig_url then
+            local req_ok, res_code = requestWithRedirects(sig_url, function()
+                chunks = {}
+                return newTableSink(chunks)
+            end)
+            local code = tonumber(res_code)
+            if code == 404 then
+                chunks = {}
+            elseif not (req_ok and code == 200) then
+                -- Couldn't ask. Keep the previous result.
+                logger.warn("Storefront: could not fetch " .. kind .. " signature", tostring(res_code))
+                return
+            end
+        end
+
+        local started = os.clock()
+        local status, info = Trust.verify(catalog_sha256, table.concat(chunks),
+            StorefrontSettings:readSetting(prefix .. "last_generated_at"),
+            kind == "fonts" and Trust.FONT_KEYS or Trust.KEYS)
+        local ms = math.floor((os.clock() - started) * 1000)
+
+        if status == "mismatch" then
+            -- Keep showing the previous result until it's clear this isn't caching.
+            if mismatchPersists(prefix) then
+                saveEtag(prefix .. "status", "invalid")
+            end
+        else
+            saveEtag(prefix .. "status", status)
+            saveNumber(prefix .. "mismatch_count", 0)
+        end
+        saveNumber(prefix .. "check_ms", ms)
+        if status == "verified" then
+            saveNumber(prefix .. "last_generated_at", info)
+        end
+        local msg = string.format("Storefront: %s signature %s in %d ms%s", kind, status, ms,
+            status == "verified" and "" or (" (" .. tostring(info) .. ")"))
+        logger.info(msg)
+        if StorefrontLogger then StorefrontLogger.info(msg) end
+    end)
+    if not ok then
+        logger.warn("Storefront: " .. kind .. " signature check failed:", tostring(err))
+        saveEtag(prefix .. "status", "error")
+    end
+end
+
+--- After a failed signature check, download the catalog again even if it hasn't
+--- changed: a "not modified" reply would leave the failure showing indefinitely.
+local function signatureNeedsRecheck(kind)
+    local status = StorefrontSettings:readSetting(kind .. "_sig_status")
+    return status == "invalid" or status == "error"
+        or (tonumber(StorefrontSettings:readSetting(kind .. "_sig_mismatch_count")) or 0) > 0
+end
+
 function CatalogClient.fetchCatalog(url_to_fetch)
     local urls_to_try = {}
-    local primary_url = url_to_fetch or CatalogClient.getCatalogUrl()
+    -- Only the official catalog and its official fallback are ever fetched.
+    local primary_url = (url_to_fetch == FALLBACK_CATALOG_URL) and FALLBACK_CATALOG_URL or DEFAULT_CATALOG_URL
     table.insert(urls_to_try, primary_url)
     if primary_url ~= FALLBACK_CATALOG_URL then
         table.insert(urls_to_try, FALLBACK_CATALOG_URL)
     end
 
     local etag = nil
-    if Cache.countRepos("plugin") > 0 then
+    local cache_peek = Cache.peekCount or Cache.countRepos
+    if cache_peek("plugin") > 0 and not signatureNeedsRecheck("catalog") then
         etag = CatalogClient.getStoredEtag()
     end
 
@@ -414,6 +514,8 @@ function CatalogClient.fetchCatalog(url_to_fetch)
             local body = table.concat(response_body)
             local ok_dec, parsed = pcall(json.decode, body)
             if ok_dec and type(parsed) == "table" and parsed.plugins then
+                local ok_sha, sha = pcall(function() return require("ffi/sha2").sha256(body) end)
+                if ok_sha then checkCatalogSignature(target_url, sha, "catalog") end
                 return parsed, nil
             else
                 logger.warn("Storefront catalog decode error from", target_url)
@@ -429,16 +531,18 @@ function CatalogClient.fetchCatalog(url_to_fetch)
     return nil, last_err
 end
 
-function CatalogClient.updateCacheFromCatalog(catalog_data, is_bundled)
+function CatalogClient.updateCacheFromCatalog(catalog_data, is_bundled, preserve_kinds)
     if not catalog_data or type(catalog_data) ~= "table" then
         return false, "invalid catalog format"
     end
-    
-    local plugins = catalog_data.plugins or {}
-    local patches = catalog_data.patches or {}
-    local fonts   = catalog_data.fonts or {}
-    
-    if #plugins == 0 or (not is_bundled and #plugins < 100 and Cache.countRepos("plugin") >= 100) then
+
+    preserve_kinds = type(preserve_kinds) == "table" and preserve_kinds or {}
+    local plugins = preserve_kinds.plugin and {} or (catalog_data.plugins or {})
+    local patches = preserve_kinds.patch and {} or (catalog_data.patches or {})
+    local fonts = preserve_kinds.font and {} or (catalog_data.fonts or {})
+
+    if not preserve_kinds.plugin
+       and (#plugins == 0 or (not is_bundled and #plugins < 100 and Cache.countRepos("plugin") >= 100)) then
         local existing_plugins = Cache.listRepos("plugin")
         if existing_plugins and #existing_plugins > 0 then
             logger.warn("Storefront: catalog update has incomplete plugins (#=" .. tostring(#plugins) .. "), preserving " .. tostring(#existing_plugins) .. " cached plugins")
@@ -446,14 +550,14 @@ function CatalogClient.updateCacheFromCatalog(catalog_data, is_bundled)
         end
     end
 
-    if #patches == 0 then
+    if not preserve_kinds.patch and #patches == 0 then
         local existing_patches = Cache.listRepos("patch")
         if existing_patches and #existing_patches > 0 then
             patches = existing_patches
         end
     end
 
-    if #fonts == 0 then
+    if not preserve_kinds.font and #fonts == 0 then
         local existing_fonts = Cache.listRepos("font")
         if existing_fonts and #existing_fonts > 0 then
             fonts = existing_fonts
@@ -464,16 +568,18 @@ function CatalogClient.updateCacheFromCatalog(catalog_data, is_bundled)
     local catalog_gen_ts = tonumber(catalog_data.generated_timestamp) or (is_bundled and 0 or os.time())
     logger.info("Storefront: updating cache from static catalog", "plugins:", #plugins, "patches:", #patches, "fonts:", #fonts, "is_bundled:", tostring(is_bundled))
 
-    
-    -- Store plugin repositories
-    Cache.storeRepos("plugin", plugins, custom_fetched_at, catalog_gen_ts)
-    
-    -- Store patch repositories
-    Cache.storeRepos("patch", patches, custom_fetched_at, catalog_gen_ts)
-    
-    -- Store font repositories
-    Cache.storeRepos("font", fonts, custom_fetched_at, catalog_gen_ts)
-    
+    if not preserve_kinds.plugin then
+        Cache.storeRepos("plugin", plugins, custom_fetched_at, catalog_gen_ts)
+    end
+
+    if not preserve_kinds.patch then
+        Cache.storeRepos("patch", patches, custom_fetched_at, catalog_gen_ts)
+    end
+
+    if not preserve_kinds.font then
+        Cache.storeRepos("font", fonts, custom_fetched_at, catalog_gen_ts)
+    end
+
     -- Store patch file metadata for patch repositories
     local has_patch_files = false
     for _, repo in ipairs(patches) do
@@ -487,20 +593,22 @@ function CatalogClient.updateCacheFromCatalog(catalog_data, is_bundled)
     if has_patch_files and Cache.savePatchFiles then
         Cache.savePatchFiles()
     end
-    
+
     return true, nil
 end
 
 function CatalogClient.fetchCatalogToFile(url_to_fetch, dest_path)
     local urls_to_try = {}
-    local primary_url = url_to_fetch or CatalogClient.getCatalogUrl()
+    -- Only the official catalog and its official fallback are ever fetched.
+    local primary_url = (url_to_fetch == FALLBACK_CATALOG_URL) and FALLBACK_CATALOG_URL or DEFAULT_CATALOG_URL
     table.insert(urls_to_try, primary_url)
     if primary_url ~= FALLBACK_CATALOG_URL then
         table.insert(urls_to_try, FALLBACK_CATALOG_URL)
     end
 
     local etag = nil
-    if Cache.countRepos("plugin") > 0 then
+    local cache_peek = Cache.peekCount or Cache.countRepos
+    if cache_peek("plugin") > 0 and not signatureNeedsRecheck("catalog") then
         etag = CatalogClient.getStoredEtag()
     end
 
@@ -538,6 +646,8 @@ function CatalogClient.fetchCatalogToFile(url_to_fetch, dest_path)
             if type(new_etag) == "string" and new_etag ~= "" then
                 CatalogClient.setStoredEtag(new_etag)
             end
+            local sha = require("storefront_verify").hashFile(dest_path, "sha256")
+            if sha then checkCatalogSignature(target_url, sha, "catalog") end
             return true, "updated"
         else
             os.remove(dest_path)
@@ -552,6 +662,7 @@ end
 
 function CatalogClient.fetchScreensaverCatalogToFile(dest_path)
     local urls_to_try = {
+        CDN_SCREENSAVER_CATALOG_URL,
         DEFAULT_SCREENSAVER_CATALOG_URL,
         FALLBACK_SCREENSAVER_CATALOG_URL,
         LEGACY_SCREENSAVER_CATALOG_URL,
@@ -568,7 +679,7 @@ function CatalogClient.fetchScreensaverCatalogToFile(dest_path)
     local last_err = "No screensaver catalog URLs attempted"
     for _, target_url in ipairs(urls_to_try) do
         local extra_headers = nil
-        if etag and etag ~= "" and target_url == DEFAULT_SCREENSAVER_CATALOG_URL then
+        if etag and etag ~= "" and target_url == urls_to_try[1] then
             extra_headers = { ["If-None-Match"] = etag }
         end
 
@@ -609,8 +720,10 @@ function CatalogClient.fetchScreensaverCatalogToFile(dest_path)
         else
             os.remove(dest_path)
             local err_str = tonumber(res_code) and ("HTTP " .. tostring(res_code)) or tostring(res_code)
-            logger.warn("Storefront screensaver catalog fetch error from", target_url, err_str)
-            if StorefrontLogger then StorefrontLogger.warn("Storefront: screensavers catalog fetch error from " .. tostring(target_url) .. ": " .. tostring(err_str)) end
+            local is_last_url = (target_url == urls_to_try[#urls_to_try])
+            local log_fn = is_last_url and logger.warn or logger.info
+            log_fn("Storefront: screensaver catalog fetch error from", target_url, err_str)
+            if StorefrontLogger then (is_last_url and StorefrontLogger.warn or StorefrontLogger.info)("Storefront: screensavers catalog fetch error from " .. tostring(target_url) .. ": " .. tostring(err_str)) end
             last_err = err_str
         end
     end
@@ -620,6 +733,7 @@ end
 
 function CatalogClient.fetchReaderBackdropCatalogToFile(dest_path)
     local urls_to_try = {
+        CDN_RB_CATALOG_URL,
         DEFAULT_RB_CATALOG_URL,
         FALLBACK_RB_CATALOG_URL,
     }
@@ -635,7 +749,7 @@ function CatalogClient.fetchReaderBackdropCatalogToFile(dest_path)
     local last_err = "No ReaderBackdrop catalog URLs attempted"
     for _, target_url in ipairs(urls_to_try) do
         local extra_headers = nil
-        if etag and etag ~= "" and target_url == DEFAULT_RB_CATALOG_URL then
+        if etag and etag ~= "" and target_url == urls_to_try[1] then
             extra_headers = { ["If-None-Match"] = etag }
         end
 
@@ -676,8 +790,10 @@ function CatalogClient.fetchReaderBackdropCatalogToFile(dest_path)
         else
             os.remove(dest_path)
             local err_str = tonumber(res_code) and ("HTTP " .. tostring(res_code)) or tostring(res_code)
-            logger.warn("Storefront: ReaderBackdrop catalog fetch error from", target_url, err_str)
-            if StorefrontLogger then StorefrontLogger.warn("Storefront: ReaderBackdrop catalog fetch error from " .. tostring(target_url) .. ": " .. tostring(err_str)) end
+            local is_last_url = (target_url == urls_to_try[#urls_to_try])
+            local log_fn = is_last_url and logger.warn or logger.info
+            log_fn("Storefront: ReaderBackdrop catalog fetch error from", target_url, err_str)
+            if StorefrontLogger then (is_last_url and StorefrontLogger.warn or StorefrontLogger.info)("Storefront: ReaderBackdrop catalog fetch error from " .. tostring(target_url) .. ": " .. tostring(err_str)) end
             last_err = err_str
         end
     end
@@ -687,6 +803,7 @@ end
 
 function CatalogClient.fetchCollectionsCatalogToFile(dest_path)
     local urls_to_try = {
+        CDN_COLLECTIONS_CATALOG_URL,
         DEFAULT_COLLECTIONS_CATALOG_URL,
         FALLBACK_COLLECTIONS_CATALOG_URL,
     }
@@ -702,7 +819,7 @@ function CatalogClient.fetchCollectionsCatalogToFile(dest_path)
     local last_err = "No collections catalog URLs attempted"
     for _, target_url in ipairs(urls_to_try) do
         local extra_headers = nil
-        if etag and etag ~= "" and target_url == DEFAULT_COLLECTIONS_CATALOG_URL then
+        if etag and etag ~= "" and target_url == urls_to_try[1] then
             extra_headers = { ["If-None-Match"] = etag }
         end
 
@@ -743,8 +860,10 @@ function CatalogClient.fetchCollectionsCatalogToFile(dest_path)
         else
             os.remove(dest_path)
             local err_str = tonumber(res_code) and ("HTTP " .. tostring(res_code)) or tostring(res_code)
-            logger.warn("Storefront: collections catalog fetch error from", target_url, err_str)
-            if StorefrontLogger then StorefrontLogger.warn("Storefront: collections catalog fetch error from " .. tostring(target_url) .. ": " .. tostring(err_str)) end
+            local is_last_url = (target_url == urls_to_try[#urls_to_try])
+            local log_fn = is_last_url and logger.warn or logger.info
+            log_fn("Storefront: collections catalog fetch error from", target_url, err_str)
+            if StorefrontLogger then (is_last_url and StorefrontLogger.warn or StorefrontLogger.info)("Storefront: collections catalog fetch error from " .. tostring(target_url) .. ": " .. tostring(err_str)) end
             last_err = err_str
         end
     end
@@ -784,7 +903,7 @@ function CatalogClient.fetchFontsCatalogToFile(dest_path)
     }
 
     local etag = nil
-    if CatalogClient.hasDedicatedFontsCatalog() then
+    if CatalogClient.hasDedicatedFontsCatalog() and not signatureNeedsRecheck("fonts") then
         etag = CatalogClient.getStoredFontsCatalogEtag()
     end
 
@@ -828,12 +947,16 @@ function CatalogClient.fetchFontsCatalogToFile(dest_path)
                 CatalogClient.setStoredFontsCatalogEtag(new_etag)
             end
             if StorefrontLogger then StorefrontLogger.info("Storefront: fonts catalog downloaded successfully (HTTP 200)") end
+            local sha = require("storefront_verify").hashFile(dest_path, "sha256")
+            if sha then checkCatalogSignature(target_url, sha, "fonts") end
             return true, "updated"
         else
             os.remove(dest_path)
             local err_str = tonumber(res_code) and ("HTTP " .. tostring(res_code)) or tostring(res_code)
-            logger.warn("Storefront: fonts catalog fetch error from", target_url, err_str)
-            if StorefrontLogger then StorefrontLogger.warn("Storefront: fonts catalog fetch error from " .. tostring(target_url) .. ": " .. tostring(err_str)) end
+            local is_last_url = (target_url == urls_to_try[#urls_to_try])
+            local log_fn = is_last_url and logger.warn or logger.info
+            log_fn("Storefront: fonts catalog fetch error from", target_url, err_str)
+            if StorefrontLogger then (is_last_url and StorefrontLogger.warn or StorefrontLogger.info)("Storefront: fonts catalog fetch error from " .. tostring(target_url) .. ": " .. tostring(err_str)) end
             last_err = err_str
         end
     end
@@ -934,8 +1057,9 @@ function CatalogClient.fetchFontPreviewsBundleToFile(dest_path)
 end
 
 function CatalogClient.fetchCollectionsCatalog(url_to_fetch)
-    local urls_to_try = {
-        url_to_fetch or DEFAULT_COLLECTIONS_CATALOG_URL,
+    local urls_to_try = url_to_fetch and { url_to_fetch, FALLBACK_COLLECTIONS_CATALOG_URL } or {
+        CDN_COLLECTIONS_CATALOG_URL,
+        DEFAULT_COLLECTIONS_CATALOG_URL,
         FALLBACK_COLLECTIONS_CATALOG_URL,
     }
     local final_cat_path = DataStorage:getDataDir() .. "/cache/storefront_collections_catalog.json"
@@ -1017,8 +1141,9 @@ end
 
 
 function CatalogClient.fetchScreensaverCatalog(url_to_fetch)
-    local urls_to_try = {
-        url_to_fetch or DEFAULT_SCREENSAVER_CATALOG_URL,
+    local urls_to_try = url_to_fetch and { url_to_fetch, FALLBACK_SCREENSAVER_CATALOG_URL } or {
+        CDN_SCREENSAVER_CATALOG_URL,
+        DEFAULT_SCREENSAVER_CATALOG_URL,
         FALLBACK_SCREENSAVER_CATALOG_URL,
     }
     local final_cat_path = DataStorage:getDataDir() .. "/cache/storefront_screensavers_catalog.json"
@@ -1216,11 +1341,9 @@ function CatalogClient.processCatalogDataToStaging(catalog_data, staging_plugins
     plugin_list = nil
     plugin_data = nil
     if not ok_p then return false, "plugin json encode failed" end
-    local fp, err_p = io.open(staging_plugins_file, "w")
-    if not fp then return false, "failed to write staging plugins" end
-    fp:write(ser_p)
-    fp:close()
+    local ok_wp, err_wp = writeChecked(staging_plugins_file, ser_p)
     ser_p = nil
+    if not ok_wp then return false, "failed to write staging plugins: " .. tostring(err_wp) end
     collectgarbage("collect")
 
     -- 2. Patches Stage: process and write second, then release
@@ -1310,11 +1433,9 @@ function CatalogClient.processCatalogDataToStaging(catalog_data, staging_plugins
     patch_list = nil
     patch_data = nil
     if not ok_pt then return false, "patch json encode failed" end
-    local fpt, err_pt = io.open(staging_patches_file, "w")
-    if not fpt then return false, "failed to write staging patches" end
-    fpt:write(ser_pt)
-    fpt:close()
+    local ok_wpt, err_wpt = writeChecked(staging_patches_file, ser_pt)
     ser_pt = nil
+    if not ok_wpt then return false, "failed to write staging patches: " .. tostring(err_wpt) end
     collectgarbage("collect")
 
     -- 3. Fonts Stage: process and write third, then release
@@ -1393,6 +1514,7 @@ function CatalogClient.processFontsDataToStaging(fonts, staging_fonts_file, fetc
             stars = tonumber(repo.stargazers_count) or tonumber(repo.stars) or 0,
             downloads = tonumber(repo.downloads) or 0,
             download_url = tostring(repo.download_url or ""),
+            digest = type(repo.digest) == "string" and repo.digest or nil,
             html_url = tostring(repo.html_url or ""),
             fetched_at = fetched_at,
             data = repo,
@@ -1407,11 +1529,9 @@ function CatalogClient.processFontsDataToStaging(fonts, staging_fonts_file, fetc
     font_list = nil
     font_data = nil
     if not ok_f then return false, "font json encode failed" end
-    local ff, err_f = io.open(staging_fonts_file, "w")
-    if not ff then return false, "failed to write staging fonts" end
-    ff:write(ser_f)
-    ff:close()
+    local ok_wf, err_wf = writeChecked(staging_fonts_file, ser_f)
     ser_f = nil
+    if not ok_wf then return false, "failed to write staging fonts: " .. tostring(err_wf) end
     collectgarbage("collect")
     return true, nil
 end
@@ -1424,6 +1544,7 @@ function CatalogClient.extractFontPreviewsArchive(bundle_path, target_dir)
     if not (ok_arch and Archiver and Archiver.Reader) then
         return false
     end
+    local Guard = require("storefront_extract_guard")
     local extracted_any = false
     pcall(function()
         local reader = Archiver.Reader:new()
@@ -1432,7 +1553,7 @@ function CatalogClient.extractFontPreviewsArchive(bundle_path, target_dir)
             for entry in reader:iterate() do
                 if entry.mode == "file" then
                     local f_path = entry.path
-                    if f_path:match("%.ttf$") or f_path:match("%.otf$") then
+                    if (f_path:match("%.ttf$") or f_path:match("%.otf$")) and Guard.isSafeRelPath(f_path) then
                         local dst_sub = target_dir .. "/" .. f_path
                         local parent = dst_sub:match("^(.*)/")
                         if parent and parent ~= "" then util.makePath(parent) end
@@ -1463,6 +1584,13 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
         local StorefrontUtils = require("storefront_utils")
         local is_low, avail_kb = StorefrontUtils.isLowMemory()
         if is_low then
+            local ok_cond, Conductor = pcall(require, "storefront_conductor")
+            if ok_cond and Conductor and Conductor.reclaimMemory then
+                Conductor.reclaimMemory("soft", "storefront")
+                is_low, avail_kb = StorefrontUtils.isLowMemory()
+            end
+        end
+        if is_low then
             local msg = string.format("Storefront: available memory is critically low (%d KB), skipping background catalog fetch to prevent OOM", avail_kb or 0)
             logger.warn(msg)
             if StorefrontLogger then StorefrontLogger.warn(msg) end
@@ -1489,7 +1617,7 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
     local ok_ffi, ffiutil = pcall(require, "ffi/util")
     if not ok_ffi then ok_ffi, ffiutil = pcall(require, "ffiutil") end
 
-    local target_url = url_to_fetch or CatalogClient.getCatalogUrl()
+    local target_url = CatalogClient.getCatalogUrl()
     local ss_target_url = DEFAULT_SCREENSAVER_CATALOG_URL
     logger.info("Storefront: starting background catalog fetch from", target_url, "and screensavers from", ss_target_url)
     if StorefrontLogger then
@@ -1527,117 +1655,8 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
     os.remove(staging_previews_bundle)
 
     if not (ok_ffi and ffiutil and ffiutil.runInSubProcess) then
-        logger.warn("Storefront: ffiutil.runInSubProcess unavailable, falling back to sync catalog fetch")
-        local ok_dl, catalog_data_or_err = pcall(function() return CatalogClient.fetchCatalog(target_url) end)
-        local ok_ss, ss_data_or_err = pcall(function() return CatalogClient.fetchScreensaverCatalog() end)
-
-        local main_not_mod = (ok_dl and catalog_data_or_err == "not_modified")
-        local ss_not_mod = (ok_ss and ss_data_or_err == "not_modified")
-
-        if main_not_mod and ss_not_mod then
-            CatalogClient.setLastFetchedScreensavers(os.time())
-            local ok_c, Cache = pcall(require, "storefront_cache")
-            if ok_c and Cache and Cache.touchLastFetched then
-                Cache.touchLastFetched(os.time())
-            end
-            logger.info("Storefront: catalog unchanged (HTTP 304 Not Modified)")
-            if StorefrontLogger then StorefrontLogger.info("Storefront: catalog unchanged (HTTP 304 Not Modified)") end
-            if callback then callback(true, "not_modified") end
-            return
-        end
-
-        local updated = false
-        if ok_dl and catalog_data_or_err ~= "not_modified" and catalog_data_or_err then
-            local ok_update, err_update = CatalogClient.updateCacheFromCatalog(catalog_data_or_err)
-            if ok_update then updated = true end
-        end
-
-        if ok_ss and ss_data_or_err ~= "not_modified" and type(ss_data_or_err) == "table" and #ss_data_or_err > 0 then
-            local ser_ss_ok, ser_ss = pcall(json.encode, ss_data_or_err)
-            if ser_ss_ok and ser_ss then
-                local sf = io.open(final_screensavers_file, "w")
-                if sf then
-                    sf:write(ser_ss)
-                    sf:close()
-                    updated = true
-                    CatalogClient.setLastFetchedScreensavers(os.time())
-                    pcall(function()
-                        local ok_ss_ui, StorefrontScreensavers = pcall(require, "storefront_screensavers_ui")
-                        if ok_ss_ui and StorefrontScreensavers and StorefrontScreensavers.invalidateMemCache then
-                            StorefrontScreensavers.invalidateMemCache()
-                        end
-                    end)
-                end
-            end
-        end
-
-        -- Sync-fetch ReaderBackdrop catalog
-        local rb_not_mod = false
-        pcall(function()
-            local ok_rb, rb_status = CatalogClient.fetchReaderBackdropCatalogToFile(final_rb_file)
-            if ok_rb and rb_status == "updated" then
-                updated = true
-                CatalogClient.setLastFetchedScreensavers(os.time())
-                pcall(function()
-                    local ok_ss_ui, StorefrontScreensavers = pcall(require, "storefront_screensavers_ui")
-                    if ok_ss_ui and StorefrontScreensavers and StorefrontScreensavers.invalidateMemCache then
-                        StorefrontScreensavers.invalidateMemCache()
-                    end
-                end)
-                if StorefrontLogger then StorefrontLogger.info("Storefront: ReaderBackdrop catalog synced (sync fallback)") end
-            elseif ok_rb and rb_status == "not_modified" then
-                rb_not_mod = true
-            end
-        end)
-
-        -- Sync-fetch fonts catalog and previews bundle
-        local fonts_not_mod = false
-        local fp_not_mod = false
-        pcall(function()
-            local ok_f, f_status = CatalogClient.fetchFontsCatalogToFile(staging_raw_fonts)
-            if ok_f and f_status == "updated" then
-                local ff_raw = io.open(staging_raw_fonts, "rb")
-                if ff_raw then
-                    local f_content = ff_raw:read("*all")
-                    ff_raw:close()
-                    os.remove(staging_raw_fonts)
-                    local ok_dec_f, parsed_f = pcall(json.decode, f_content)
-                    local fonts_arr = ok_dec_f and type(parsed_f) == "table" and (parsed_f.fonts or parsed_f.repos or (#parsed_f > 0 and parsed_f or nil))
-                    if type(fonts_arr) == "table" and #fonts_arr > 0 and CatalogClient.processFontsDataToStaging(fonts_arr, staging_fonts_file, os.time()) then
-                        os.remove(final_fonts_file)
-                        if os.rename(staging_fonts_file, final_fonts_file) then
-                            updated = true
-                            _has_dedicated_fonts_cache = true
-                            Cache.invalidate()
-                        end
-                    end
-                end
-            elseif ok_f and f_status == "not_modified" then
-                fonts_not_mod = true
-            end
-            os.remove(staging_raw_fonts)
-
-            local ok_fp, fp_status = CatalogClient.fetchFontPreviewsBundleToFile(staging_previews_bundle)
-            if ok_fp and fp_status == "updated" then
-                if CatalogClient.extractFontPreviewsArchive(staging_previews_bundle, DataStorage:getDataDir() .. "/cache/Storefront/font_previews") then
-                    updated = true
-                    local ok_sli, StorefrontListItem = pcall(require, "storefront_list_item")
-                    if ok_sli and StorefrontListItem and StorefrontListItem.clearFontFacePathCache then
-                        StorefrontListItem.clearFontFacePathCache()
-                    end
-                end
-                os.remove(staging_previews_bundle)
-            elseif ok_fp and fp_status == "not_modified" then
-                fp_not_mod = true
-            end
-        end)
-
-        if updated or main_not_mod or ss_not_mod or rb_not_mod or fonts_not_mod or fp_not_mod then
-            if callback then callback(true, updated and "updated" or "not_modified") end
-        else
-            local err_str = type(catalog_data_or_err) == "string" and catalog_data_or_err or tostring(catalog_data_or_err)
-            if callback then callback(false, "Sync catalog fetch failed: " .. err_str) end
-        end
+        logger.warn("Storefront: ffiutil.runInSubProcess unavailable, skipping catalog fetch to avoid blocking the UI thread")
+        if callback then callback(false, "subprocess_unavailable") end
         return
     end
 
@@ -1668,21 +1687,25 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
 
             local used_bundled = false
             if not ok_dl and not main_not_mod then
-                logger.warn("Storefront: remote catalog download failed (" .. tostring(dl_status_or_err) .. "), attempting fallback to bundled catalog")
-                local bundled_path = CatalogClient.getBundledCatalogPath()
-                if bundled_path then
-                    local bf = io.open(bundled_path, "rb")
-                    if bf then
-                        local df = io.open(staging_raw_catalog, "wb")
-                        if df then
-                            df:write(bf:read("*all"))
-                            df:close()
-                            ok_dl = true
-                            dl_status_or_err = "updated"
-                            used_bundled = true
+                local cache_peek = Cache.peekCount or Cache.countRepos
+                local has_cached_catalog = (cache_peek("plugin") or 0) > 0
+                    or (cache_peek("patch") or 0) > 0
+                if has_cached_catalog then
+                    logger.warn("Storefront: remote catalog download failed (" .. tostring(dl_status_or_err) .. "), preserving populated catalog cache")
+                else
+                    logger.warn("Storefront: remote catalog download failed (" .. tostring(dl_status_or_err) .. "), attempting fallback to bundled catalog")
+                    local bundled_path = CatalogClient.getBundledCatalogPath()
+                    if bundled_path then
+                        local bf = io.open(bundled_path, "rb")
+                        if bf then
+                            if writeChecked(staging_raw_catalog, bf:read("*all"), "wb") then
+                                ok_dl = true
+                                dl_status_or_err = "updated"
+                                used_bundled = true
+                            end
+                            bf:close()
+                            collectgarbage("collect")
                         end
-                        bf:close()
-                        collectgarbage("collect")
                     end
                 end
             end
@@ -1926,15 +1949,22 @@ function CatalogClient.fetchAndUpdateCacheAsync(url_to_fetch, callback, is_backg
                 if not sf then return false end
                 local df, d_err = io.open(dest, "wb")
                 if not df then sf:close(); return false end
-                
-                while true do
+
+                local copy_ok = true
+                while copy_ok do
                     local chunk = sf:read(16384)
                     if not chunk then break end
-                    df:write(chunk)
+                    copy_ok = df:write(chunk) ~= nil
                 end
-                
+                copy_ok = copy_ok and df:flush() ~= nil
                 sf:close()
-                df:close()
+                copy_ok = (df:close() ~= nil) and copy_ok
+                if not copy_ok then
+                    -- Never leave a truncated cache file behind; the next read reseeds instead
+                    os.remove(dest)
+                    logger.warn("Storefront: failed to copy staged cache file into place:", dest)
+                    return false
+                end
                 os.remove(src)
                 return true
             end
@@ -2160,11 +2190,58 @@ function CatalogClient.getBundledCollectionsPath()
     return nil
 end
 
-function CatalogClient.loadBundledCatalog()
+local BUNDLE_STAT_KEYS = { plugin = "total_plugins", patch = "total_patches", font = "total_fonts" }
+
+-- Categories the bundled file declares empty in its leading "stats" block.
+-- Reading the head avoids decoding the whole catalog just to find nothing to add.
+local function bundledEmptyKinds(path)
+    local empty = {}
+    local f = io.open(path, "rb")
+    if not f then return empty end
+    local head = f:read(512) or ""
+    f:close()
+    for kind, key in pairs(BUNDLE_STAT_KEYS) do
+        if tonumber(head:match('"' .. key .. '"%s*:%s*(%d+)')) == 0 then
+            empty[kind] = true
+        end
+    end
+    return empty
+end
+
+--- Fills empty cache categories from the bundled catalog.
+---@return boolean ok, string|nil err, boolean|nil changed  changed is true only if something was written
+function CatalogClient.loadBundledCatalog(preserve_kinds)
+    preserve_kinds = type(preserve_kinds) == "table" and preserve_kinds or {}
+    local missing = {}
+    for _, kind in ipairs({ "plugin", "patch", "font" }) do
+        if preserve_kinds[kind] == nil and Cache.peekCount(kind) > 0 then
+            preserve_kinds[kind] = true
+        end
+        if not preserve_kinds[kind] then
+            table.insert(missing, kind)
+        end
+    end
+    if #missing == 0 then
+        return true, nil, false
+    end
+
     local path = CatalogClient.getBundledCatalogPath()
     if not path then
         logger.warn("Storefront: bundled catalog.json not found")
         return false, "bundled catalog.json not found"
+    end
+
+    local empty_in_bundle = bundledEmptyKinds(path)
+    local can_fill = false
+    for _, kind in ipairs(missing) do
+        if empty_in_bundle[kind] then
+            preserve_kinds[kind] = true
+        else
+            can_fill = true
+        end
+    end
+    if not can_fill then
+        return true, nil, false
     end
 
     local f, err = io.open(path, "rb")
@@ -2187,7 +2264,8 @@ function CatalogClient.loadBundledCatalog()
     end
 
     logger.info("Storefront: seeding cache from bundled catalog.json at", path)
-    return CatalogClient.updateCacheFromCatalog(parsed, true)
+    local ok_update, update_err = CatalogClient.updateCacheFromCatalog(parsed, true, preserve_kinds)
+    return ok_update, update_err, ok_update == true
 end
 
 function CatalogClient.fetchAndUpdateCache(url_to_fetch)
@@ -2238,10 +2316,10 @@ function CatalogClient.fetchAndUpdateCache(url_to_fetch)
         local final_screensavers_file = DataStorage:getDataDir() .. "/cache/storefront_screensavers_catalog.json"
         local ser_ss_ok, ser_ss = pcall(json.encode, ss_data)
         if ser_ss_ok and ser_ss then
-            local sf = io.open(final_screensavers_file, "w")
-            if sf then
-                sf:write(ser_ss)
-                sf:close()
+            local ok_wss, err_wss = writeAtomic(final_screensavers_file, ser_ss)
+            if not ok_wss then
+                logger.warn("Storefront: failed to write screensavers catalog:", err_wss)
+            else
                 updated = true
                 CatalogClient.setLastFetchedScreensavers(os.time())
                 pcall(function()
@@ -2267,10 +2345,10 @@ function CatalogClient.fetchAndUpdateCache(url_to_fetch)
         local final_col_file = DataStorage:getDataDir() .. "/cache/storefront_collections_catalog.json"
         local ser_col_ok, ser_col = pcall(json.encode, col_data)
         if ser_col_ok and ser_col then
-            local cf = io.open(final_col_file, "w")
-            if cf then
-                cf:write(ser_col)
-                cf:close()
+            local ok_wcol, err_wcol = writeAtomic(final_col_file, ser_col)
+            if not ok_wcol then
+                logger.warn("Storefront: failed to write collections catalog:", err_wcol)
+            else
                 updated = true
                 CatalogClient.setLastFetchedCollections(os.time())
                 pcall(function()

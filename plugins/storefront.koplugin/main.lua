@@ -142,6 +142,22 @@ storefront_patch_mgr:init(Storefront)
 
 Storefront.instance = Storefront
 
+--- Applies the "Memory Conductor (experimental)" setting (off unless turned on).
+local function applyConductorSettings(Conductor)
+    if not (Conductor and Conductor.setManageOtherPlugins) then return end
+    Conductor.setManageOtherPlugins(Conductor.getManageSetting())
+end
+
+-- Install Memory Conductor hooks at module-load time so plugins alphabetically
+-- earlier than Storefront (backup, beeline, nimbus, sink) are also protected during :init().
+pcall(function()
+    local ok_cond, Conductor = pcall(require, "storefront_conductor")
+    if ok_cond and Conductor and Conductor.installHooks then
+        applyConductorSettings(Conductor)
+        Conductor.installHooks()
+    end
+end)
+
 -- Ensure NotoSerif fallback alias in Font.fontmap so any unhandled or external calls
 -- to Font:getFace("NotoSerif-Regular.ttf", size) never return nil.
 local ok_font, FontModule = pcall(require, "ui/font")
@@ -3334,11 +3350,6 @@ function Storefront:_scanUpdatesForDirectApi(tracked, tracked_patches)
                 ["User-Agent"] = "KOReader-Storefront",
                 ["Accept"] = "text/plain",
             }
-            local token = GitHub.getToken and GitHub.getToken()
-            if token and token ~= "" then
-                local scheme = (StorefrontConfig and StorefrontConfig.auth and StorefrontConfig.auth.github and StorefrontConfig.auth.github.scheme) or "token"
-                headers["Authorization"] = string.format("%s %s", scheme, token)
-            end
             local code
             socketutil:set_timeout(5, 10)
             pcall(function()
@@ -3514,7 +3525,8 @@ function Storefront:_scanUpdatesForDirectApi(tracked, tracked_patches)
                             max_pages = 1,
                         })
                         if releases and #releases > 0 then
-                            for _, release in ipairs(releases) do
+                            local filtered_releases = StorefrontUtils.filterPluginReleases(releases)
+                            for _, release in ipairs(filtered_releases) do
                                 if not release.draft then
                                     release_tag_name = release.tag_name
                                     release_published_at = parseGitHubTimestampWorker(release.published_at)
@@ -3532,7 +3544,7 @@ function Storefront:_scanUpdatesForDirectApi(tracked, tracked_patches)
                         if not is_releaseless then
                             local latest_release, release_err = GitHub.fetchLatestRelease(owner, repo_name)
                             if latest_release and latest_release.tag_name then
-                                if not latest_release.prerelease and not latest_release.draft and not isPreReleaseTag(latest_release.tag_name) then
+                                if not latest_release.prerelease and not latest_release.draft and not isPreReleaseTag(latest_release.tag_name) and StorefrontUtils.isPluginRelease(latest_release) then
                                     release_tag_name = latest_release.tag_name
                                     release_published_at = parseGitHubTimestampWorker(latest_release.published_at)
                                 else
@@ -3541,7 +3553,8 @@ function Storefront:_scanUpdatesForDirectApi(tracked, tracked_patches)
                                         max_pages = 1,
                                     })
                                     if releases and #releases > 0 then
-                                        for _, rel in ipairs(releases) do
+                                        local filtered_releases = StorefrontUtils.filterPluginReleases(releases)
+                                        for _, rel in ipairs(filtered_releases) do
                                             if not rel.draft and not rel.prerelease and not isPreReleaseTag(rel.tag_name) then
                                                 release_tag_name = rel.tag_name
                                                 release_published_at = parseGitHubTimestampWorker(rel.published_at)
@@ -3888,7 +3901,7 @@ local function findLatestRelease(owner, repo, allow_prerelease)
             max_pages = 1,
         })
         if releases and #releases > 0 then
-            for _, release in ipairs(releases) do
+            for _, release in ipairs(StorefrontUtils.filterPluginReleases(releases)) do
                 if not release.draft then
                     return release, nil
                 end
@@ -3901,7 +3914,7 @@ local function findLatestRelease(owner, repo, allow_prerelease)
 
     if latest and latest.tag_name then
         if not latest.prerelease and not latest.draft then
-            if not isPreReleaseTag(latest.tag_name) then
+            if not isPreReleaseTag(latest.tag_name) and StorefrontUtils.isPluginRelease(latest) then
                 return latest, nil
             end
         end
@@ -3911,7 +3924,7 @@ local function findLatestRelease(owner, repo, allow_prerelease)
             max_pages = 1,
         })
         if releases and #releases > 0 then
-            for _, release in ipairs(releases) do
+            for _, release in ipairs(StorefrontUtils.filterPluginReleases(releases)) do
                 if not release.draft and not release.prerelease then
                     if not isPreReleaseTag(release.tag_name) then
                         return release, nil
@@ -5146,6 +5159,11 @@ function Storefront:rememberInstall(info, repo)
         if info.sha then
             record.sha = info.sha
         end
+        -- Fingerprint of the archive this install came from.
+        if info.zip_sha256 then
+            record.zip_sha256 = info.zip_sha256
+            record.hash_verified = info.hash_verified == true
+        end
         InstallStore.upsert(info.plugin_dirname, record)
         
         -- Clear ignored release if user installed the ignored version
@@ -5198,11 +5216,6 @@ fetchGitHubRaw = function(owner, repo_name, branch, path)
         ["User-Agent"] = "KOReader-Storefront",
         ["Accept"] = "text/plain",
     }
-    local token = GitHub and GitHub.getToken and GitHub.getToken()
-    if token and token ~= "" then
-        local scheme = (StorefrontConfig and StorefrontConfig.auth and StorefrontConfig.auth.github and StorefrontConfig.auth.github.scheme) or "token"
-        headers["Authorization"] = string.format("%s %s", scheme, token)
-    end
     local ok_su, socketutil = pcall(require, "socketutil")
     if ok_su and socketutil and socketutil.set_timeout then
         socketutil:set_timeout(5, 10)
@@ -5448,6 +5461,7 @@ function Storefront:showFullChangelog(owner, repo_desc, installed_version, targe
             })
             return
         end
+        releases = StorefrontUtils.filterPluginReleases(releases)
 
         local target_tag = target_release and target_release.tag_name
         local sections   = {}
@@ -5751,6 +5765,8 @@ end
 function Storefront:renderReleaseListPage(repo, releases, page, current_release, filter_pre_releases)
     if filter_pre_releases == nil then filter_pre_releases = true end
     page = page or 1
+
+    releases = StorefrontUtils.filterPluginReleases(releases)
 
     -- Apply pre-release filter, keeping the original list for toggling
     local visible_releases = releases
@@ -8152,17 +8168,9 @@ function Storefront:filterAndSortScreensavers(catalog, opts)
     local search_terms = extractSearchTerms(raw_search)
     local owner_term   = normalizedLower(raw_owner)
 
-    local both_sources_active = (active_sources.storefront ~= false and active_sources.readerbackdrop ~= false)
-    local is_category_empty = (not ss_cat or ss_cat == "" or ss_cat == "all") and (not ss_cats or ss_cats["all"] == true or not next(ss_cats))
-
-    if not col_item_order and ss_sort == "featured" and both_sources_active and is_category_empty and (not search_terms or #search_terms == 0) and owner_term == "" then
-        local copy = {}
-        for idx, entry in ipairs(catalog) do
-            entry._catalog_index = entry._catalog_index or idx
-            copy[idx] = entry
-        end
-        return copy
-    end
+    -- Always sort below, even with no filters. The published feed order is not
+    -- trusted: it was only sorted when ReaderBackdrop items were present, which
+    -- buried newly featured screensavers in the plugin (they were fine on the web).
 
     local filtered = {}
     for cat_idx, entry in ipairs(catalog) do
@@ -8410,20 +8418,19 @@ function Storefront:filterAndSortScreensavers(catalog, opts)
             sortDownloads(filtered)
         end
     else
-        -- "featured" (default sort mode)
+        -- "featured" (default sort mode): featured first, then the rest by downloads,
+        -- alternating Storefront and ReaderBackdrop
         local sf_featured = {}
         local sf_regular = {}
         local rb_items = {}
         for _, item in ipairs(filtered) do
-            if item.source == "ReaderBackdrop" then
+            local is_feat = (item.featured == true or item.featured == 1)
+            if is_feat then
+                table.insert(sf_featured, item)
+            elseif item.source == "ReaderBackdrop" then
                 table.insert(rb_items, item)
             else
-                local is_feat = (item.featured == true or item.featured == 1)
-                if is_feat then
-                    table.insert(sf_featured, item)
-                else
-                    table.insert(sf_regular, item)
-                end
+                table.insert(sf_regular, item)
             end
         end
 
@@ -8525,6 +8532,75 @@ function Storefront:warmupScreensaversCache()
     }
 end
 
+local MAX_FEATURED_COLLECTION_CARDS = 3
+-- Upper bound on grid rows, to limit how many thumbnails one page loads
+local MAX_SCREENSAVER_GRID_ROWS = 5
+-- Feeds since 2026-12 carry coverUrl; this is the fallback for older feeds.
+-- Downloads retry on GitHub if the CDN can't serve them (storefront_mirrors).
+local COLLECTION_THUMB_URL = require("storefront_mirrors").CDN_IMAGES .. "/collections/thumbnails/"
+
+-- Featured collections shown as cards before the featured screensavers.
+-- Only in the plain Featured view: no search, owner or category filter, no open
+-- collection, and the Storefront source on (collections list Storefront images).
+function Storefront:getFeaturedCollectionEntries(opts)
+    opts = opts or {}
+    if opts.ss_sort ~= "featured" then return {} end
+    if opts.ss_col and opts.ss_col ~= "" then return {} end
+    if (opts.raw_search or "") ~= "" or (opts.raw_owner or "") ~= "" then return {} end
+    local ss_cat = (opts.ss_cat or ""):lower()
+    if ss_cat ~= "" and ss_cat ~= "all" then return {} end
+    local ss_cats = opts.ss_cats
+    if type(ss_cats) == "table" and next(ss_cats) and not ss_cats["all"] then return {} end
+    if opts.active_sources and opts.active_sources.storefront == false then return {} end
+
+    local ok_ss, StorefrontScreensavers = pcall(require, "storefront_screensavers_ui")
+    if not ok_ss or not StorefrontScreensavers or not StorefrontScreensavers.getCachedCollections then return {} end
+    local collections = StorefrontScreensavers.getCachedCollections() or {}
+
+    local picked = {}
+    for idx, c in ipairs(collections) do
+        local is_feat = (c.featured == true or c.featured == 1)
+        if c.id and is_feat and type(c.items) == "table" and #c.items > 0 then
+            table.insert(picked, { col = c, idx = idx, prio = tonumber(c.featuredPriority) or 0 })
+        end
+    end
+    table.sort(picked, function(a, b)
+        if a.prio ~= b.prio then return a.prio > b.prio end
+        return a.idx < b.idx
+    end)
+
+    self._featured_col_entries = self._featured_col_entries or {}
+    local result = {}
+    for i = 1, math.min(#picked, MAX_FEATURED_COLLECTION_CARDS) do
+        local c = picked[i].col
+        -- Same id shape as StorefrontScreensavers.getCollectionCoverPath, so the
+        -- regular thumbnail cache and loader handle the cover.
+        local hash = c.cover_hash or c.coverHash or "v1"
+        local id = "col_" .. tostring(c.id) .. "_" .. tostring(hash)
+        local entry = self._featured_col_entries[id]
+        if not entry then
+            entry = {
+                id = id,
+                is_collection = true,
+                collection_id = c.id,
+                source = "Storefront",
+                featured = true,
+                category = "Collection",
+                ext = "jpg",
+                thumbnailUrl = (type(c.coverUrl) == "string" and c.coverUrl ~= "") and c.coverUrl
+                    or (COLLECTION_THUMB_URL .. tostring(c.id) .. ".jpg"),
+                _normalized = true,
+            }
+            self._featured_col_entries[id] = entry
+        end
+        entry.collection = c
+        entry.title = c.title or tostring(c.id)
+        entry.count = #c.items
+        table.insert(result, entry)
+    end
+    return result
+end
+
 function Storefront:buildScreensaverEntries(available_list_height, available_list_width)
     local StorefrontScreensavers = require("storefront_screensavers_ui")
     local StorefrontUtils = require("storefront_utils")
@@ -8585,6 +8661,23 @@ function Storefront:buildScreensaverEntries(available_list_height, available_lis
 
     local card_w   = math.floor((usable_w - gap * (cols - 1)) / cols)
     local inner_w  = card_w - (card_pad * 2)
+
+    -- Narrow screens (tall phones): the minimum of 3 columns leaves tiles too
+    -- narrow for the height chosen above, so each 3:4 image is shrunk inside a
+    -- tall, mostly blank tile. Size tiles to the image width instead and fit as
+    -- many rows as the height allows; what is left over (less than a row) stays
+    -- at the bottom. Screens wide enough for 3 columns keep the layout above.
+    if candidate_cols < cols then
+        local fit_img_h  = math.floor(inner_w * 4 / 3)
+        local fit_card_h = fit_img_h + card_overhead
+        local fit_rows   = math.floor((usable_h - sc(16) + gap) / (fit_card_h + gap))
+        fit_rows = math.min(fit_rows, MAX_SCREENSAVER_GRID_ROWS)
+        if fit_rows >= rows_per_page then
+            rows_per_page = fit_rows
+            card_h = fit_card_h
+            img_h  = fit_img_h
+        end
+    end
     local page_size = rows_per_page * cols
 
     -- ---- Filter & sort the catalog ----------------------------------------
@@ -8631,10 +8724,21 @@ function Storefront:buildScreensaverEntries(available_list_height, available_lis
         }
     end
 
-    local total_pages  = math.max(1, math.ceil(#filtered / page_size))
+    local display_list = filtered
+    local col_entries = self:getFeaturedCollectionEntries({
+        ss_sort = ss_sort, ss_col = ss_col, ss_cat = ss_cat, ss_cats = ss_cats,
+        raw_search = raw_search, raw_owner = raw_owner, active_sources = active_sources,
+    })
+    if #col_entries > 0 then
+        display_list = {}
+        for _, ce in ipairs(col_entries) do table.insert(display_list, ce) end
+        for _, e in ipairs(filtered) do table.insert(display_list, e) end
+    end
+
+    local total_pages  = math.max(1, math.ceil(#display_list / page_size))
     local current_page = math.min(self.browser_state.page or 1, total_pages)
     local start_idx    = (current_page - 1) * page_size + 1
-    local end_idx      = math.min(#filtered, start_idx + page_size - 1)
+    local end_idx      = math.min(#display_list, start_idx + page_size - 1)
 
     -- ---- Build each card --------------------------------------------------
     local VerticalGroup   = require("ui/widget/verticalgroup")
@@ -8677,6 +8781,9 @@ function Storefront:buildScreensaverEntries(available_list_height, available_lis
             local p = cache_dir .. "/" .. tostring(entry.id) .. ext
             if ok_lfs and lfs and lfs.attributes and lfs.attributes(p, "mode") == "file" then
                 thumb_file = p
+            end
+            if not thumb_file and entry.is_collection and StorefrontScreensavers.getLocalCollectionCover then
+                thumb_file = StorefrontScreensavers.getLocalCollectionCover(entry.collection)
             end
         end)
 
@@ -8826,6 +8933,16 @@ function Storefront:buildScreensaverEntries(available_list_height, available_lis
         table.insert(meta_items, TextWidget:new{ text = dl_str, face = meta_face, fgcolor = Blitbuffer.Color8(90) })
 
         local meta_w = HorizontalGroup:new(meta_items)
+        if entry.is_collection then
+            meta_w = HorizontalGroup:new{
+                TextWidget:new{
+                    text      = _("Collection") .. " · " .. tostring(entry.count or 0),
+                    face      = meta_face,
+                    fgcolor   = Blitbuffer.Color8(110),
+                    max_width = inner_w,
+                },
+            }
+        end
 
         local card_inner = VerticalGroup:new{
             align = "left",
@@ -8886,6 +9003,18 @@ function Storefront:buildScreensaverEntries(available_list_height, available_lis
             },
         }
         function card_ic:onSfssCardTap()
+            if captured_entry.is_collection then
+                -- Same as choosing it in the Collections dialog; the toolbar's
+                -- collection button (x) goes back to Featured.
+                self_ref.browser_state.screensaver_collection = captured_entry.collection_id
+                self_ref.browser_state.page = 1
+                if self_ref.browser_menu and self_ref.browser_menu.updateTabContent then
+                    self_ref:updateBrowserTabInPlace("Screensavers", 1, nil, true)
+                else
+                    self_ref:reopenBrowser()
+                end
+                return true
+            end
             local ok_det, StorefrontScreensaverDetail = pcall(require, "storefront_screensaver_detail")
             if ok_det and StorefrontScreensaverDetail then
                 local detail = StorefrontScreensaverDetail:new{
@@ -8903,7 +9032,7 @@ function Storefront:buildScreensaverEntries(available_list_height, available_lis
     -- ---- Assemble rows ----------------------------------------------------
     local page_entries = {}
     for i = start_idx, end_idx do
-        if filtered[i] then table.insert(page_entries, filtered[i]) end
+        if display_list[i] then table.insert(page_entries, display_list[i]) end
     end
 
     local rows_group = VerticalGroup:new{ align = "left" }
@@ -9918,7 +10047,9 @@ function Storefront:browserRefresh()
         self.screensavers_cache = nil
         self._filtered_screensavers_cache = nil
     end
-    NetworkMgr:runWhenOnline(function()
+    -- runWhenOnline() performs a blocking DNS lookup before starting the
+    -- worker. A connected worker can report Internet failure asynchronously.
+    NetworkMgr:runWhenConnected(function()
         self:refreshCache(kind, function(ok)
             self:softRefreshCurrentBrowserView()
         end)
@@ -10022,16 +10153,7 @@ function Storefront:maybeCheckCatalogBackground()
         return
     end
 
-    local is_online = false
-    if type(NetworkMgr.isOnline) == "function" then
-        is_online = NetworkMgr:isOnline()
-    elseif type(NetworkMgr.isWifiOn) == "function" then
-        is_online = NetworkMgr:isWifiOn()
-    elseif type(NetworkMgr.isConnected) == "function" then
-        is_online = NetworkMgr:isConnected()
-    end
-
-    if not is_online then
+    if not require("storefront_net_link")(NetworkMgr) then
         return
     end
 
@@ -10380,6 +10502,7 @@ function Storefront:showBrowser(kind)
     local refresh_mode = self._browser_refresh_mode_hint or "full"
     self._browser_refresh_mode_hint = nil
     UIManager:setDirty(dialog, refresh_mode)
+    self:maybeShowDirectApiNotice()
         end)
         if not ok then
             local InfoMessage = require("ui/widget/infomessage")
@@ -10388,6 +10511,47 @@ function Storefront:showBrowser(kind)
                 text = err_msg,
             })
         end
+    end)
+end
+
+--- Tells Direct API users, once, that the mode is going away.
+function Storefront:maybeShowDirectApiNotice()
+    -- A failure here must never stop Storefront from opening.
+    pcall(function()
+        if not GitHub.isDirectApiEnabled() then return end
+        if StorefrontSettings:readSetting("direct_api_notice_shown") == true then return end
+        StorefrontSettings:saveSetting("direct_api_notice_shown", true)
+        StorefrontSettings:flush()
+
+        local feedback_url = "https://github.com/ultimatejimmy/storefront.koplugin/discussions"
+        UIManager:scheduleIn(0.5, function()
+            StorefrontUtils.showConfirmDialog{
+                title = "Storefront",
+                text = string.format(_("Direct GitHub API mode will be removed in a future version. The Storefront catalog now updates every hour.\n\nIf you rely on Direct API mode, please tell us why:\n%s"), feedback_url),
+                divider = true,
+                text_alignment = "left",
+                ok_text = _("Switch to Catalog"),
+                cancel_text = _("Keep for Now"),
+                ok_callback = function()
+                    GitHub.setCatalogMode("static")
+                    require("storefront_net_catalog").fetchAndUpdateCacheAsync(nil, function()
+                        self:refreshCurrentBrowserTab()
+                    end, false)
+                end,
+                extra_button = {
+                    text = _("Show QR Code"),
+                    callback = function()
+                        local screen = require("device").screen
+                        local size = math.floor(math.min(screen:getWidth(), screen:getHeight()) * 0.8)
+                        UIManager:show(require("ui/widget/qrmessage"):new{
+                            text = feedback_url,
+                            width = size,
+                            height = size,
+                        })
+                    end,
+                },
+            }
+        end)
     end)
 end
 
@@ -11521,12 +11685,103 @@ end
 
 
 
+--- Tells the user, once, that KOReader last closed unexpectedly, and offers the
+--- Memory Conductor if they haven't decided about it yet. What was running at the
+--- time is in Storefront's log.
+---@param report table { level, avail_kb, jobs, children }
+local function showPreviousSessionNotice(report)
+    local text = report.level ~= "ok"
+        and _("Storefront noticed that KOReader closed unexpectedly last time. Your device was low on memory.")
+        or _("Storefront noticed that KOReader closed unexpectedly last time. This can happen when a device runs out of memory.")
+    local Conductor = require("storefront_conductor")
+    if not Conductor.takeOffer() then
+        StorefrontUtils.showConfirmDialog{
+            title = "Storefront",
+            text = text,
+            divider = true,
+            text_alignment = "left",
+            single_button = true,
+            cancel_text = _("Close"),
+            modal = true,
+        }
+        return
+    end
+    StorefrontUtils.showConfirmDialog{
+        title = "Storefront",
+        text = text .. "\n\n" .. _("Storefront has an experimental feature called Memory Conductor that can help prevent this. It makes plugins take turns when they do heavy work in the background.\n\nYou can change this later in Storefront's settings."),
+        divider = true,
+        text_alignment = "left",
+        ok_text = _("Turn On"),
+        cancel_text = _("Not Now"),
+        ok_callback = function() Conductor.saveManageSetting(true) end,
+        modal = true,
+    }
+end
+Storefront._showPreviousSessionNotice = showPreviousSessionNotice
+
+--- Installs the Memory Conductor hooks and registers Storefront's reclaim profile.
+function Storefront:registerWithConductor()
+    pcall(function()
+        local ok_cond, Conductor = pcall(require, "storefront_conductor")
+        if ok_cond and Conductor then
+            applyConductorSettings(Conductor)
+            Conductor.installHooks()
+            if Conductor.takePreviousSessionReport then
+                local report = Conductor.takePreviousSessionReport()
+                if report then
+                    UIManager:nextTick(function() pcall(showPreviousSessionNotice, report) end)
+                end
+            end
+            Conductor.registerPlugin({
+                plugin = "storefront",
+                is_foreground = function()
+                    local inst = Storefront.instance or Storefront
+                    return inst and inst.browser_menu ~= nil
+                end,
+                on_reclaim = function(level)
+                    local inst = Storefront.instance or Storefront
+                    if inst and inst.browser_menu ~= nil then
+                        return
+                    end
+                    pcall(function()
+                        local ok_ss, StorefrontScreensavers = pcall(require, "storefront_screensavers_ui")
+                        if ok_ss and StorefrontScreensavers and StorefrontScreensavers.invalidateMemCache then
+                            StorefrontScreensavers.invalidateMemCache()
+                        end
+                    end)
+                    pcall(function()
+                        local ok_c, CacheMod = pcall(require, "storefront_cache")
+                        if ok_c and CacheMod and CacheMod.purgeMem then
+                            CacheMod.purgeMem()
+                        end
+                    end)
+                end,
+                on_cancel_bg = function()
+                    pcall(function()
+                        local ok_cat, CatalogClient = pcall(require, "storefront_net_catalog")
+                        if ok_cat and CatalogClient and CatalogClient.cancelCatalogFetch then
+                            CatalogClient.cancelCatalogFetch()
+                        end
+                    end)
+                    pcall(function()
+                        local ok_rat, StorefrontRatings = pcall(require, "storefront_ratings")
+                        if ok_rat and StorefrontRatings and StorefrontRatings.cancelPendingRequests then
+                            StorefrontRatings.cancelPendingRequests()
+                        end
+                    end)
+                end,
+            })
+        end
+    end)
+end
+
 function Storefront:onReaderReady(ui)
     self.ui = ui
     if self.ui and self.ui.registerModule and not self.ui._sf_module_registered then
         self.ui._sf_module_registered = true
         pcall(self.ui.registerModule, self.ui, "storefront", self, true)
     end
+    self:registerWithConductor()
 end
 
 function Storefront:init()
@@ -11566,6 +11821,7 @@ function Storefront:init()
         self.ui._sf_module_registered = true
         pcall(self.ui.registerModule, self.ui, "storefront", self, true)
     end
+    self:registerWithConductor()
     pcall(function()
         local UIManager = require("ui/uimanager")
         if UIManager and UIManager.event_hook and UIManager.event_hook.registerWidget and not UIManager._sf_event_hooked then
@@ -11742,9 +11998,23 @@ function Storefront:init()
         local UIManager = require("ui/uimanager")
         if UIManager and UIManager.scheduleIn then
             UIManager:scheduleIn(5, function()
-                local ok_cl, StorefrontCacheLimit = pcall(require, "storefront_cache_limit")
-                if ok_cl and StorefrontCacheLimit and StorefrontCacheLimit.enforce then
-                    StorefrontCacheLimit.enforce()
+                local ok_cond, Conductor = pcall(require, "storefront_conductor")
+                local run_enforce = function()
+                    local ok_cl, StorefrontCacheLimit = pcall(require, "storefront_cache_limit")
+                    if ok_cl and StorefrontCacheLimit and StorefrontCacheLimit.enforce then
+                        StorefrontCacheLimit.enforce()
+                    end
+                end
+                if ok_cond and Conductor and Conductor.requestSlot then
+                    Conductor.requestSlot({
+                        plugin = "storefront",
+                        task = "cache_limit_enforce",
+                        priority = "idle_bg",
+                        sync = true,
+                        run = run_enforce,
+                    })
+                else
+                    run_enforce()
                 end
             end)
         end
@@ -11775,16 +12045,8 @@ function Storefront:init()
         if not (ok_net and NetworkMgr) then return end
 
         -- Silently check connectivity without prompting
-        local is_online = false
-        if type(NetworkMgr.isOnline) == "function" then
-            is_online = NetworkMgr:isOnline()
-        elseif type(NetworkMgr.isWifiOn) == "function" then
-            is_online = NetworkMgr:isWifiOn()
-        elseif type(NetworkMgr.isConnected) == "function" then
-            is_online = NetworkMgr:isConnected()
-        end
-        if not is_online then
-            logger.info("Storefront init: skipping background catalog update — not online")
+        if not require("storefront_net_link")(NetworkMgr) then
+            logger.info("Storefront init: skipping background catalog update — not connected")
             return
         end
 
@@ -11824,69 +12086,87 @@ function Storefront:init()
             logger.info(msg)
             StorefrontLogger.info(msg)
             local CatalogClient = require("storefront_net_catalog")
-            CatalogClient.fetchAndUpdateCacheAsync(nil, function(ok, status_or_err)
-                if ok then
-                    logger.info("Storefront init: background catalog update finished (" .. tostring(status_or_err) .. ")")
-                    StorefrontLogger.info("Storefront init: background catalog update finished (" .. tostring(status_or_err) .. ")")
-                    if status_or_err == "updated" and Storefront.instance then
-                        pcall(function() Storefront.instance:populateRemoteInfoFromCatalog() end)
-                        if Storefront.instance.browser_menu then
-                            Storefront.instance:refreshCurrentBrowserTab()
+            local run_bg_catalog = function(done)
+                CatalogClient.fetchAndUpdateCacheAsync(nil, function(ok, status_or_err)
+                    if done then done() end
+                    if ok then
+                        logger.info("Storefront init: background catalog update finished (" .. tostring(status_or_err) .. ")")
+                        StorefrontLogger.info("Storefront init: background catalog update finished (" .. tostring(status_or_err) .. ")")
+                        if status_or_err == "updated" and Storefront.instance then
+                            pcall(function() Storefront.instance:populateRemoteInfoFromCatalog() end)
+                            if Storefront.instance.browser_menu then
+                                Storefront.instance:refreshCurrentBrowserTab()
+                            end
                         end
-                    end
-                    pcall(function()
-                        if Storefront.checkStartupNotifications then
-                            Storefront:checkStartupNotifications(true)
-                        end
-                    end)
-                else
-                    logger.warn("Storefront init: background catalog update failed: " .. tostring(status_or_err))
-                    StorefrontLogger.warn("Storefront init: background catalog update failed: " .. tostring(status_or_err))
-                    if Cache.countRepos("plugin") == 0 then
-                        logger.info("Storefront init: catalog cache empty after fetch error, loading bundled catalog fallback")
-                        CatalogClient.loadBundledCatalog()
-                        if Storefront.instance and Storefront.instance.browser_menu then
+                        pcall(function()
+                            if Storefront.checkStartupNotifications then
+                                Storefront:checkStartupNotifications(true)
+                            end
+                        end)
+                    else
+                        logger.warn("Storefront init: background catalog update failed: " .. tostring(status_or_err))
+                        StorefrontLogger.warn("Storefront init: background catalog update failed: " .. tostring(status_or_err))
+                        local _, _, seeded = CatalogClient.loadBundledCatalog()
+                        if seeded and Storefront.instance and Storefront.instance.browser_menu then
                             Storefront.instance:reopenBrowser()
                         end
-                    end
-                    if Storefront.instance and not Storefront.instance._init_catalog_retried then
-                        Storefront.instance._init_catalog_retried = true
-                        local UIManager = require("ui/uimanager")
-                        if _catalog_retry_timer_fn then
-                            UIManager:unschedule(_catalog_retry_timer_fn)
-                        end
-                        _catalog_retry_timer_fn = function()
-                            _catalog_retry_timer_fn = nil
-                            logger.info("Storefront init: retrying background catalog update after delay...")
-                            if StorefrontLogger then StorefrontLogger.info("Storefront init: retrying background catalog update after delay...") end
-                            CatalogClient.fetchAndUpdateCacheAsync(nil, function(retry_ok, retry_status_or_err)
-                                if retry_ok then
-                                    logger.info("Storefront init: background catalog update retry succeeded (" .. tostring(retry_status_or_err) .. ")")
-                                    if StorefrontLogger then StorefrontLogger.info("Storefront init: background catalog update retry succeeded (" .. tostring(retry_status_or_err) .. ")") end
-                                    if retry_status_or_err == "updated" and Storefront.instance then
-                                        pcall(function() Storefront.instance:populateRemoteInfoFromCatalog() end)
-                                        if Storefront.instance.browser_menu then
-                                            Storefront.instance:refreshCurrentBrowserTab()
+                        if Storefront.instance and not Storefront.instance._init_catalog_retried then
+                            Storefront.instance._init_catalog_retried = true
+                            local UIManager = require("ui/uimanager")
+                            if _catalog_retry_timer_fn then
+                                UIManager:unschedule(_catalog_retry_timer_fn)
+                            end
+                            _catalog_retry_timer_fn = function()
+                                _catalog_retry_timer_fn = nil
+                                logger.info("Storefront init: retrying background catalog update after delay...")
+                                if StorefrontLogger then StorefrontLogger.info("Storefront init: retrying background catalog update after delay...") end
+                                CatalogClient.fetchAndUpdateCacheAsync(nil, function(retry_ok, retry_status_or_err)
+                                    if retry_ok then
+                                        logger.info("Storefront init: background catalog update retry succeeded (" .. tostring(retry_status_or_err) .. ")")
+                                        if StorefrontLogger then StorefrontLogger.info("Storefront init: background catalog update retry succeeded (" .. tostring(retry_status_or_err) .. ")") end
+                                        if retry_status_or_err == "updated" and Storefront.instance then
+                                            pcall(function() Storefront.instance:populateRemoteInfoFromCatalog() end)
+                                            if Storefront.instance.browser_menu then
+                                                Storefront.instance:refreshCurrentBrowserTab()
+                                            end
+                                        end
+                                        pcall(function()
+                                            if Storefront.checkStartupNotifications then
+                                                Storefront:checkStartupNotifications(true)
+                                            end
+                                        end)
+                                    else
+                                        logger.warn("Storefront init: background catalog update retry failed: " .. tostring(retry_status_or_err))
+                                        if StorefrontLogger then StorefrontLogger.warn("Storefront init: background catalog update retry failed: " .. tostring(retry_status_or_err)) end
+                                        local _, _, retry_seeded = CatalogClient.loadBundledCatalog()
+                                        if retry_seeded and Storefront.instance and Storefront.instance.browser_menu then
+                                            Storefront.instance:reopenBrowser()
                                         end
                                     end
-                                    pcall(function()
-                                        if Storefront.checkStartupNotifications then
-                                            Storefront:checkStartupNotifications(true)
-                                        end
-                                    end)
-                                else
-                                    logger.warn("Storefront init: background catalog update retry failed: " .. tostring(retry_status_or_err))
-                                    if StorefrontLogger then StorefrontLogger.warn("Storefront init: background catalog update retry failed: " .. tostring(retry_status_or_err)) end
-                                    if Cache.countRepos("plugin") == 0 then
-                                        CatalogClient.loadBundledCatalog()
-                                    end
-                                end
-                            end, true)
+                                end, true)
+                            end
+                            UIManager:scheduleIn(60, _catalog_retry_timer_fn)
                         end
-                        UIManager:scheduleIn(60, _catalog_retry_timer_fn)
                     end
-                end
-            end, true)
+                end, true)
+            end
+            local ok_cond, Conductor = pcall(require, "storefront_conductor")
+            if ok_cond and Conductor and Conductor.requestSlot then
+                Conductor.requestSlot({
+                    plugin = "storefront",
+                    task = "bg_catalog_init",
+                    priority = "idle_bg",
+                    subprocess = true,
+                    run = run_bg_catalog,
+                    cancel = function()
+                        if CatalogClient.cancelCatalogFetch then
+                            CatalogClient.cancelCatalogFetch()
+                        end
+                    end,
+                })
+            else
+                run_bg_catalog()
+            end
         else
             local msg = string.format("Storefront init: catalog cache is fresh (plugins/patches: %ds old, screensavers: %ds old <= 3600s), skipping background fetch", age, ss_age)
             logger.info(msg)
@@ -11908,6 +12188,42 @@ function Storefront:init()
     end
 
     pcall(function() self:scheduleNotificationTimer() end)
+end
+
+local function runConductedCatalogSync(task_name)
+    local CatalogClient = require("storefront_net_catalog")
+    local run_sync = function(done)
+        CatalogClient.fetchAndUpdateCacheAsync(nil, function(ok, status)
+            if done then done() end
+            if ok then
+                if status == "updated" and Storefront.instance and Storefront.instance.browser_menu then
+                    Storefront.instance:refreshCurrentBrowserTab()
+                end
+                pcall(function()
+                    if Storefront.checkStartupNotifications then
+                        Storefront:checkStartupNotifications(true)
+                    end
+                end)
+            end
+        end, true)
+    end
+    local ok_cond, Conductor = pcall(require, "storefront_conductor")
+    if ok_cond and Conductor and Conductor.requestSlot then
+        Conductor.requestSlot({
+            plugin = "storefront",
+            task = task_name or "catalog_sync",
+            priority = "idle_bg",
+            subprocess = true,
+            run = run_sync,
+            cancel = function()
+                if CatalogClient.cancelCatalogFetch then
+                    CatalogClient.cancelCatalogFetch()
+                end
+            end,
+        })
+    else
+        run_sync()
+    end
 end
 
 function Storefront:scheduleNotificationTimer()
@@ -11950,19 +12266,7 @@ function Storefront:scheduleNotificationTimer()
             if not NotificationMgr.isEnabled() then return end
             local is_online = NotificationMgr.isNetworkConnected()
             if is_online and NotificationMgr.shouldCheckNow() then
-                local CatalogClient = require("storefront_net_catalog")
-                CatalogClient.fetchAndUpdateCacheAsync(nil, function(ok, status)
-                    if ok then
-                        if status == "updated" and Storefront.instance and Storefront.instance.browser_menu then
-                            Storefront.instance:refreshCurrentBrowserTab()
-                        end
-                        pcall(function()
-                            if Storefront.checkStartupNotifications then
-                                Storefront:checkStartupNotifications(true)
-                            end
-                        end)
-                    end
-                end, true)
+                runConductedCatalogSync("notification_catalog_sync")
             end
         end)
         if Storefront.instance and Storefront.instance.scheduleNotificationTimer then
@@ -11981,19 +12285,7 @@ function Storefront:onNetworkConnected()
     end
     local ok_nm, NotificationMgr = pcall(require, "storefront_notification_mgr")
     if ok_nm and NotificationMgr and NotificationMgr.isEnabled() and NotificationMgr.shouldCheckNow(nil, true) then
-        local CatalogClient = require("storefront_net_catalog")
-        CatalogClient.fetchAndUpdateCacheAsync(nil, function(ok, status)
-            if ok then
-                if status == "updated" and Storefront.instance and Storefront.instance.browser_menu then
-                    Storefront.instance:refreshCurrentBrowserTab()
-                end
-                pcall(function()
-                    if Storefront.checkStartupNotifications then
-                        Storefront:checkStartupNotifications(true)
-                    end
-                end)
-            end
-        end, true)
+        runConductedCatalogSync("network_connected_sync")
     end
 end
 
@@ -12160,6 +12452,14 @@ function Storefront:onSuspend(is_widget_close)
 
     -- 6. Perform a single incremental GC step instead of blocking sleep with a full heap sweep
     collectgarbage("step", 200)
+
+    -- 7. Notify Memory Conductor of suspend
+    pcall(function()
+        local ok_cond, Conductor = pcall(require, "storefront_conductor")
+        if ok_cond and Conductor and Conductor.onSuspend then
+            Conductor.onSuspend()
+        end
+    end)
 end
 
 function Storefront:onResume()
@@ -12170,10 +12470,35 @@ function Storefront:onResume()
     logger.info("Storefront: onResume received")
     if StorefrontLogger then StorefrontLogger.info("Storefront: onResume received") end
     pcall(function()
+        local ok_cond, Conductor = pcall(require, "storefront_conductor")
+        if ok_cond and Conductor and Conductor.onResume then
+            Conductor.onResume()
+        end
+    end)
+    pcall(function()
         if self.scheduleNotificationTimer then
             self:scheduleNotificationTimer()
         end
     end)
+end
+
+function Storefront:onMemoryReclaim(level)
+    if self.browser_menu ~= nil then
+        return false
+    end
+    pcall(function()
+        local ok_ss, StorefrontScreensavers = pcall(require, "storefront_screensavers_ui")
+        if ok_ss and StorefrontScreensavers and StorefrontScreensavers.invalidateMemCache then
+            StorefrontScreensavers.invalidateMemCache()
+        end
+    end)
+    pcall(function()
+        local ok_c, CacheMod = pcall(require, "storefront_cache")
+        if ok_c and CacheMod and CacheMod.purgeMem then
+            CacheMod.purgeMem()
+        end
+    end)
+    return false
 end
 
 function Storefront:onCloseWidget()

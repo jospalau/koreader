@@ -71,7 +71,14 @@ local function parseVersionDescriptor(v_str)
     if not v_str then
         return { nums = {}, pre = nil }
     end
-    v_str = tostring(v_str):gsub("^release%-?", ""):gsub("^version%-?", ""):gsub("^plugin%-?", ""):gsub("^[vV]%-?", "")
+    v_str = tostring(v_str):match("^%s*(.-)%s*$"):lower()
+    v_str = v_str
+        :gsub("^release[-_]?", "")
+        :gsub("^version[-_]?", "")
+        :gsub("^plugin[-_]?", "")
+        :gsub("^koreader[-_/]", "")
+        :gsub("^koplugin[-_/]", "")
+        :gsub("^v%-?", "")
     local main_str, pre_str = v_str:match("^([%d%.]+)%-?(.*)$")
     local nums = {}
     if main_str and main_str ~= "" then
@@ -115,6 +122,76 @@ function storefront_utils.isValidVersion(v_str)
     end
     local d = parseVersionDescriptor(v_str)
     return #d.nums > 0
+end
+
+--- Checks whether a GitHub release attaches at least one `.zip` asset whose
+-- filename contains `"koplugin"` (case-insensitive).
+---@param release table|nil GitHub release object
+---@return boolean
+function storefront_utils.hasKopluginZipAsset(release)
+    if type(release) ~= "table" or type(release.assets) ~= "table" then
+        return false
+    end
+    for _, asset in ipairs(release.assets) do
+        local name = type(asset) == "table" and asset.name
+        if type(name) == "string" then
+            local lower = name:lower()
+            if lower:match("%.zip$") and lower:find("koplugin", 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+--- Returns true if a single non-draft release appears to be a KOReader plugin release
+-- (either it attaches a `*koplugin*.zip` asset or has a valid version tag).
+---@param release table|nil GitHub release object
+---@return boolean
+function storefront_utils.isPluginRelease(release)
+    if type(release) ~= "table" or release.draft == true then
+        return false
+    end
+    if storefront_utils.hasKopluginZipAsset(release) then
+        return true
+    end
+    local tag = release.tag_name or release.name
+    return storefront_utils.isValidVersion(tag)
+end
+
+--- Filters a list of GitHub releases to those belonging to the KOReader plugin:
+-- 1. Excludes drafts.
+-- 2. If any non-draft release has a `*koplugin*.zip` asset, keeps only those releases.
+-- 3. Otherwise, keeps releases with valid KOReader version tags.
+-- 4. Falls back to all non-draft releases if none match (e.g. repos with only scoped tags).
+---@param releases table|nil Array of GitHub release objects
+---@return table Filtered array of non-draft releases
+function storefront_utils.filterPluginReleases(releases)
+    if type(releases) ~= "table" then
+        return {}
+    end
+    local non_draft = {}
+    local asset_matched = {}
+    local tag_matched = {}
+    for _, rel in ipairs(releases) do
+        if type(rel) == "table" and rel.draft ~= true then
+            table.insert(non_draft, rel)
+            if storefront_utils.hasKopluginZipAsset(rel) then
+                table.insert(asset_matched, rel)
+            end
+            local tag = rel.tag_name or rel.name
+            if storefront_utils.isValidVersion(tag) then
+                table.insert(tag_matched, rel)
+            end
+        end
+    end
+    if #asset_matched > 0 then
+        return asset_matched
+    end
+    if #tag_matched > 0 then
+        return tag_matched
+    end
+    return non_draft
 end
 
 --- Compares two git commit/blob SHAs to determine if they refer to different commits.
@@ -453,7 +530,11 @@ function storefront_utils.createButton(opts)
 
     local btn_w = opts.width
     local btn_h = opts.height or sc(38)
-    local is_primary = (opts.background == Blitbuffer.COLOR_BLACK) or (opts.primary == true)
+    -- Use truthiness (not `~= nil`) before comparing against Blitbuffer cdata colors,
+    -- because LuaJIT invokes Blitbuffer's __eq metamethod on nil/cdata comparisons.
+    local is_primary = (opts.primary == true)
+        or (opts.background and Blitbuffer.COLOR_BLACK and opts.background == Blitbuffer.COLOR_BLACK)
+        or false
     local border_size = opts.bordersize or (storefront_theme.border_btn or sc(1))
     local border_color = opts.color or Blitbuffer.COLOR_BLACK
     local radius = opts.radius or (storefront_theme.radius_btn or sc(4))
@@ -525,6 +606,14 @@ function storefront_utils.createButton(opts)
     return btn
 end
 
+--- Storefront's styled dialog (see rules/style_guide.md).
+---@param opts table
+---  title, text, ok_text, cancel_text, ok_callback, cancel_callback
+---  divider: draw a line under the title
+---  text_alignment: "center" (default) or "left", for several paragraphs
+---  single_button: only show the Cancel button, for plain notices
+---  extra_button: { text, callback } on its own row; leaves the dialog open
+---  modal: keep the dialog above windows opened later
 function storefront_utils.showConfirmDialog(opts)
     opts = opts or {}
     local storefront_theme = require("storefront_theme")
@@ -571,6 +660,14 @@ function storefront_utils.showConfirmDialog(opts)
     }
 
     local content_items = { title_label }
+    if opts.divider then
+        local LineWidget = require("ui/widget/linewidget")
+        table.insert(content_items, VerticalSpan:new{ width = sc(10) })
+        table.insert(content_items, LineWidget:new{
+            dimen = Geom:new{ w = inner_w, h = storefront_theme.border_line_h or sc(1) },
+            background = Blitbuffer.COLOR_BLACK,
+        })
+    end
 
     if opts.text and opts.text ~= "" then
         local body_widget = TextBoxWidget:new{
@@ -578,7 +675,7 @@ function storefront_utils.showConfirmDialog(opts)
             face = storefront_utils.getFace("cfont", ui_font_size),
             fgcolor = Blitbuffer.COLOR_BLACK,
             width = inner_w,
-            alignment = "center",
+            alignment = opts.text_alignment or "center",
         }
         table.insert(content_items, VerticalSpan:new{ width = sc(12) })
         table.insert(content_items, body_widget)
@@ -602,7 +699,7 @@ function storefront_utils.showConfirmDialog(opts)
         bold = true,
         bordersize = storefront_theme.border_btn or sc(1),
         radius = storefront_theme.radius_btn or sc(4),
-        width = btn_widths[1],
+        width = opts.single_button and inner_w or btn_widths[1],
         height = sc(38),
         background = Blitbuffer.COLOR_WHITE,
         text_font_color = Blitbuffer.COLOR_BLACK,
@@ -628,14 +725,39 @@ function storefront_utils.showConfirmDialog(opts)
         end,
     }
 
-    local buttons_hg = HorizontalGroup:new{
-        cancel_btn,
-        HorizontalSpan:new{ width = btn_gap },
-        ok_btn,
-    }
-
+    local layout = {}
     table.insert(content_items, VerticalSpan:new{ width = sc(16) })
-    table.insert(content_items, buttons_hg)
+
+    local extra_btn
+    if opts.extra_button then
+        extra_btn = storefront_utils.createButton{
+            text = opts.extra_button.text,
+            text_font_size = btn_font_size,
+            bold = true,
+            bordersize = storefront_theme.border_btn or sc(1),
+            radius = storefront_theme.radius_btn or sc(4),
+            width = inner_w,
+            height = sc(38),
+            background = Blitbuffer.COLOR_WHITE,
+            text_font_color = Blitbuffer.COLOR_BLACK,
+            callback = opts.extra_button.callback,
+        }
+        table.insert(content_items, extra_btn)
+        table.insert(content_items, VerticalSpan:new{ width = sc(8) })
+        table.insert(layout, { extra_btn })
+    end
+
+    if opts.single_button then
+        table.insert(content_items, cancel_btn)
+        table.insert(layout, { cancel_btn })
+    else
+        table.insert(content_items, HorizontalGroup:new{
+            cancel_btn,
+            HorizontalSpan:new{ width = btn_gap },
+            ok_btn,
+        })
+        table.insert(layout, { cancel_btn, ok_btn })
+    end
 
     local content_vg = VerticalGroup:new{
         align = "center",
@@ -663,14 +785,18 @@ function storefront_utils.showConfirmDialog(opts)
         align = "center",
         vertical_align = "center",
         dimen = Geom:new{ w = sw, h = sh },
-        layout = { { cancel_btn, ok_btn } },
-        selected = { x = 2, y = 1 },
-        key_events = key_events,
+        layout = layout,
+        selected = { x = opts.single_button and 1 or 2, y = #layout },
+        modal = opts.modal,
         card,
     }
+    -- Has to be set afterwards: FocusManager replaces key_events passed to new().
+    overlay.key_events = overlay.key_events or {}
+    overlay.key_events.Close = key_events.Close
 
     cancel_btn.show_parent = overlay
     ok_btn.show_parent = overlay
+    if extra_btn then extra_btn.show_parent = overlay end
 
     overlay.onClose = function()
         UIManager:close(overlay, "ui")
@@ -721,6 +847,46 @@ function storefront_utils.isLowMemoryDevice(meminfo_path)
         return true
     end
     return false
+end
+
+--- Writes content to path. Write errors (such as a full disk) usually only show up
+--- at flush or close, so all three are checked; on failure the partial file is removed.
+---@param path string
+---@param content string
+---@param mode string|nil io.open mode, "w" by default
+---@return boolean ok
+---@return string|nil err
+function storefront_utils.writeFileChecked(path, content, mode)
+    local f, open_err = io.open(path, mode or "w")
+    if not f then return false, tostring(open_err) end
+    local ok_write, write_err = f:write(content)
+    local ok_flush, flush_err = f:flush()
+    local ok_close, close_err = f:close()
+    if not (ok_write and ok_flush and ok_close) then
+        os.remove(path)
+        return false, tostring(write_err or flush_err or close_err or "write failed")
+    end
+    return true
+end
+
+--- Replaces path with content only once the new content is fully on disk, so a failed
+--- write leaves the previous file untouched.
+---@param path string
+---@param content string
+---@param mode string|nil
+---@return boolean ok
+---@return string|nil err
+function storefront_utils.writeFileAtomic(path, content, mode)
+    -- ".writing" stays clear of the ".tmp" staging files the catalog subprocess fills
+    local temp_path = path .. ".writing"
+    local ok, err = storefront_utils.writeFileChecked(temp_path, content, mode)
+    if not ok then return false, err end
+    local ok_rename, rename_err = os.rename(temp_path, path)
+    if not ok_rename then
+        os.remove(temp_path)
+        return false, tostring(rename_err)
+    end
+    return true
 end
 
 function storefront_utils.isLowMemory(threshold_kb, meminfo_path)
