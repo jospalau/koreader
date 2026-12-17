@@ -2084,6 +2084,7 @@ end
 -- are centered on.
 -- Only black pixels are painted, so a custombg background below is kept.
 function TopBar:paintWarmMark(bb, text_right, center_y)
+    bb = self:toneCanvas(bb)
     local r = self:getWarmMarkRadius()
     local cx = text_right + Screen:scaleBySize(3) + r
     local cy = center_y
@@ -2360,13 +2361,15 @@ function TopBar:paintLightAndMarginIndicator(bb, x, y)
     local centers = self:getIndicatorCenters()
     local mark_w = self.margin_mark_text:getSize().w
     local rest_w = self.light_rest_text:getSize().w
-    self.margin_mark_text:paintTo(bb, text_x, center_y - math.floor((centers.mark_c or ((dot.top + dot.bottom) / 2)) + 0.5))
+    self:paintToned(self.margin_mark_text, self.margin_mark_text, bb, text_x,
+        center_y - math.floor((centers.mark_c or ((dot.top + dot.bottom) / 2)) + 0.5))
     -- extra gap between ● and the preset number, so it looks like the one between ☼ and the light level
     local dx = self.light_rest_text.text:match("^%d")
         and (self:getPresetGap() + Screen:scaleBySize(TopBar.PRESET_GAP)) or 0
     if self.light_rest_text.text ~= "" then
         local rest_c = centers.rest_c or centers.mark_c or ((dot.top + dot.bottom) / 2)
-        self.light_rest_text:paintTo(bb, text_x + mark_w + dx, center_y - math.floor(rest_c + 0.5))
+        self:paintToned(self.light_rest_text, self.light_rest_text, bb, text_x + mark_w + dx,
+            center_y - math.floor(rest_c + 0.5))
     end
     if self.warm_on then
         self:paintWarmMark(bb, text_x + mark_w + dx + rest_w, center_y)
@@ -2548,6 +2551,7 @@ end
 
 -- left: x of the left edge. center_y: the center line of the classic indicator, the page is centered on it
 function TopBar:paintCompactIndicator(bb, left, center_y)
+    bb = self:toneCanvas(bb)
     local m = self:getCompactMetrics()
     local py = center_y - math.floor(m.page_h / 2)
     self:paintCompactPage(bb, left, py, m, self:marginsMatchTopBar())
@@ -2740,6 +2744,7 @@ end
 
 -- left: x of the left edge of the indicator. top: the top of the screen (the strips hang from it)
 function TopBar:paintHangingIndicator(bb, left, top)
+    bb = self:toneCanvas(bb)
     local m = self:getHangingMetrics()
     local preset = tonumber(self:getCurrentPresetText())
     self:paintHangingChain(bb, left, top, m, self:marginsMatchTopBar(), preset)
@@ -2784,6 +2789,50 @@ local BADGE_GLYPHS = {
     ["-"] = { 0, 0, 7, 0, 0 },
 }
 
+-- Color of the indicators on a color screen: the "accent" tone of the pagetextinfo views (reading_common), with
+-- "In color" (Page text info > Pixel dashboard). nil: black and white, as always
+function TopBar:getToneColor(name)
+    local Common = package.loaded["reading_common"] -- loaded by pagetextinfo
+    if not (Common and Screen.isColorEnabled and Screen:isColorEnabled()
+            and G_reader_settings:nilOrTrue("pagetextinfo_pixel_color")) then
+        return nil
+    end
+    return Common.uiColor(name or "accent"), Common
+end
+
+-- Buffer on which what is painted black (dark gray) takes the tone; bb itself without color
+function TopBar:toneCanvas(bb)
+    local accent, Common = self:getToneColor()
+    if not accent then return bb end
+    local bar = self:getToneColor("bar")
+    return setmetatable({}, {
+        __index = function(_t, k)
+            if k == "paintRect" then
+                return function(_self, x, y, w, h, color)
+                    if color == Blitbuffer.COLOR_BLACK then color = accent
+                    elseif color == Blitbuffer.COLOR_DARK_GRAY then color = bar end
+                    return Common.rect(bb, x, y, w, h, color)
+                end
+            end
+            local v = bb[k]
+            if type(v) == "function" then
+                return function(_self, ...) return v(bb, ...) end
+            end
+            return v
+        end,
+    })
+end
+
+-- Paints a text widget with the tone, and leaves its color as it was
+function TopBar:paintToned(widget, text_widget, bb, x, y)
+    local tone = self:getToneColor()
+    if not tone then return widget:paintTo(bb, x, y) end
+    local old = text_widget.fgcolor
+    text_widget.fgcolor = tone
+    widget:paintTo(bb, x, y)
+    text_widget.fgcolor = old
+end
+
 function TopBar:getBadgeMetrics()
     local m = {}
     -- odd size, so the circle and the glyph have a middle pixel
@@ -2818,6 +2867,7 @@ function TopBar:paintBadgeGlyph(bb, left, top, m, glyph, color)
 end
 
 function TopBar:paintBadgesIndicator(bb, left, center_y)
+    bb = self:toneCanvas(bb)
     local m = self:getBadgeMetrics()
     local black, white = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
     local side, t = m.side, m.t
@@ -2963,6 +3013,7 @@ function TopBar:paintBadgeShape(bb, left, top, w, h, radius, t, filled, ink, sol
     local buf = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8A)
     local tx = ink and math.floor((w - ink.w) / 2) - ink.x
     local ty = ink and math.floor((h - ink.h) / 2) - ink.y
+    local tone = not self.no_tone and self:getToneColor()
     for yy = 0, h - 1 do
         for xx = 0, w - 1 do
             -- distance from the center of the pixel to the border (negative inside)
@@ -2986,10 +3037,29 @@ function TopBar:paintBadgeShape(bb, left, top, w, h, radius, t, filled, ink, sol
             else
                 alpha = math.max(alpha, digit)
             end
-            buf:setPixel(xx, yy, Blitbuffer.Color8A(math.floor(gray + 0.5), math.floor(alpha * 255 + 0.5)))
+            if not tone then
+                buf:setPixel(xx, yy, Blitbuffer.Color8A(math.floor(gray + 0.5), math.floor(alpha * 255 + 0.5)))
+            else
+                -- the same shape on the screen: black -> tone, white stays white, soft edges mixed with what is under
+                local sx, sy = left + xx, top + yy
+                if alpha > 0 and sx >= 0 and sy >= 0 and sx < bb:getWidth() and sy < bb:getHeight() then
+                    local white = gray / 255
+                    local r = tone.r + (255 - tone.r) * white
+                    local g = tone.g + (255 - tone.g) * white
+                    local b = tone.b + (255 - tone.b) * white
+                    if alpha < 1 then
+                        local under = bb:getPixel(sx, sy):getColorRGB32()
+                        r = under.r + (r - under.r) * alpha
+                        g = under.g + (g - under.g) * alpha
+                        b = under.b + (b - under.b) * alpha
+                    end
+                    bb:setPixel(sx, sy, Blitbuffer.ColorRGB32(math.floor(r + 0.5), math.floor(g + 0.5),
+                        math.floor(b + 0.5), 0xFF))
+                end
+            end
         end
     end
-    bb:alphablitFrom(buf, left, top, 0, 0, w, h)
+    if not tone then bb:alphablitFrom(buf, left, top, 0, 0, w, h) end
     buf:free()
 end
 
@@ -4255,10 +4325,13 @@ function TopBar:paintToDisabled(bb, x, y)
     end
     if not (self.ui.bookends and self.ui.bookends.enabled) then
         if not self.settings:nilOrTrue("goal_badges") then
-            self.goal_widget_container:paintTo(bb, x + TopBar.MARGIN_SIDES + self.goal_widget_container[1]:getSize().w / 2, Screen:getHeight())
+            self:paintToned(self.goal_widget_container, self.goal_widget_container[1], bb,
+                x + TopBar.MARGIN_SIDES + self.goal_widget_container[1]:getSize().w / 2, Screen:getHeight())
         end
         if self.settings:nilOrTrue("page_badges") then
+            self.no_tone = true -- the page numbers stay black
             self:paintPageBadges(bb, x + math.floor(Screen:getWidth() / 2), self:getGoalBadgesCenter())
+            self.no_tone = nil
         else
             self.current_page_widget_container:paintTo(bb, x + math.floor(Screen:getWidth() / 2), Screen:getHeight())-- - TopBar.MARGIN_BOTTOM_CURRENT_PAGE)
         end

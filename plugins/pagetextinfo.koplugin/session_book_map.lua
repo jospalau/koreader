@@ -3410,11 +3410,48 @@ local ReadingStatsTable = (function()
     -- Optional pixel skin (the dashboard of the corner tap). Without fonts.pixel_font the table
     -- draws native text, as always. All in one table: fewer upvalues in the functions that use it.
     local Skin = {}
+    -- On a color screen the dashboard uses the tone of the other reading views (top reading sessions...),
+    -- chosen in the menu; on black and white it stays black and gray. Colors need Common.rect() to be painted
+    -- "In color" of the menu "Pixel dashboard"
+    function Skin.colorOn()
+        return Common.colorOn() and G_reader_settings:nilOrTrue("pagetextinfo_pixel_color")
+    end
+    function Skin.ink(name)
+        -- the same two colors as top reading sessions: "accent" (highlights) and "bar" (regular bars)
+        if Skin.colorOn() then return Common.uiColor(name == "light" and "bar" or "accent") end
+        return name == "light" and Blitbuffer.COLOR_LIGHT_GRAY or Blitbuffer.COLOR_BLACK
+    end
+    function Skin.canvas(bb)
+        if Skin.colorOn() then return colorProxy(bb) end
+        return bb
+    end
+    -- A FrameContainer whose background and border keep their color
+    function Skin.frame(spec)
+        local frame = FrameContainer:new(spec)
+        if not Skin.colorOn() then return frame end
+        frame.paintTo = function(self, bb, x, y)
+            local size = self:getSize()
+            local border = self.bordersize or 0
+            self.dimen = Geom:new{ x = x, y = y, w = size.w, h = size.h }
+            if self.background then Common.rect(bb, x, y, size.w, size.h, self.background) end
+            if border > 0 then
+                local color = self.color or Skin.ink()
+                Common.rect(bb, x, y, size.w, border, color)
+                Common.rect(bb, x, y + size.h - border, size.w, border, color)
+                Common.rect(bb, x, y, border, size.h, color)
+                Common.rect(bb, x + size.w - border, y, border, size.h, color)
+            end
+            self[1]:paintTo(bb, x + border + (self.padding_left or self.padding or 0),
+                y + border + (self.padding_top or self.padding or 0))
+        end
+        return frame
+    end
     local PixelCell = Widget:extend{}
     function PixelCell:getSize() return self.dimen end
     function PixelCell:paintTo(bb, x, y)
         self.dimen.x, self.dimen.y = x, y
         local px, color = self.px, self.color
+        bb = Skin.canvas(bb)
         for i = 1, #self.glyphs do
             for row, bits in ipairs(self.glyphs[i]) do
                 for col = 1, #bits do
@@ -3469,7 +3506,7 @@ local ReadingStatsTable = (function()
             local c = text:sub(i, i)
             glyphs[i] = fonts.pixel_font[c] or extraGlyphs[c] or extraGlyphs["?"]
         end
-        return PixelCell:new{ glyphs = glyphs, px = px, color = color or Blitbuffer.COLOR_BLACK,
+        return PixelCell:new{ glyphs = glyphs, px = px, color = color or Skin.ink(),
             dimen = Geom:new{ w = math.max(1, #text * 6 - 1) * px, h = 7 * px } }
     end
 
@@ -3541,7 +3578,8 @@ local ReadingStatsTable = (function()
     function RetroTrack:getSize() return self.dimen end
     function RetroTrack:paintTo(bb, x, y)
         local w, h = self.dimen.w, self.dimen.h
-        local ink = Blitbuffer.COLOR_BLACK
+        local ink = Skin.ink()
+        bb = Skin.canvas(bb)
         bb:paintRect(x, y, w, h, ink)
         bb:paintRect(x + 2, y + 2, w - 4, h - 4, Blitbuffer.COLOR_WHITE)
         if self.first and self.last then
@@ -3578,8 +3616,8 @@ local ReadingStatsTable = (function()
         local half = math.floor(body_w / 2)
         local left, right = text(date, 2.2, half, Blitbuffer.COLOR_WHITE),
             text(formatDurationCompact(item.duration), 2.2, half, Blitbuffer.COLOR_WHITE)
-        local bar = FrameContainer:new{
-            background = Blitbuffer.COLOR_BLACK, bordersize = 0,
+        local bar = Skin.frame{
+            background = Skin.ink(), bordersize = 0,
             padding = 0, padding_left = pad, padding_right = pad,
             padding_top = math.floor(pad * 0.7), padding_bottom = math.floor(pad * 0.7),
             HorizontalGroup:new{ align = "center",
@@ -3607,7 +3645,7 @@ local ReadingStatsTable = (function()
             VerticalSpan:new{ width = Screen:scaleBySize(3) },
             CenterContainer:new{ dimen = Geom:new{ w = body_w, h = range:getSize().h }, range },
         }
-        return FrameContainer:new{ bordersize = border, padding = 0,
+        return Skin.frame{ bordersize = border, padding = 0, color = Skin.ink(),
             VerticalGroup:new{ align = "left",
                 bar,
                 FrameContainer:new{ bordersize = 0, padding = pad, body },
@@ -4180,7 +4218,8 @@ local ReadingStatsTable = (function()
     function ProgressChart:getSize() return self.dimen end
     function ProgressChart:paintTo(bb, x, y)
         local w, h = self.dimen.w, self.dimen.h
-        local ink = Blitbuffer.COLOR_BLACK
+        local ink = Skin.ink()
+        bb = Skin.canvas(bb)
         local label_h = self.ticks[1]:getSize().h
         local axis = self.ticks[3]:getSize().w + Screen:scaleBySize(6)
         local top = y + math.ceil(label_h / 2)
@@ -4202,7 +4241,7 @@ local ReadingStatsTable = (function()
             local before = math.floor(math.max(0, math.min(1, day.previous)) * plot_h + 0.5)
             before = math.min(before, now)
             if before > 0 then
-                bb:paintRect(xx, base - before, bw, before, Blitbuffer.COLOR_LIGHT_GRAY)
+                bb:paintRect(xx, base - before, bw, before, Skin.ink("light"))
             end
             if now > before then bb:paintRect(xx, base - now, bw, now - before, ink) end
             local label = day.label
@@ -4216,12 +4255,13 @@ local ReadingStatsTable = (function()
     local Blocks = Widget:extend{}
     function Blocks:getSize() return self.dimen end
     function Blocks:paintTo(bb, x, y)
+        bb = Skin.canvas(bb)
         local count, gap = 20, Screen:scaleBySize(3)
         local bw = math.floor((self.dimen.w - (count - 1) * gap) / count)
         local full = math.floor(math.max(0, math.min(1, self.progress)) * count + 0.001)
         for i = 1, count do
             local xx = x + (i - 1) * (bw + gap)
-            bb:paintRect(xx, y, bw, self.dimen.h, Blitbuffer.COLOR_BLACK)
+            bb:paintRect(xx, y, bw, self.dimen.h, Skin.ink())
             if i > full then
                 bb:paintRect(xx + 2, y + 2, bw - 4, self.dimen.h - 4, Blitbuffer.COLOR_WHITE)
             end
@@ -4266,7 +4306,7 @@ local ReadingStatsTable = (function()
                 if i > 1 then row[#row + 1] = HorizontalSpan:new{ width = small } end
                 local value = text(item[2], 2.6, content_w)
                 local name = text(item[1], 1.4, content_w)
-                row[#row + 1] = FrameContainer:new{ bordersize = border, padding = small,
+                row[#row + 1] = Skin.frame{ bordersize = border, padding = small, color = Skin.ink(),
                     padding_top = vpad, padding_bottom = vpad,
                     VerticalGroup:new{ align = "left",
                         fixedCol(name, content_w), space(Screen:scaleBySize(8)), fixedCol(value, content_w) } }
@@ -4373,7 +4413,7 @@ local ReadingStatsTable = (function()
                 title = TextWidget:new{ text = d.book_title, face = fonts.title_main, max_width = width,
                     fgcolor = white }
             end
-            return FrameContainer:new{ background = Blitbuffer.COLOR_BLACK, bordersize = 0,
+            return Skin.frame{ background = Skin.ink(), bordersize = 0,
                 padding = 0, padding_left = pad, padding_right = pad, padding_top = pad, padding_bottom = pad,
                 VerticalGroup:new{ align = "left",
                     LeftContainer:new{ dimen = Geom:new{ w = width, h = title:getSize().h }, title },
@@ -6149,7 +6189,8 @@ return function(PageTextInfo)
         t("getSessionWpm (before the map)")
         local ok, err = xpcall(function()
             SessionBookMap.show(self.ui, { session_wpm = session_wpm, view = view,
-                pixel_font = pixelated and self.pixel_font or nil })
+                pixel_font = pixelated and G_reader_settings:nilOrTrue("pagetextinfo_pixel_dashboard")
+                    and self.pixel_font or nil })
         end, debug and debug.traceback or tostring)
         t("onShowSessionBookMap total (until shown, before the paint)")
         if not ok then

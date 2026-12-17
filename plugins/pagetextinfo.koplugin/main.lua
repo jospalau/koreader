@@ -1714,6 +1714,7 @@ end
 
 function SessionBanner:paintTo(bb, x, y)
     local cfg, m, plugin = PageTextInfo.banner_cfg, self.m, self.plugin
+    bb = plugin:pixelCanvas(bb)
     local black, white = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
     local sw = Screen:getWidth()
     bb:paintRect(0, 0, sw, m.height, white)
@@ -1905,6 +1906,29 @@ PageTextInfo.pixel_font = {
     ["/"] = { "....#", "....#", "...#.", "..#..", ".#...", "#....", "#...." },
 }
 
+-- Buffer for the panels of the center tap: on a color screen, with "In color" (menu "Pixel dashboard"), what they
+-- paint in black takes the "accent" tone of the other reading views. Otherwise bb itself
+function PageTextInfo:pixelCanvas(bb)
+    local ok, Common = pcall(require, "reading_common")
+    if not (ok and Common.colorOn() and G_reader_settings:nilOrTrue("pagetextinfo_pixel_color")) then return bb end
+    local accent = Common.uiColor("accent")
+    return setmetatable({}, {
+        __index = function(_t, k)
+            if k == "paintRect" then
+                return function(_self, x, y, w, h, color)
+                    if color == Blitbuffer.COLOR_BLACK then color = accent end
+                    return Common.rect(bb, x, y, w, h, color)
+                end
+            end
+            local v = bb[k]
+            if type(v) == "function" then
+                return function(_self, ...) return v(bb, ...) end
+            end
+            return v
+        end,
+    })
+end
+
 -- Width in pixels of a text written with paintPixelText (px = side of one dot)
 function PageTextInfo:getPixelTextWidth(text, px)
     return math.max(0, #text * 6 - 1) * px
@@ -2016,6 +2040,7 @@ end
 -- The graph of the year inside area: stacks of small squares, one stack per week. Solid squares: the week reached the
 -- daily goal on average; hollow squares: it did not. Dashed line: the goal
 function PageTextInfo:paintYearGraph(bb, area, data, goal, line)
+    bb = self:pixelCanvas(bb)
     local black = Blitbuffer.COLOR_BLACK
     bb:paintRect(area.x, area.y, area.w, area.h, Blitbuffer.COLOR_WHITE)
     bb:paintRect(area.x, area.y, area.w, line, black)
@@ -2174,6 +2199,8 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
     function panel:paintTo(bb)
         local line = math.max(1, m.t)
         if self.show_graph then plugin:paintYearGraph(bb, graph_area, year_data, goal, line) end
+        local screen_bb = bb
+        local bb = plugin:pixelCanvas(screen_bb)
         bb:paintRect(area.x, area.y, area.w, area.h, Blitbuffer.COLOR_WHITE)
         bb:paintRect(area.x, area.y, area.w, line, Blitbuffer.COLOR_BLACK)
         bb:paintRect(area.x, area.y + area.h - line, area.w, line, Blitbuffer.COLOR_BLACK)
@@ -2209,7 +2236,7 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
                     end
                 end
             else
-                topbar:paintNumberBadge(bb, area.x + pad, center_y, m, topbar:getBadgeText(m, day.text), day.solid, false)
+                topbar:paintNumberBadge(screen_bb, area.x + pad, center_y, m, topbar:getBadgeText(m, day.text), day.solid, false)
             end
         end
     end
@@ -4803,6 +4830,31 @@ local function getBookLoadCoverMenuItem()
     }
 end
 
+-- Menu entry "Pixel dashboard": its three panels (session_book_map.lua) and, for the color, those of the center tap.
+-- Global settings, both on by default. The tone is the "Interface color" of the other views.
+function PageTextInfo:pixelDashboardMenuItem()
+    local function toggle(text, key, enabled_func)
+        return {
+            text = text,
+            enabled_func = enabled_func,
+            checked_func = function() return G_reader_settings:nilOrTrue(key) end,
+            callback = function()
+                G_reader_settings:flipNilOrTrue(key)
+                G_reader_settings:flush()
+            end,
+        }
+    end
+    return {
+        text = _("Pixel dashboard"),
+        sub_item_table = {
+            toggle(_("Open it with the bottom left tap"), "pagetextinfo_pixel_dashboard"),
+            toggle(_("In color"), "pagetextinfo_pixel_color",
+                function() return PageTextInfo.screenHasColor() end),
+            self:uiColorMenuItem(),
+        },
+    }
+end
+
 function PageTextInfo:addToMainMenu(menu_items)
     -- In books the double tap is disabled by this plugin at every open: grey out KOReader's own setting
     local double_tap = menu_items.screen_disable_double_tap
@@ -4906,6 +4958,7 @@ function PageTextInfo:addToMainMenu(menu_items)
                 },
                 self:overlayColorMenuItem(),
                 self:uiColorMenuItem(),
+                self:pixelDashboardMenuItem(),
                 {
                     text_func = function()
                         return T(_("Big texts duration: %1 s"), self:getOverlayHold())
@@ -5380,6 +5433,7 @@ This is to be active only if the option flash buttons and menu items or the opti
                 },
                 self:overlayColorMenuItem(),
                 self:uiColorMenuItem(),
+                self:pixelDashboardMenuItem(),
                 {
                     text_func = function()
                         return T(_("Big texts duration: %1 s"), self:getOverlayHold())
