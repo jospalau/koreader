@@ -37,8 +37,11 @@ Calendar
   read opens its sessions (above). A tap outside the window or a swipe down closes it.
 
 Sessions
-- Every session of every book, the most recent first: date, book, pages, duration, wpm bar and wpm.
-  A thin line between days. Swipe up: next screen (after the last, the first).
+- Every session of every book: date, book, pages, duration, wpm bar and wpm. Two fingers up / down change the order:
+  newest first, longest first (reading time) and fastest first (wpm); the order in use is at the bottom left. A thin
+  line between days when it is by date. Swipe up: next screen (after the last, the first).
+- Tap on a session: its parameters (font, legibility, x-height or any other value saved with it) in a window over the
+  list, when it has any.
 
 Months
 - One bar per month: time read (height) and wpm (tone, dark = faster), with the hours below.
@@ -954,25 +957,68 @@ function LibrarySessions:init()
     self.row_h = math.floor(self.text_h * 1.7)
     self.pad = Size.padding.large
     self.sp = Size.padding.default
-    self.items = {}
+    self.recent = {} -- newest first (the order the sessions are saved in, backwards)
     for i = #data.sessions, 1, -1 do
-        table.insert(self.items, data.sessions[i])
+        table.insert(self.recent, data.sessions[i])
     end
+    self.items = self.recent
+    self.sort = "recent"
     -- Columns: date | book | pages | duration | wpm bar | wpm
     local W = self.width - 2 * self.pad
-    self.date_w = textWidth("00/00 00:00", self.face)
+    self.date_w = textWidth("00/00/00 00:00", self.face)
     self.pages_w = textWidth("000 p", self.face)
     self.dur_w = textWidth("0h00 min", self.face)
     self.num_w = textWidth("000", self.face)
     local rest = W - self.date_w - self.pages_w - self.dur_w - self.num_w - 5 * self.sp
     self.title_w = math.floor(rest * 0.62)
     self.bar_w = rest - self.title_w
-    self.rows_per_screen = math.max(1, math.floor((self.height - Size.padding.small) / self.row_h))
+    -- one line is left at the bottom: the order in use and the screen
+    self.rows_per_screen = math.max(1, math.floor((self.height - Size.padding.small - self.text_h) / self.row_h))
     self.first = 1
 end
 
 LibrarySessions.scrollScreen = LibraryBooks.scrollScreen
 LibrarySessions.hasScreens = LibraryBooks.hasScreens
+
+-- The orders, in the sequence two fingers up (next) / down (previous) go through
+LibrarySessions.SORTS = { "recent", "duration", "wpm" }
+LibrarySessions.SORT_NAMES = { recent = "Newest first", duration = "Longest first", wpm = "Fastest first" }
+
+function LibrarySessions:setSort(mode)
+    self.sort = mode
+    if mode == "recent" then
+        self.items = self.recent
+    else
+        local items = {}
+        for i, s in ipairs(self.recent) do items[i] = s end
+        local key = mode == "wpm" and "wpm" or "duration" -- duration is the time really read
+        table.sort(items, function(a, b)
+            local x, y = a[key] or 0, b[key] or 0
+            if x ~= y then return x > y end
+            return a.start_time > b.start_time -- the same value: the newest first
+        end)
+        self.items = items
+    end
+    self.first = 1
+end
+
+-- step 1: next order, -1: previous (round again at both ends)
+function LibrarySessions:cycleSort(step)
+    local sorts = LibrarySessions.SORTS
+    local index = 1
+    for i, name in ipairs(sorts) do
+        if name == self.sort then index = i end
+    end
+    self:setSort(sorts[(index - 1 + step) % #sorts + 1])
+end
+
+-- Session under a screen position (or nil)
+function LibrarySessions:getSessionAt(x, y)
+    if not self.dimen.y then return end
+    local i = math.floor((y - self.dimen.y - Size.padding.small) / self.row_h)
+    if i < 0 or i >= self.rows_per_screen then return end
+    return self.items[self.first + i]
+end
 
 function LibrarySessions:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
@@ -985,7 +1031,7 @@ function LibrarySessions:paintTo(bb, x, y)
         local ty = ry + math.floor((self.row_h - self.text_h) / 2)
         local by = ry + math.floor((self.row_h - bar_h) / 2)
         local cx = x + self.pad
-        paintText(bb, os.date("%d/%m %H:%M", s.start_time), self.face, cx, ty)
+        paintText(bb, os.date("%d/%m/%y %H:%M", s.start_time), self.face, cx, ty)
         cx = cx + self.date_w + self.sp
         paintText(bb, s.book.title, self.face, cx, ty, self.title_w)
         cx = cx + self.title_w + self.sp
@@ -1001,7 +1047,8 @@ function LibrarySessions:paintTo(bb, x, y)
         paintText(bb, s.wpm > 0 and tostring(s.wpm) or "–", self.face, cx, ty)
         -- Thin line between days
         local nxt = self.items[i + 1]
-        if nxt and i < last and os.date("%Y%m%d", s.start_time) ~= os.date("%Y%m%d", nxt.start_time) then
+        if self.sort == "recent" and nxt and i < last
+                and os.date("%Y%m%d", s.start_time) ~= os.date("%Y%m%d", nxt.start_time) then
             Common.rect(bb, x + self.pad, ry + self.row_h - 1, self.width - 2 * self.pad, 1, Blitbuffer.COLOR_GRAY)
         end
     end
@@ -1011,6 +1058,9 @@ function LibrarySessions:paintTo(bb, x, y)
         paintText(bb, str, self.face, x + self.width - self.pad - textWidth(str, self.face),
                   y + self.height - self.text_h - Size.padding.small)
     end
+    -- The order in use, bottom left (two fingers up / down change it)
+    paintText(bb, LibrarySessions.SORT_NAMES[self.sort], self.face, x + self.pad,
+              y + self.height - self.text_h - Size.padding.small)
 end
 
 -- ===== Bars over time (months and weeks), shared by the Months and Speed views =====
@@ -2285,6 +2335,201 @@ function MonthCard:onClose()
 end
 MonthCard.onMultiSwipeClose = MonthCard.onClose
 
+-- ===== Session card: the parameters saved with one session, in a framed window =====
+-- A tap on a session of the Sessions view: its book and date, the time read, pages and wpm, and then every other value
+-- saved in its row of wpm_stat_data (font, legibility, x-height or whatever the database has). The columns are listed
+-- when the card is opened, so a column added later shows up without changing this file. Nothing opens for a session
+-- that has none. A tap, a swipe or Back closes it.
+
+-- Columns of wpm_stat_data that are shown some other way, or are not parameters of the session
+local SESSION_PARAM_SKIP = {
+    id_book = true, id_device = true, start_time = true, duration = true, wpm = true, total_pages = true,
+    words = true, read_secs = true, book_words = true, ref_start = true, ref_end = true, ref_total = true,
+    ref_pages = true, pct_start = true, pct_end = true,
+}
+local SESSION_PARAM_LABELS = { font_name = "Font", legibility = "Legibility" }
+
+-- "x_height" -> "X height"
+local function sessionParamLabel(name)
+    if SESSION_PARAM_LABELS[name] then return SESSION_PARAM_LABELS[name] end
+    local label = name:gsub("_", " ")
+    return (label:gsub("^%l", string.upper))
+end
+
+-- A value of the database as text (nil when there is nothing to show)
+local function sessionParamValue(v)
+    if v == nil then return nil end
+    local n = tonumber(v)
+    if n and type(v) ~= "string" then
+        if n == math.floor(n) then return string.format("%d", n) end
+        return string.format("%.2f", n)
+    end
+    local str = tostring(v)
+    return str ~= "" and str or nil
+end
+
+-- The values saved with a session that no other part of the card shows: a list of { label, value }, empty when the
+-- session has none (or the database cannot be read)
+local function loadSessionParams(s)
+    local params = {}
+    local ok, err = pcall(function()
+        local conn = SQ3.open(DataStorage:getSettingsDir() .. "/statistics.sqlite3")
+        local ok_conn, err_conn = pcall(function()
+            local info = conn:exec("PRAGMA table_info(wpm_stat_data);")
+            local names = {}
+            for _, name in ipairs(info and info.name or {}) do
+                name = tostring(name)
+                if not SESSION_PARAM_SKIP[name] then table.insert(names, name) end
+            end
+            if #names == 0 then return end
+            local quoted = {}
+            for i, name in ipairs(names) do quoted[i] = '"' .. name .. '"' end
+            local res, nb = query(conn, string.format(
+                "SELECT %s FROM wpm_stat_data WHERE id_book = %d AND start_time = %d LIMIT 1;",
+                table.concat(quoted, ", "), s.id_book, s.start_time))
+            if nb == 0 then return end
+            for c, name in ipairs(names) do
+                local value = sessionParamValue(res[c] and res[c][1])
+                if value then table.insert(params, { sessionParamLabel(name), value }) end
+            end
+        end)
+        conn:close()
+        if not ok_conn then error(err_conn, 0) end
+    end)
+    if not ok then logger.warn("LibrarySessionMap: session parameters:", err) end
+    return params
+end
+
+local SessionCard = InputContainer:extend{
+    modal = true,
+    session = nil,
+    params = nil, -- list of { label, value }
+}
+
+function SessionCard:init()
+    local s = self.session
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    self.pad = Screen:scaleBySize(18)
+    self.width = math.floor(math.min(sw, sh) * 0.92)
+    self.inner_w = self.width - 2 * self.pad
+    self.title_face = Font:getFace("smallinfofont", 20)
+    self.date_face = Font:getFace("smallinfofont", 14)
+    self.value_face = Font:getFace("smallinfofont", 22)
+    self.label_face = Font:getFace("smallinfofont", 12)
+    self.text_face = Font:getFace("smallinfofont", 15)
+    self.date_h = TextWidget.getTextHeight("0", self.date_face)
+    self.value_h = TextWidget.getTextHeight("0", self.value_face)
+    self.label_h = TextWidget.getTextHeight("0", self.label_face)
+    self.text_h = TextWidget.getTextHeight("0", self.text_face)
+    self.title_box = TextBoxWidget:new{
+        text = s.book.title,
+        face = self.title_face,
+        bold = true,
+        width = self.inner_w,
+        height_adjust = true,
+        height = 3 * TextWidget.getTextHeight("0", self.title_face),
+        height_overflow_show_ellipsis = true,
+    }
+    -- The rows: what the card adds to the list (clock time, progress), then the values saved with the session
+    self.rows = {}
+    if s.read_secs and s.read_secs > 0 and math.abs(s.wall_duration - s.duration) >= 60 then
+        table.insert(self.rows, { "Clock time", shortDuration(s.wall_duration) })
+    end
+    if s.pct_end and s.pct_end > 0 then
+        table.insert(self.rows, { "Progress at the end", string.format("%.1f%%", s.pct_end) })
+    end
+    for _, p in ipairs(self.params or {}) do table.insert(self.rows, p) end
+    self.label_w = 0
+    for _, r in ipairs(self.rows) do
+        self.label_w = math.max(self.label_w, textWidth(r[1], self.text_face))
+    end
+    self.label_w = math.min(self.label_w + Size.padding.large, math.floor(self.inner_w * 0.5))
+    -- Sections and their heights
+    local gap = Screen:scaleBySize(14)
+    self.gap = gap
+    self.y_title = self.pad
+    self.y_date = self.y_title + self.title_box:getSize().h + Size.padding.small
+    self.y_tiles = self.y_date + self.date_h + gap
+    self.tiles_h = self.value_h + self.label_h + Size.padding.small
+    self.y_rows = self.y_tiles + self.tiles_h + gap + Size.padding.default
+    self.row_h = self.text_h + Size.padding.large
+    self.height = self.y_rows + #self.rows * self.row_h + self.pad
+    self.dimen = Geom:new{
+        x = math.floor((sw - self.width) / 2),
+        y = math.max(0, math.floor((sh - self.height) / 2)),
+        w = self.width,
+        h = self.height,
+    }
+    if Device:isTouchDevice() then
+        local full = Geom:new{ x = 0, y = 0, w = sw, h = sh }
+        self.ges_events = {
+            TapClose = { GestureRange:new{ ges = "tap", range = full } },
+            SwipeClose = { GestureRange:new{ ges = "swipe", range = full } },
+        }
+    end
+    if Device:hasKeys() then
+        self.key_events = { Close = { { Device.input.group.Back } } }
+    end
+end
+
+function SessionCard:paintTo(bb, x, y)
+    local s = self.session
+    local d = self.dimen
+    local x0, y0 = d.x, d.y
+    local ix, W = x0 + self.pad, self.inner_w
+    -- Window: white, thick black border, a light shadow on the right and bottom
+    local shadow = Screen:scaleBySize(4)
+    Common.rect(bb, x0 + shadow, y0 + shadow, d.w, d.h, Blitbuffer.COLOR_GRAY)
+    Common.rect(bb, x0, y0, d.w, d.h, Blitbuffer.COLOR_WHITE)
+    bb:paintBorder(x0, y0, d.w, d.h, Size.border.thick, Blitbuffer.COLOR_BLACK)
+    -- Book and date
+    self.title_box:paintTo(bb, ix, y0 + self.y_title)
+    paintMuted(bb, os.date("%A %d %B %Y, %H:%M", s.start_time), self.date_face, ix, y0 + self.y_date, W)
+    -- Tiles: time read, pages, speed
+    local tiles = {
+        { shortDuration(s.duration), "time read" },
+        { s.pages > 0 and tostring(s.pages) or "–", "pages" },
+        { s.wpm > 0 and tostring(s.wpm) or "–", "wpm" },
+    }
+    local ty = y0 + self.y_tiles
+    local tw = math.floor(W / #tiles)
+    for i, t in ipairs(tiles) do
+        local tx = ix + (i - 1) * tw
+        paintTile(self, bb, tx, ty, tw, t[1], t[2])
+        if i > 1 then
+            Common.rect(bb, tx, ty + Size.padding.small, Size.line.thin, self.tiles_h - Size.padding.small,
+                        Blitbuffer.COLOR_LIGHT_GRAY)
+        end
+    end
+    Common.rect(bb, ix, ty + self.tiles_h + math.floor(self.gap / 2), W, Size.line.thin, Blitbuffer.COLOR_LIGHT_GRAY)
+    -- The rows: the label in grey, the value in bold
+    for i, r in ipairs(self.rows) do
+        local ry = y0 + self.y_rows + (i - 1) * self.row_h
+        paintMuted(bb, r[1], self.text_face, ix, ry, self.label_w)
+        paintColored(bb, r[2], self.text_face, ix + self.label_w, ry, Blitbuffer.COLOR_BLACK, true, W - self.label_w)
+    end
+end
+
+function SessionCard:onShow()
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    return true
+end
+
+function SessionCard:onClose()
+    UIManager:close(self)
+    UIManager:setDirty(nil, "ui")
+    return true
+end
+SessionCard.onTapClose = SessionCard.onClose
+SessionCard.onSwipeClose = SessionCard.onClose
+
+function SessionCard:onCloseWidget()
+    if self.title_box then
+        self.title_box:free()
+        self.title_box = nil
+    end
+end
+
 -- ===== Widget =====
 
 local VIEWS = { "books", "calendar", "sessions", "months", "speed", "hours", "fonts" }
@@ -2312,7 +2557,7 @@ local VIEW_CLASSES = {
 local VIEW_NOTES = {
     books = "Books show reading time in recent sessions and clock time in older ones",
     calendar = "Calendar shows clock time, from opening to closing the book",
-    sessions = "Sessions show reading time in recent sessions and clock time in older ones",
+    sessions = "Sessions show reading time in recent sessions and clock time in older ones. Two fingers up / down: order. Tap on a session: its parameters",
     months = "Months show reading time in recent sessions and clock time in older ones",
     speed = "Speed uses reading time in recent sessions and clock time in older ones",
     hours = "Time of day is placed by clock hour, with reading time in recent sessions and clock time in older ones",
@@ -2423,6 +2668,13 @@ function LibrarySessionMap:getBookAt(ges)
     end
 end
 
+-- The parameters of a session in a window over this one; nothing opens for a session without any
+function LibrarySessionMap:showSessionCard(s)
+    local params = loadSessionParams(s)
+    if #params == 0 then return end
+    UIManager:show(SessionCard:new{ session = s, params = params })
+end
+
 -- A day (midnight timestamp) as in the Today view of the reading-stats window, in a window over this one
 function LibrarySessionMap:showDaySessions(day)
     UIManager:show(DayCard:new{ day = day, parent = self })
@@ -2456,6 +2708,12 @@ function LibrarySessionMap:onTap(_, ges)
             local key = self.view_widget:getMonthAt(ges.pos.x, ges.pos.y)
             if key then self:showMonth(key) end
         end
+        return true
+    end
+    -- In the sessions view: on a session, its parameters (font, legibility...) when it has any
+    if self.view_mode == "sessions" and self.view_widget and ges.pos.y >= self.content_top then
+        local s = self.view_widget:getSessionAt(ges.pos.x, ges.pos.y)
+        if s then self:showSessionCard(s) end
         return true
     end
     -- In the books view: on a book, its session map (over this one).
@@ -2549,10 +2807,17 @@ function LibrarySessionMap:onSwipe(_, ges)
     return true
 end
 
--- Two fingers left / right: next / previous page of the view. Up / down: nothing here
--- (and nothing below gets them)
+-- Two fingers left / right: next / previous page of the view. Up / down: in the sessions view the next / previous
+-- order (newest first, longest first, fastest first), nothing in the others (and nothing below gets them)
 function LibrarySessionMap:onTwoFingerSwipe(_, ges)
     local direction = ges and ges.direction
+    local view = self.view_widget
+    if self.view_mode == "sessions" and view and view.cycleSort
+            and (direction == "north" or direction == "south") then
+        view:cycleSort(direction == "north" and 1 or -1)
+        UIManager:setDirty(self, function() return "ui", self.dimen end)
+        return true
+    end
     if direction == "west" then
         return self:onScrollPageDown()
     elseif direction == "east" then
