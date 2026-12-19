@@ -3411,7 +3411,7 @@ local function loadTodayData(day_t)
         -- not saved yet: this device is taken to be the one that saved the newest session
         local last = queryAll("SELECT id_device FROM wpm_stat_data ORDER BY rowid DESC LIMIT 1",
             function(row) return tonumber(row[1]) or false end)
-        live.device = last and last[1] or nil
+        live.device = ({ Kobo_io = 1, Kobo_cadmus = 2, Kobo_goldfinch = 3, Kobo_condor = 9, Kobo_spaBW = 10, Kobo_spaColour = 11, Kobo_monza = 12, Emulator = 100 })[Device.model] or (last and last[1]) or nil
         rows[#rows + 1] = live
         table.sort(rows, function(x, y) return x.start < y.start end)
     end
