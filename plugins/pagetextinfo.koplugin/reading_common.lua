@@ -322,7 +322,7 @@ function Common.summarizeDay(rows, day_start, day_end)
     local out = { total = total, books = books, hours = {} }
     for h = 1, 24 do out.hours[h] = {} end
     local hour_total = {}
-    local cur_s, cur_f
+    local cur_s, cur_f, cur_read
     out.longest, out.longest_start = 0, 0
     for _i, p in ipairs(periods) do
         if not out.first or p.s < out.first then out.first = p.s end
@@ -338,13 +338,16 @@ function Common.summarizeDay(rows, day_start, day_end)
             end
         end
         -- readings less than SESSION_GAP apart count as one session
+        -- the length of a session is the time actually read in it, not the clock time: the pauses are left out
+        -- (so the longest session can never be longer than the total of the day)
         if cur_f and p.s - cur_f <= SESSION_GAP then
+            cur_read = cur_read + math.max(0, p.f - math.max(p.s, cur_f))
             cur_f = math.max(cur_f, p.f)
         else
-            cur_s, cur_f = p.s, p.f
+            cur_s, cur_f, cur_read = p.s, p.f, p.f - p.s
         end
-        if cur_f - cur_s > out.longest then
-            out.longest, out.longest_start = cur_f - cur_s, cur_s
+        if cur_read > out.longest then
+            out.longest, out.longest_start = cur_read, cur_s
         end
     end
     out.best_hour, out.best_secs = 0, 0
@@ -583,6 +586,25 @@ function HoursBarsChart:init()
     end
     self.unit_secs = self.minutes and 60 or 3600
 
+    -- One day (minutes): the minutes of the hours are shared out so that they add up to the total shown above
+    -- (largest remainder). Truncating each hour alone could show 52m + 4m under a total of 57m.
+    if self.minutes then
+        local total, floors, order = 0, 0, {}
+        for _i, row in ipairs(self.rows) do
+            total = total + row.secs
+            row.mins = math.floor(row.secs / 60)
+            floors = floors + row.mins
+            order[#order + 1] = row
+        end
+        table.sort(order, function(a, b)
+            if a.secs % 60 ~= b.secs % 60 then return a.secs % 60 > b.secs % 60 end
+            return a.hour < b.hour
+        end)
+        for i = 1, math.min(#order, math.floor(total / 60) - floors) do
+            order[i].mins = order[i].mins + 1
+        end
+    end
+
     local peak
     for _i, row in ipairs(self.rows) do
         if row.secs == max_secs then peak = row.hour end
@@ -591,7 +613,9 @@ function HoursBarsChart:init()
             bold = (row.hour == self.current or row.hour == peak),
             fgcolor = (row.hour == self.current) and COLOR_TEXT or COLOR_MUTED,
         }
-        row.value_widget = TextWidget:new{ text = Common.shortHM(row.secs), face = face, fgcolor = COLOR_TEXT }
+        row.value_widget = TextWidget:new{
+            text = Common.shortHM(row.mins and row.mins * 60 or row.secs), face = face, fgcolor = COLOR_TEXT,
+        }
     end
     self.peak = peak
     self.tick_widgets = {}
