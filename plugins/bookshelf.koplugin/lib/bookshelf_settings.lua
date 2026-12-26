@@ -1371,12 +1371,38 @@ function Settings:_coverDisplaySubItems()
                     -- The choices below are about covers. A spine's foot
                     -- carries the number whatever they say, so its switch
                     -- stays live under Never.
-                    return withSurfaceRows("series_num",
-                        { covers = function() return readMode() ~= "never" end }, {
+                    local rows = surfaceRows("series_num",
+                        { covers = function() return readMode() ~= "never" end })
+                    -- Issue 653: a book facing out on a spine shelf gets the
+                    -- pill only when asked (the spines beside it number
+                    -- themselves on the foot). Under the spine switch it
+                    -- depends on, and with the choices below deciding which
+                    -- books, so greyed under Never.
+                    rows[#rows].separator = nil
+                    rows[#rows + 1] = {
+                        text = _("Show on books facing out"),
+                        help_text = _("On spine shelves, books facing out show their series number in the corner, as covers do. The spines keep theirs at the foot."),
+                        checked_func = function() return Marks.faceOutSeriesNum() end,
+                        enabled_func = function()
+                            return Marks.shown("series_num", "spines") and readMode() ~= "never"
+                        end,
+                        keep_menu_open = true,
+                        separator = true,
+                        callback = function(touchmenu_instance)
+                            BookshelfSettings.save(Marks.FACE_OUT_SERIES_KEY,
+                                not Marks.faceOutSeriesNum())
+                            markDirty()
+                            if touchmenu_instance and touchmenu_instance.updateItems then
+                                touchmenu_instance:updateItems()
+                            end
+                        end,
+                    }
+                    for _i, r in ipairs({
                         optionRow("always",    labels.always),
                         optionRow("in_series", labels.in_series),
                         optionRow("never",     labels.never),
-                    })
+                    }) do rows[#rows + 1] = r end
+                    return rows
                 end,
             }
         end)(),
@@ -1526,9 +1552,30 @@ function Settings:_coverDisplaySubItems()
                         optionRow("finished_total", labels.finished_total),
                     }
                 end,
-                separator = true,  -- end the stacks band
             }
         end)(),
+        -- The count a series box prints on a spines shelf ("2/8"), and the
+        -- one beside the name of a series laid flat. The two rows above are
+        -- the tiles' badge and do not reach these.
+        {
+            text = _("Show count on series boxes"),
+            help_text = _("How many of its books you have finished, like 2/8,"
+                .. " on each series box on a spines shelf. A series laid flat"
+                .. " shows how many books it holds after its name."),
+            checked_func = function()
+                return require("lib/bookshelf_series_boxes").showCount()
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                BookshelfSettings.save("series_box_count",
+                    not require("lib/bookshelf_series_boxes").showCount())
+                markDirty()
+                if touchmenu_instance and touchmenu_instance.updateItems then
+                    touchmenu_instance:updateItems()
+                end
+            end,
+            separator = true,  -- end the stacks band
+        },
         -- ── opening ──
         -- Moved here from Advanced (4.0): it is a property of covers, so it
         -- belongs with the rest of the cover rows.
@@ -3791,7 +3838,8 @@ function Settings:_settingsSubItems()
         separator           = true,
     }
 
-    -- ("Hardcover enrichment" lives at the top level - see main.lua.)
+    -- (Hardcover and MangaDex live under Online tools - see
+    -- lib/bookshelf_online_menu.lua.)
     items[#items + 1] = {
         text                = _("Behavior"),
         sub_item_table_func = function()
@@ -3802,14 +3850,6 @@ function Settings:_settingsSubItems()
         text                = _("Library & search"),
         sub_item_table_func = function()
             return self:_librarySubItems()
-        end,
-    }
-    -- MangaDex: a source most readers will not use, so a row in Settings
-    -- rather than one in Bookshelf's own menu (maintainer).
-    items[#items + 1] = {
-        text                = _("MangaDex"),
-        sub_item_table_func = function()
-            return require("lib/bookshelf_mangadex_ui").menuItems()
         end,
     }
     items[#items + 1] = {
@@ -4838,7 +4878,9 @@ end
 -- own label so the menu answers "what is this set to" without being opened,
 -- and the pick applies immediately rather than on a Done.
 --   opts.key / opts.default   the setting, and what an untouched library has
---   opts.options              { { value = ..., label = function() end }, ... }
+--   opts.options              { { value = ..., label = function() end }, ... };
+--                             an option's example = function() end follows its
+--                             label in the list
 --   opts.on_change            called after the save, for anything that has to
 --                             be rebuilt or repainted
 function Settings:_choiceRow(opts)
@@ -4867,7 +4909,7 @@ function Settings:_choiceRow(opts)
             for _i, o in ipairs(opts.options) do
                 local value = o.value
                 rows[#rows + 1] = {
-                    text         = o.label(),
+                    text         = o.example and (o.label() .. " (" .. o.example() .. ")") or o.label(),
                     radio        = true,
                     checked_func = function() return current() == value end,
                     keep_menu_open = true,
@@ -5074,6 +5116,35 @@ function Settings:_librarySubItems()
                 end
             end,
         },
+        -- Stored as nil / false off, true a dot (what the switch this was in
+        -- 7.0.0 stored), "colon" a dot or a colon.
+        self:_choiceRow{
+            label   = _("Nested series"),
+            help    = _("Gathers series that share the first part of their name, "
+                .. "when two or more do, such as \"Series.Sub series 1\" and "
+                .. "\"Series.Sub series 2\". The Series tab shows them as one, and "
+                .. "opening it shows a box for each series inside it. A dot is how "
+                .. "Calibre nests series. A colon works for names like "
+                .. "\"Series: Sub series 1\". Off by default."),
+            key     = "nested_series",
+            default = false,
+            options = {
+                { value = false,   label = function() return _("Off") end },
+                { value = true,    label = function() return _("Split at a dot") end,
+                  example = function() return _("Series.Sub series") end },
+                { value = "colon", label = function() return _("Split at a dot or colon") end,
+                  example = function() return _("Series: Sub series") end },
+            },
+            on_change = function()
+                -- The parents are made with the series' cached shapes.
+                local Repo = require("lib/bookshelf_book_repository")
+                if Repo.invalidateSeriesCache then Repo.invalidateSeriesCache() end
+                if self._bw and self._bw._rebuild then
+                    self._bw:_rebuild()
+                    UIManager:setDirty(self._bw, "ui")
+                end
+            end,
+        },
         {
             text_func = function()
                 local ImageSource = require("lib/bookshelf_image_source")
@@ -5091,18 +5162,7 @@ function Settings:_librarySubItems()
             callback = function(touchmenu_instance)
                 self:_pickImageLibraryPath(touchmenu_instance)
             end,
-        },
-        {
-            text = _("Find author images online\xE2\x80\xA6"),
-            help_text = _("Looks up a photo of every author on your shelves that has no image yet, from Open Library, or Wikipedia when it has none, and saves it in the image library's authors folder. Images you already have are kept. To replace one author's image, long-press the author and choose Find author image online."),
-            -- The menu closes first, as for Extract page counts: the pass
-            -- reports in the shelf's status line, which the menu would cover.
-            callback = function(touchmenu_instance)
-                if touchmenu_instance then UIManager:close(touchmenu_instance) end
-                UIManager:nextTick(function()
-                    require("lib/bookshelf_author_images_flow").findAll(self._bw)
-                end)
-            end,
+            -- (Find author images online moved to Online tools.)
             separator = true,  -- end the metadata band
         },
         -- ── search ──
@@ -5353,11 +5413,11 @@ function Settings:_advancedSubItems()
                         -- in-memory state from the chip bar widget).
                         if self._bw and self._bw._rebuild then
                             self._bw.chip    = "all"
-                            self._bw._cursor = 1
+                            self._bw._drilldown_path = {}
+                            if self._bw._goToItem then self._bw:_goToItem(1) else self._bw._cursor = 1 end
                             if self._bw._syncPageFromCursor then
                                 self._bw:_syncPageFromCursor()
                             end
-                            self._bw._drilldown_path = {}
                             self._bw:_rebuild()
                             UIManager:setDirty(self._bw, "ui")
                         end

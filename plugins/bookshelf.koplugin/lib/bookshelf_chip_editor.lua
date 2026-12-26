@@ -917,6 +917,21 @@ function Editor:editTab(tab_id, opts)
         commit()
         rebuild()
     end
+    -- themeFromSaved(): the saved shelf's theme read back into the working
+    -- copy and the saved copy, then the page redrawn (its Theme row). Install
+    -- from phone or computer, reached from this shelf's Theme page, can set
+    -- the shelf's theme from the browser: without this, the next change made
+    -- here would write the theme the editor held over it.
+    local function themeFromSaved()
+        if closed then return end
+        for _i, t in ipairs(TabModel.load()) do
+            if t.id == tab_id then
+                draft.theme, committed.theme = t.theme, t.theme
+                break
+            end
+        end
+        if rebuild then rebuild() end
+    end
 
     -- Lazy-loaded widget constructors (avoids polluting the module-level scope).
     local FrameContainer    = require("ui/widget/container/framecontainer")
@@ -1137,7 +1152,10 @@ function Editor:editTab(tab_id, opts)
                             LeftContainer:new{ dimen = Geom:new{ w = cw - 2 * b.pad - inner_sz, h = h }, b.body },
                             inner_btn }
                     end
+                    -- A sub-menu page's choices pick in place: plain and
+                    -- outlined. The front page's cards open pages: grey.
                     local frame_c = Kit.card{ width = cw, height = h, on = b.on,
+                        plain = as_choice, enabled = b.enabled,
                         padding_left = b.pad, padding_right = b.pad,
                         LeftContainer:new{ dimen = Geom:new{ w = cw - 2 * b.pad, h = h }, content } }
                     local cell = Kit.tapCell(frame_c, cw, h, b.c.callback, b.enabled)
@@ -1743,6 +1761,63 @@ function Editor:editTab(tab_id, opts)
                         -- the whole screen as it applies (see View mode).
                         apply = function() commit(); settlePreview() end,
                         on_closed = function() rebuild() end,
+                        -- As an install session from the library ends.
+                        after_install = themeFromSaved,
+                    }
+                end,
+            }
+        end
+        -- A shelf inside a shelf of shelves: the picture on its tile there,
+        -- in place of its books' covers, as a folder's image (issue 564).
+        -- Kept on the shelf, so it moves, copies and goes with it.
+        if draft.parent ~= nil and not draft.card_only then
+            local ImageSource = require("lib/bookshelf_image_source")
+            local function chooseImage(on_done)
+                local start = require("lib/bookshelf_home_dir").get() or "/"
+                -- A tap on an image picks it, as in the other image pickers.
+                require("lib/bookshelf_image_chooser").show{
+                    title     = _("Choose tile image"),
+                    path      = start,
+                    onConfirm = function(image_path)
+                        draft.tile_image = image_path
+                        ImageSource.invalidateCache()
+                        commit()
+                        if on_done then on_done() end
+                    end,
+                }
+            end
+            look_row[#look_row + 1] = {
+                text_func = function()
+                    local img = draft.tile_image
+                    return T(_("Tile image: %1"), type(img) == "string" and img ~= ""
+                        and (img:match("[^/]+$") or img) or _("Covers"))
+                end,
+                icon = "\u{E9E8}",   -- image
+                callback = function()
+                    if not (type(draft.tile_image) == "string" and draft.tile_image ~= "") then
+                        return chooseImage(rebuild)
+                    end
+                    -- One already: choose another, or go back to the covers.
+                    local d
+                    d = Editor._menu{
+                        title = _("Tile image"),
+                        page = function()
+                            return { blocks = {
+                                { type = "option", text = _("Choose image\xE2\x80\xA6"),
+                                  callback = function()
+                                      Editor._closeMenu(d)
+                                      chooseImage(rebuild)
+                                  end },
+                                { type = "option", text = _("Covers"),
+                                  callback = function()
+                                      Editor._closeMenu(d)
+                                      draft.tile_image = nil
+                                      ImageSource.invalidateCache()
+                                      commit()
+                                      rebuild()
+                                  end },
+                            } }
+                        end,
                     }
                 end,
             }
@@ -2054,7 +2129,7 @@ function Editor:editTab(tab_id, opts)
                 if c.label_text then
                     -- A grey word naming the buttons after it (Move).
                     hg[#hg + 1] = TextWidget:new{ text = c.label_text,
-                        face = require("lib/bookshelf_fonts"):getFace("cfont", FS - 2), fgcolor = Kit.DIM_ON_GREY }
+                        face = require("lib/bookshelf_fonts"):getFace("cfont", FS - 2), fgcolor = Kit.DIM }
                 else
                     local btn = stripButton(c)
                     hg[#hg + 1], focus[#focus + 1] = btn, btn
@@ -2217,19 +2292,23 @@ function Editor:editTab(tab_id, opts)
     end
     -- A side swipe on the window turns the page it shows, when it has more
     -- than one; anywhere else KOReader's gestures have it (handleEvent).
+    local function turnPage(by)
+        local page = pages[#pages]
+        if not page or (page.n_pages or 1) <= 1 then return end
+        local n = (page.pg or 1) + by
+        if n >= 1 and n <= page.n_pages then
+            page.pg = n
+            rebuild()
+        end
+    end
     dialog.onSwipePage = function(_self_d, _arg, ges_ev)
         if outside(ges_ev) then return false end
-        local page = pages[#pages]
         local dir = ges_ev and ges_ev.direction
-        if page and (page.n_pages or 1) > 1 and (dir == "west" or dir == "east") then
-            local n = (page.pg or 1) + (dir == "west" and 1 or -1)
-            if n >= 1 and n <= page.n_pages then
-                page.pg = n
-                rebuild()
-            end
-        end
+        if dir == "west" or dir == "east" then turnPage(dir == "west" and 1 or -1) end
         return true
     end
+    -- So do the page buttons (GestureZones.takePageKey).
+    function dialog:onPageKey(dir) turnPage(dir) end
     dialog.onTapClose = function(_self_d, _arg, ges_ev)
         if outside(ges_ev) then
             if GestureZones.tryLiveZones(ges_ev) then return true end
@@ -2670,30 +2749,9 @@ function Editor:_pickGroupDisplay(draft, on_change, chrome)
         if v == nil then return true end
         return v and true or false
     end
-    local function spinesBlocks(pick, add)
+    -- The Book looks page: each book's size, binding, colour and lettering.
+    local function booksBlocks(pick, add)
         local Binding = require("lib/bookshelf_book_binding")
-        -- Face out first: which books show their covers is the spine shelf's
-        -- biggest choice (maintainer). Arrange books beside it, both read as
-        -- the edit-shelf page's cards: which books face out by rule, and the
-        -- books set one by one (maintainer: side by side, and tidily, rather
-        -- than a card of their own on the front page).
-        -- A 6.7.0 "Choose for each book" shelf's turned books are hand-set
-        -- looks now (Face out's page moves them over too): counted, and
-        -- reset by the card's cross, from here.
-        Editor._fromChosen(draft)
-        local arrange_card = Editor._arrangeCard(draft, chrome and chrome.arrange, on_change)
-        -- The books set by hand are the card beside it: Face out's value is
-        -- its reasons alone there.
-        add({ type = "row", label = _("Face out"), value = Editor._faceOutText(draft, nil, arrange_card ~= nil),
-            icon = "\u{E7B9}",   -- book
-            half = arrange_card and true or nil, stack = arrange_card and true or nil,
-            callback = function() Editor:_openFaceOut(draft, on_change) end })
-        if arrange_card then add(arrange_card) end
-        add(stepper(pick, _("Rows"), "spine_rows", 1, 6,
-            bw and function()
-                local ok, n = pcall(bw._nShelves, bw)
-                return ok and n or 2
-            end))
         -- Thickness: a multiplier on the page-count width, in steps of 10%;
         -- 100 is the default and stores nothing.
         local function thick(delta)
@@ -2738,18 +2796,102 @@ function Editor:_pickGroupDisplay(draft, on_change, chrome)
             on_pick = function(v) pick(function()
                 draft.book_binding = (v == "paperback") and "paperback" or nil
             end)() end })
+        -- Spine colors: From cover (the default, stored as nil), Rainbow,
+        -- Ombre, Random or One color; Ombre and One color take a colour.
+        local SpineColors = require("lib/bookshelf_spine_colors")
+        add({ type = "segmented", label = _("Spine colors"),
+            items = { { key = "cover",   label = _("Cover") },
+                      { key = "rainbow", label = _("Rainbow") },
+                      { key = "ombre",   label = _("Ombre") },
+                      { key = "random",  label = _("Random") },
+                      { key = "one",     label = _("One color") } },
+            active = draft.spine_colors or "cover",
+            on_pick = function(v) pick(function()
+                draft.spine_colors = (v ~= "cover") and v or nil
+            end)() end })
+        if draft.spine_colors == "ombre" or draft.spine_colors == "one" then
+            local hex = draft.spine_color_hex or SpineColors.DEFAULT_HEX
+            add({ type = "row", label = _("Color"), value = hex,
+                callback = function()
+                    local Settings = require("lib/bookshelf_settings")
+                    local plugin = Settings._plugin
+                    if not (plugin and plugin.showColorPicker) then return end
+                    local colour = Screen.isColorEnabled and Screen:isColorEnabled()
+                    plugin:showColorPicker(_("Spine color"), hex, SpineColors.DEFAULT_HEX,
+                        function(new_hex) pick(function() draft.spine_color_hex = new_hex end)() end,
+                        function() pick(function() draft.spine_color_hex = nil end)() end,
+                        function() pick(function() draft.spine_color_hex = hex ~= SpineColors.DEFAULT_HEX and hex or nil end)() end,
+                        nil, nil, nil, nil, nil, { greys = not colour or nil })
+                end })
+        end
+        -- Stored as false only, nil meaning the default (on). Not
+        -- `on and false or nil`: in Lua that is always nil (#439).
+        add(onOff(pick, _("Author on spine"), authorOn(), function(v)
+            if v then draft.spine_show_author = nil else draft.spine_show_author = false end
+        end))
+    end
+    local SPINE_COLOR_WORDS = { rainbow = _("rainbow spines"), ombre = _("ombre spines"),
+                                random = _("random spine colors"), one = _("one spine color") }
+    local function booksSummary()
+        local parts = {}
+        parts[#parts + 1] = T(_("%1% thick"), draft.spine_thickness_pct or 100)
+        if draft.spine_same_size == "height" then parts[#parts + 1] = _("equal height books")
+        elseif draft.spine_same_size then parts[#parts + 1] = _("same size books")
+        else parts[#parts + 1] = _("varied sizes") end
+        if Editor._untidyMode(draft) ~= "off" then parts[#parts + 1] = _("untidy shelf") end
+        if draft.book_binding == "paperback" then parts[#parts + 1] = _("paperbacks") end
+        if SPINE_COLOR_WORDS[draft.spine_colors] then parts[#parts + 1] = SPINE_COLOR_WORDS[draft.spine_colors] end
+        if not authorOn() then parts[#parts + 1] = _("no author on spines") end
+        return Editor._capFirst(table.concat(parts, ", "))
+    end
+    local function spinesBlocks(pick, add)
+        -- Rows first, then Face out with Arrange books beside it, so Book
+        -- looks stands right under Arrange books (maintainer). Face out and
+        -- Arrange books read as the edit-shelf page's cards: which books
+        -- face out by rule, and the books set one by one (maintainer: side
+        -- by side, and tidily, rather than a card of their own on the front
+        -- page).
+        -- A 6.7.0 "Choose for each book" shelf's turned books are hand-set
+        -- looks now (Face out's page moves them over too): counted, and
+        -- reset by the card's cross, from here.
+        add(stepper(pick, _("Rows"), "spine_rows", 1, 6,
+            bw and function()
+                local ok, n = pcall(bw._nShelves, bw)
+                return ok and n or 2
+            end))
+        Editor._fromChosen(draft)
+        local arrange_card = Editor._arrangeCard(draft, chrome and chrome.arrange, on_change)
+        -- The books set by hand are the card beside it: Face out's value is
+        -- its reasons alone there.
+        add({ type = "row", label = _("Face out"), value = Editor._faceOutText(draft, nil, arrange_card ~= nil),
+            icon = "\u{E7B9}",   -- book
+            half = arrange_card and true or nil, stack = arrange_card and true or nil,
+            callback = function() Editor:_openFaceOut(draft, on_change) end })
+        if arrange_card then add(arrange_card) end
+        -- How the books themselves look: a page of its own, so the Spines
+        -- page keeps the shelf's own choices (maintainer: it had grown
+        -- crowded).
+        add({ type = "row", label = _("Book looks"), value = booksSummary(),
+            icon = "\u{EAD7}",   -- palette
+            callback = function()
+                open(_("Book looks"), function(pick2)
+                    local blocks = {}
+                    booksBlocks(pick2, function(b) blocks[#blocks + 1] = b end)
+                    return { strip = { { type = "summary", text = booksSummary() } }, blocks = blocks }
+                end)
+            end })
         -- Series boxes: off, with the first cover (or the series' own image)
         -- on the front, Plain, a bare front with the name (issue 577),
         -- Spines, the books spine-out with the cover across them, or Lay
-        -- flat, a pile of its books. Stored as true, "plain", "spines" or
-        -- "flat"; any other old value is with a cover.
-        local flat_on = require("lib/bookshelf_series_boxes").FLAT_BOXES
-        local BOX_STYLES = { plain = true, spines = true, flat = flat_on or nil }
+        -- flat, the series' books laid flat in stacks under its name. Stored
+        -- as true, "plain", "spines" or "flat"; any other old value is with
+        -- a cover.
+        local BOX_STYLES = { plain = true, spines = true, flat = true }
         local box_items = { { key = "off",    label = _("Off") },
                             { key = "cover",  label = _("Cover") },
                             { key = "plain",  label = _("Plain") },
-                            { key = "spines", label = _("Spines") } }
-        if flat_on then box_items[#box_items + 1] = { key = "flat", label = _("Lay flat") } end
+                            { key = "spines", label = _("Spines") },
+                            { key = "flat",   label = _("Lay flat") } }
         add({ type = "segmented", label = _("Series boxes"),
             items = box_items,
             active = (not draft.series_boxes and "off")
@@ -2757,11 +2899,6 @@ function Editor:_pickGroupDisplay(draft, on_change, chrome)
             on_pick = function(v) pick(function()
                 draft.series_boxes = (BOX_STYLES[v] and v) or (v == "cover") or nil
             end)() end })
-        -- Stored as false only, nil meaning the default (on). Not
-        -- `on and false or nil`: in Lua that is always nil (#439).
-        add(onOff(pick, _("Author on spine"), authorOn(), function(v)
-            if v then draft.spine_show_author = nil else draft.spine_show_author = false end
-        end))
         local ORN_STOPS, best = ornamentStop()
         local items = {}
         for i, st in ipairs(ORN_STOPS) do items[i] = { key = i, label = st[2] } end
@@ -2786,10 +2923,11 @@ function Editor:_pickGroupDisplay(draft, on_change, chrome)
         elseif draft.spine_same_size then parts[#parts + 1] = _("same size books") end
         if Editor._untidyMode(draft) ~= "off" then parts[#parts + 1] = _("untidy shelf") end
         if draft.book_binding == "paperback" then parts[#parts + 1] = _("paperbacks") end
+        if SPINE_COLOR_WORDS[draft.spine_colors] then parts[#parts + 1] = SPINE_COLOR_WORDS[draft.spine_colors] end
         if draft.series_boxes == "plain" then parts[#parts + 1] = _("plain series boxes")
         elseif draft.series_boxes == "spines" then parts[#parts + 1] = _("series boxes of spines")
-        elseif draft.series_boxes == "flat" and require("lib/bookshelf_series_boxes").FLAT_BOXES then
-            parts[#parts + 1] = _("series boxes laid flat")
+        elseif draft.series_boxes == "flat" then
+            parts[#parts + 1] = _("series laid flat")
         elseif draft.series_boxes then parts[#parts + 1] = _("series boxes") end
         if not authorOn() then parts[#parts + 1] = _("no author on spines") end
         local ORN_STOPS, best = ornamentStop()
@@ -2994,11 +3132,16 @@ function Editor._newSeed(old)
     return seed
 end
 
+-- _handLooks(draft) -> the shelf's hand-set looks (lib/bookshelf_shelf_looks).
+function Editor._handLooks(draft)
+    return draft.id ~= nil and require("lib/bookshelf_shelf_looks").poses(draft.id) or {}
+end
+
 -- _handPicked(draft) -> how many books on this shelf were faced out by hand
--- from Arrange (draft.spine_poses, lib/bookshelf_shelf_poses).
+-- from Arrange (lib/bookshelf_shelf_looks).
 function Editor._handPicked(draft)
     local n = 0
-    for _fp, p in pairs(type(draft.spine_poses) == "table" and draft.spine_poses or {}) do
+    for _fp, p in pairs(Editor._handLooks(draft)) do
         if p == "out" then n = n + 1 end
     end
     return n
@@ -3008,7 +3151,7 @@ end
 -- from Arrange: faced out, turned spine out or laid flat.
 function Editor._handSet(draft)
     local n = 0
-    for _fp, p in pairs(type(draft.spine_poses) == "table" and draft.spine_poses or {}) do
+    for _fp, p in pairs(Editor._handLooks(draft)) do
         if p == "out" or p == "spine" or p == "flat" then n = n + 1 end
     end
     return n
@@ -3017,7 +3160,7 @@ end
 -- _clearHandSet(draft): every book set by hand stands as the shelf's own
 -- Face out says again.
 function Editor._clearHandSet(draft)
-    draft.spine_poses = nil
+    if draft.id ~= nil then require("lib/bookshelf_shelf_looks").clearPoses(draft.id) end
 end
 
 -- _arrangeCard(draft, arrange, on_change) -> View mode's Arrange books card,
@@ -3060,18 +3203,18 @@ end
 -- _fromChosen(draft): a shelf set to "Choose for each book" (6.7.0: every
 -- book out but the ones turned in Arrange, kept beside the choice) is All
 -- books now, with those books' looks in the shelf's hand-set looks
--- (draft.spine_poses, lib/bookshelf_shelf_poses), where Arrange keeps them
+-- (lib/bookshelf_shelf_looks), where Arrange keeps them
 -- for every shelf. It looks the same.
 function Editor._fromChosen(draft)
     local v = draft.spine_face_out
     if type(v) ~= "table" or not v.chosen then return end
-    local poses = type(draft.spine_poses) == "table" and draft.spine_poses or {}
+    local Looks = require("lib/bookshelf_shelf_looks")
+    local have = Editor._handLooks(draft)
     for _i, k in ipairs({ "spine", "flat" }) do
         for fp, on in pairs(type(v[k]) == "table" and v[k] or {}) do
-            if on and poses[fp] == nil then poses[fp] = k end
+            if on and have[fp] == nil and draft.id ~= nil then Looks.setPose(draft.id, fp, k) end
         end
     end
-    draft.spine_poses = next(poses) and poses or nil
     draft.spine_face_out = "all"
 end
 

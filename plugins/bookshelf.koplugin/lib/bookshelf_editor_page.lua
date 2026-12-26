@@ -19,6 +19,9 @@
 --             allow_none (a tap on the active one un-picks it): label at the
 --             left, the control at the right (full width with no label)
 --   stepper   label, value (text), on_dec, on_inc: label, then  -  value  +
+--             seg {items, active, on_pick} (optional): a segmented control
+--             in the label's place, filling the line up to the stepper;
+--             on_reset (optional): a tap on the value puts it back
 --             big, on_big_dec, on_big_inc (optional): "-N" "+N" grey cards
 --             outside them, as the slider's big step (a margin, an offset:
 --             a number with no range for a slider)
@@ -97,12 +100,27 @@ local function leftRight(left, right, w)
     return hg
 end
 
--- tapCard(content, w, h, on, callback, enabled, outline, pad, instant) -> a
--- Kit.card as a w x h tap target, its focus ring the card's corner. instant:
--- a choice, shown by the page drawn again rather than pressed (Kit.tapCell).
-local function tapCard(content, w, h, on, callback, enabled, outline, pad, instant)
+-- opensSomething(it) -> true for a chip whose tap opens a page, picker or
+-- dialog: it says so (it.opens), or its label ends as Bookshelf marks one
+-- ("..." for a dialog, the arrow for a page). Those are grey cards; every
+-- other chip acts in place and is a plain outline (STYLE.md).
+local ELLIPSIS, ARROW = "\xE2\x80\xA6", "\xE2\x80\xBA"
+local function opensSomething(it)
+    if it.opens ~= nil then return it.opens end
+    local t = type(it.text) == "string" and it.text:gsub("%s+$", "") or ""
+    return t:sub(-#ELLIPSIS) == ELLIPSIS or t:sub(-#ARROW) == ARROW
+end
+Page._opensSomething = opensSomething   -- for tests
+
+-- tapCard(content, w, h, on, callback, enabled, outline, pad, instant, plain)
+-- -> a Kit.card as a w x h tap target, its focus ring the card's corner.
+-- instant: a choice, shown by the page drawn again rather than pressed
+-- (Kit.tapCell). plain: white and outlined, not a grey card (a tap that acts
+-- in place and opens nothing, STYLE.md).
+local function tapCard(content, w, h, on, callback, enabled, outline, pad, instant, plain)
     pad = pad or Space.px(12)
-    local card = Kit.card{ width = w, height = h, on = on, outline = outline,
+    local card = Kit.card{ width = w, height = h, on = on, outline = outline, plain = plain,
+        enabled = enabled,
         padding_left = pad, padding_right = pad,
         LeftContainer:new{ dimen = Geom:new{ w = w - 2 * pad, h = h }, content } }
     local cell = Kit.tapCell(card, w, h, callback, enabled, nil, instant)
@@ -157,12 +175,37 @@ Page._shortenPath = shortenPath   -- for tests
 
 local R = {}
 
+-- shelfLabel(ctx, a) -> a summary button's label: a.template ("Edit %1
+-- shelf"), with the shelf's name drawn at %1 as the chips draw
+-- it, icons and [icon=NAME] pictures in it; the name cut short past 40% of
+-- the line, so the words either side of it stay. nil on any failure: the
+-- plain a.label then.
+local function shelfLabel(ctx, a)
+    local ok, w = pcall(function()
+        local face = Kit.sourceFace(ctx.fs)
+        local pre, post = (a.template or ""):match("^(.-)%%1(.*)$")
+        if not pre then return nil end
+        local name = require("lib/bookshelf_chip_bar").buildLabel(a.shelf,
+            math.max(10, ctx.fs - 2), math.floor(ctx.w * 0.4), Blitbuffer.COLOR_BLACK, face)
+        local hg = HorizontalGroup:new{ align = "center" }
+        local function words(t)
+            if t ~= "" then
+                hg[#hg + 1] = require("lib/bookshelf_cap_centre").centre(TextWidget:new{
+                    text = t, face = face, fgcolor = Blitbuffer.COLOR_BLACK })
+            end
+        end
+        words(pre); hg[#hg + 1] = name; words(post)
+        return hg
+    end)
+    return ok and w or nil
+end
+
 function R.summary(ctx, b)
     local btns, focus = HorizontalGroup:new{ align = "center" }, {}
     for i, a in ipairs(b.actions or {}) do
         if i > 1 then btns[#btns + 1] = HorizontalSpan:new{ width = Space.px(10) } end
-        local btn = Kit.headerButton{ text = a.label, icon = a.icon, font_size = ctx.fs,
-            on_tap = a.callback }
+        local btn = Kit.headerButton{ text = a.label, label = a.shelf and shelfLabel(ctx, a),
+            icon = a.icon, font_size = ctx.fs, on_tap = a.callback }
         btns[#btns + 1] = btn
         focus[#focus + 1] = btn
     end
@@ -226,10 +269,32 @@ local function fillPlan(n, width, gap, need)
 end
 Page._fillPlan = fillPlan   -- for tests
 
+-- fillRows(n, width, gap, need, wrap) -> rows of cells: how many of n
+-- cells go on each row of a filled block. One row, unless wrap and the
+-- labels do not fit their cells: then the fewest rows that hold them, the
+-- cells shared out evenly (4 > 2 + 2, 3 > 2 + 1), icons and labels kept.
+local function fillRows(n, width, gap, need, wrap)
+    if not wrap or n <= 1 or not fillPlan(n, width, gap, need).icons_only then return { n } end
+    for rows = 2, n do
+        local per = math.ceil(n / rows)
+        if not fillPlan(per, width, gap, need).icons_only or per == 1 then
+            local out, left = {}, n
+            for r = 1, rows do
+                local k = math.ceil(left / (rows - r + 1))
+                out[r], left = k, left - k
+            end
+            return out
+        end
+    end
+    return { n }
+end
+Page._fillRows = fillRows   -- for tests
+
 -- A chips block with fill: one row the page's whole width, its cells equal
 -- and their contents centered: a set of moves that belong together (an
 -- Arrange menu's six). Where the labels do not fit beside their icons (a
--- small screen), every cell shows its icon alone.
+-- small screen), every cell shows its icon alone; with fill = "wrap" (a
+-- menu's actions, which need their words) the row splits in two instead.
 local function fillChips(ctx, b)
     local items = b.items or {}
     local face = ctx.chip_face
@@ -240,7 +305,11 @@ local function fillChips(ctx, b)
         local ink = ctx:ink(it.on, it.enabled ~= false)
         local icon = it.icon and ctx:text(it.icon, { face = icon_face, fgcolor = ink })
         if icon and icons_only then return icon end
-        local label = ctx:text(it.text, { bold = it.on, fgcolor = ink, face = face, max_width = max_w })
+        -- A shelf named in it (it.template, it.shelf: "Edit %1 shelf"), drawn
+        -- as the bar draws the shelf's chip, icons and pictures too.
+        local label = it.shelf and not icons_only and shelfLabel(ctx, it)
+        if label and max_w and label:getSize().w > max_w then label = nil end
+        label = label or ctx:text(it.text, { bold = it.on, fgcolor = ink, face = face, max_width = max_w })
         if not icon then return label end
         return HorizontalGroup:new{ align = "center", icon, HorizontalSpan:new{ width = Space.px(6) }, label }
     end
@@ -248,20 +317,30 @@ local function fillChips(ctx, b)
     for _i, it in ipairs(items) do
         need = math.max(need, content(it, false):getSize().w + 2 * pad)
     end
-    local plan = fillPlan(#items, ctx.w, ctx.gap, need)
-    local line, focus = HorizontalGroup:new{ align = "top" }, {}
-    ctx.layout[#ctx.layout + 1] = focus
-    for i, it in ipairs(items) do
-        if i > 1 then line[#line + 1] = HorizontalSpan:new{ width = ctx.gap } end
-        local cw = plan.widths[i]
-        local card = Kit.card{ width = cw, height = h, on = it.on, padding_left = pad, padding_right = pad,
-            CenterContainer:new{ dimen = Geom:new{ w = cw - 2 * pad, h = h },
-                content(it, plan.icons_only, cw - 2 * pad) } }
-        local cell = Kit.tapCell(card, cw, h, it.callback, it.enabled ~= false, nil, it.on ~= nil)
-        cell.focus_radius = Kit.RADIUS
-        line[#line + 1], focus[#focus + 1] = cell, cell
+    local vg, first = VerticalGroup:new{ align = "left" }, 0
+    for _r, count in ipairs(fillRows(#items, ctx.w, ctx.gap, need, b.fill == "wrap")) do
+        local plan = fillPlan(count, ctx.w, ctx.gap, need)
+        local line, focus = HorizontalGroup:new{ align = "top" }, {}
+        ctx.layout[#ctx.layout + 1] = focus
+        for i = 1, count do
+            local it = items[first + i]
+            if i > 1 then line[#line + 1] = HorizontalSpan:new{ width = ctx.gap } end
+            local cw = plan.widths[i]
+            -- A chip that acts in place (a choice, a move) is plain and
+            -- outlined (STYLE.md); one that opens something is a grey card.
+            local card = Kit.card{ width = cw, height = h, on = it.on, padding_left = pad, padding_right = pad,
+                plain = it.on ~= nil or not opensSomething(it), enabled = it.enabled,
+                CenterContainer:new{ dimen = Geom:new{ w = cw - 2 * pad, h = h },
+                    content(it, plan.icons_only, cw - 2 * pad) } }
+            local cell = Kit.tapCell(card, cw, h, it.callback, it.enabled ~= false, nil, it.on ~= nil)
+            cell.focus_radius = Kit.RADIUS
+            line[#line + 1], focus[#focus + 1] = cell, cell
+        end
+        if first > 0 then vg[#vg + 1] = VerticalSpan:new{ width = ctx.gap } end
+        vg[#vg + 1] = line
+        first = first + count
     end
-    return line
+    return vg
 end
 
 function R.chips(ctx, b)
@@ -296,8 +375,9 @@ function R.chips(ctx, b)
             line[#line + 1] = HorizontalSpan:new{ width = ctx.gap }
             line_w = line_w + ctx.gap
         end
-        -- A chip that is on or off is a choice; one without (Edit collection
-        -- order >) goes somewhere and is shown pressed.
+        -- A chip that is on or off is a choice, plain and outlined; one
+        -- without is shown pressed: plain if it acts in place, a grey card
+        -- if it opens something (Edit collection order >).
         -- On the grey strip (Clear all filters) the strip's own button, as
         -- the pickers' Clear: white, outlined, no shadow (maintainer).
         local cell
@@ -307,7 +387,8 @@ function R.chips(ctx, b)
                 on_tap = it.callback }
             cw = cell:getSize().w
         else
-            cell = tapCard(label, cw, h, it.on, it.callback, enabled, nil, pad, it.on ~= nil)
+            cell = tapCard(label, cw, h, it.on, it.callback, enabled, nil, pad, it.on ~= nil,
+                it.on ~= nil or not opensSomething(it))
         end
         line[#line + 1] = cell
         focus[#focus + 1] = cell
@@ -358,40 +439,83 @@ function R.slider(ctx, b)
     return VerticalGroup:new{ align = "left", head, VerticalSpan:new{ width = Space.px(4) }, w }
 end
 
--- The stepper's - and + nudge a value in place, so they are grey cards
--- (STYLE.md: a card nudges or opens, an outline chooses or commits), with the
--- kit's minus and plus (Kit.MINUS, Kit.PLUS; Kit is loaded on the first
--- render, so read where they are used).
--- nudgeCard(glyph, callback, h, enabled, size) -> a square grey card with
--- a symbols-font glyph: a stepper's - and +, a Shelf order row's up and down.
+-- The stepper's - and + nudge a value in place, so they are plain outlined
+-- buttons, inverted the moment they are tapped (STYLE.md: a grey card opens
+-- something; what acts in place is an outline), with drawn signs
+-- (Kit.button{ sign }; Kit is loaded on the first render, so read where it
+-- is used).
+-- nudgeCard(glyph, callback, h, enabled, size) -> a square outlined nudge
+-- with a symbols-font glyph: a Shelf order row's up and down.
 function Ctx:nudgeCard(glyph, callback, h, enabled, size)
-    return Kit.button{ icon_glyph = glyph, card = true,
+    return Kit.button{ icon_glyph = glyph, nudge = true,
         icon_face = Font:getFace("symbols", size or math.max(10, self.fs - 4)), width = h,
-        height = h, instant = true, enabled = enabled, on_tap = callback }
+        height = h, enabled = enabled, on_tap = callback }
 end
 
 function R.stepper(ctx, b)
     local h = ctx:cardH() - Space.px(8)
-    local minus = ctx:nudgeCard(Kit.MINUS, b.on_dec, h)
-    local plus = ctx:nudgeCard(Kit.PLUS, b.on_inc, h)
+    -- The minus and plus drawn (sign), one stroke; with the big step all
+    -- four one width, the widest's (Kit.nudgeWidth), as every stepper's.
+    local big_label = b.big and tostring(b.big) or nil
+    local nudge_w = h
+    local function stepCard(sign, text, callback)
+        return Kit.button{ sign = sign, sign_px = ctx.small.size, text = text,
+            face = text and ctx.small or nil, gap = Space.px(2), pad_h = Kit.NUDGE_PAD,
+            width = nudge_w, centre = true, nudge = true, height = h, on_tap = callback }
+    end
+    if big_label then
+        nudge_w = Kit.nudgeWidth({ stepCard(-1, big_label), stepCard(1, big_label) }, h)
+    end
+    local minus = stepCard(-1, nil, b.on_dec)
+    local plus = stepCard(1, nil, b.on_inc)
     local value = CenterContainer:new{ dimen = Geom:new{ w = Space.px(84), h = h },
         ctx:text(b.value, { bold = true }) }
+    -- on_reset: a tap on the value puts it back (as the ornament menu's
+    -- values); without one (at its default) the value is a plain label.
+    local value_key
+    if b.on_reset then
+        value = Kit.tapCell(value, Space.px(84), h, b.on_reset, true, nil, true)
+        value_key = value
+    end
+    if b.seg then
+        -- A segmented control in the label's place (Arrange: Spine, Face
+        -- out, Lay flat, then the book's Size), filling the line up to the
+        -- stepper; over it, the stepper at the right, where the two do not
+        -- fit side by side.
+        local ctl = HorizontalGroup:new{ align = "center", minus, value, plus }
+        local cw = ctl:getSize().w
+        local face = require("lib/bookshelf_fonts"):getFace("cfont", math.max(10, ctx.fs - 2))
+        local probe = Kit.segmented{ items = b.seg.items, active = b.seg.active, face = face,
+            pad_v = Space.px(8), pad_h = Space.px(14) }
+        local room = ctx.w - cw - 2 * ctx.gap
+        local side = probe:getSize().w <= room
+        local seg, rows = Kit.segmented{ items = b.seg.items, active = b.seg.active,
+            on_pick = b.seg.on_pick, face = face, pad_v = Space.px(8),
+            width = side and room or ctx.w }
+        local focus = {}
+        for _i, c in ipairs(rows[1] or {}) do focus[#focus + 1] = c end
+        local keys = { minus }
+        if value_key then keys[#keys + 1] = value_key end
+        keys[#keys + 1] = plus
+        if side then
+            for _i, k in ipairs(keys) do focus[#focus + 1] = k end
+            ctx.layout[#ctx.layout + 1] = focus
+            return leftRight(seg, ctl, ctx.w)
+        end
+        ctx.layout[#ctx.layout + 1] = focus
+        ctx.layout[#ctx.layout + 1] = keys
+        return VerticalGroup:new{ align = "left", seg, VerticalSpan:new{ width = ctx.gap },
+            leftRight(nil, ctl, ctx.w) }
+    end
     if not b.big then
-        ctx.layout[#ctx.layout + 1] = { minus, plus }
+        ctx.layout[#ctx.layout + 1] = value_key and { minus, value_key, plus } or { minus, plus }
         local ctl = HorizontalGroup:new{ align = "center", minus, value, plus }
         return labelled(ctx, b.label, ctl)
     end
     -- The big step outside, labelled with it ("-10" "+10"), as the slider's.
-    local label = tostring(b.big)
-    local glyph_face = Font:getFace("symbols", math.max(10, ctx.fs - 4))
-    local function bigCard(glyph, callback)
-        return Kit.button{ text = label, face = ctx.small, icon_glyph = glyph,
-            icon_face = glyph_face, gap = Space.px(2), pad_h = Space.px(8), card = true,
-            height = h, instant = true, on_tap = callback }
-    end
-    local big_minus = bigCard(Kit.MINUS, b.on_big_dec)
-    local big_plus = bigCard(Kit.PLUS, b.on_big_inc)
-    local gap = function() return HorizontalSpan:new{ width = Space.px(6) } end
+    local big_minus = stepCard(-1, big_label, b.on_big_dec)
+    local big_plus = stepCard(1, big_label, b.on_big_inc)
+    local gap = function() return HorizontalSpan:new{ width = Kit.NUDGE_GAP } end
     ctx.layout[#ctx.layout + 1] = { big_minus, minus, plus, big_plus }
     local ctl = HorizontalGroup:new{ align = "center",
         big_minus, gap(), minus, value, plus, gap(), big_plus }
@@ -528,7 +652,7 @@ function Ctx:option(b, w, min_h)
     if b.desc then
         vg[#vg + 1] = VerticalSpan:new{ width = Space.px(2) }
         vg[#vg + 1] = require("ui/widget/textboxwidget"):new{ text = b.desc, width = text_w,
-            face = self.small, fgcolor = b.on and Blitbuffer.COLOR_GRAY_E or Kit.DIM_ON_GREY,
+            face = self.small, fgcolor = b.on and Blitbuffer.COLOR_GRAY_E or Kit.DIM,
             bgcolor = b.on and Blitbuffer.COLOR_BLACK or Kit.STRIP_BG }
     end
     local h = math.max(vg:getSize().h, links:getSize().h) + 2 * Space.px(b.desc and 12 or 6)
@@ -597,7 +721,7 @@ function R.slot(ctx, b)
         right[#right + 1] = cross
     end
     local inner = ctx.w - 2 * pad
-    local badge = ctx:text(b.badge or "", { bold = true, fgcolor = Blitbuffer.COLOR_DARK_GRAY })
+    local badge = ctx:text(b.badge or "", { bold = true, fgcolor = Kit.DIM })
     local bw = Space.px(36)
     local label = ctx:text(b.text, { bold = true,
         max_width = math.max(Space.px(40), inner - bw - right:getSize().w - ctx.gap) })
@@ -872,8 +996,18 @@ function Page.toButtons(model)
                     rows[#rows][4] = { text = require("lib/bookshelf_i18n").gettext("Edit"), callback = b.on_edit }
                 end
             elseif t == "stepper" then
+                if b.seg then
+                    local row = {}
+                    for _j, it in ipairs(b.seg.items) do
+                        local key = it.key
+                        row[#row + 1] = { text = mark(key == b.seg.active) .. it.label,
+                            callback = function() if key ~= b.seg.active then b.seg.on_pick(key) end end }
+                    end
+                    rows[#rows + 1] = row
+                end
                 rows[#rows + 1] = { { text = "\u{2212}", callback = b.on_dec },
-                    { text = b.label .. ": " .. tostring(b.value), enabled = false },
+                    { text = (b.label and (b.label .. ": ") or "") .. tostring(b.value),
+                      callback = b.on_reset, enabled = b.on_reset ~= nil },
                     { text = "+", callback = b.on_inc } }
             elseif t == "row" then
                 local row = { { text = b.label .. (b.value and (": " .. b.value) or ""),

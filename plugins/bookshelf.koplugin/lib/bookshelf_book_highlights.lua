@@ -206,7 +206,7 @@ function M.buildTab(bw, fp, modal, avail_w, avail_h)
     local list = M.list(fp)
     if #list == 0 then return nil end
     local Blitbuffer      = require("ffi/blitbuffer")
-    local Font            = require("ui/font")
+    local BFont           = require("lib/bookshelf_fonts")
     local Geom            = require("ui/geometry")
     local Screen          = require("device").screen
     local TextBoxWidget   = require("ui/widget/textboxwidget")
@@ -220,12 +220,12 @@ function M.buildTab(bw, fp, modal, avail_w, avail_h)
     local SnugScroll      = require("lib/bookshelf_snug_scroll")
     local Space           = require("lib/bookshelf_space")
     local font_size = (modal and modal.font_size) or 20
-    local face  = Font:getFace("cfont", font_size)
-    local small = Font:getFace("cfont", math.max(12, math.floor(font_size * 0.8 + 0.5)))
+    local face  = BFont:getFace("cfont", font_size)
+    local small = BFont:getFace("cfont", math.max(12, math.floor(font_size * 0.8 + 0.5)))
     local lpad  = (modal and modal._side_pad) or Space.px(20)
     local bar_w = SnugScroll.widen(Screen:scaleBySize(3))
     local inner_w = avail_w - 2 * lpad - bar_w
-    local muted = Blitbuffer.COLOR_DARK_GRAY
+    local muted = require("lib/bookshelf_popup_kit").DIM
     local _ = require("lib/bookshelf_i18n").gettext
     -- At most `lines` lines, ending in an ellipsis when it runs over; a
     -- shorter text keeps its own height.
@@ -239,6 +239,7 @@ function M.buildTab(bw, fp, modal, avail_w, avail_h)
     end
     local colour_screen = Screen.isColorEnabled and Screen:isColorEnabled() or false
     local vg = VerticalGroup:new{ align = "left" }
+    local rows = {}   -- for the keys, a row each
     for _i, h in ipairs(list) do
         -- The type glyph in a column of its own, so it can take the
         -- highlight's colour and the text wraps under the text.
@@ -274,13 +275,18 @@ function M.buildTab(bw, fp, modal, avail_w, avail_h)
             return true
         end
         vg[#vg + 1] = tap
+        rows[#rows + 1] = { require("lib/bookshelf_popup_kit").ringFocus(tap, Space.px(4), Space.radius.button) }
     end
-    return SnugScroll:new{
+    local scroll = SnugScroll:new{
         dimen = Geom:new{ w = avail_w, h = avail_h },
         scroll_bar_width = bar_w,
         show_parent = modal,
         vg,
     }
+    -- What ReviewsModal:_assemble merges, and scrolls to follow the cursor.
+    scroll.focus_table = { layout = rows, disableFocusManagement = function() end }
+    scroll.focus_scroll = scroll
+    return scroll
 end
 
 return M

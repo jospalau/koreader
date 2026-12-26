@@ -21,7 +21,6 @@ local Geom            = require("ui/geometry")
 local GestureRange    = require("ui/gesturerange")
 local Size            = require("ui/size")
 local Space           = require("lib/bookshelf_space")
-local Font            = require("ui/font")
 local BFont           = require("lib/bookshelf_fonts")
 local UIManager       = require("ui/uimanager")
 local Blitbuffer      = require("ffi/blitbuffer")
@@ -586,7 +585,7 @@ function BookshelfWidget:_buildBookMenuHeader(book, override_width, pill_specs, 
             text  = table.concat(meta_parts, "  \xC2\xB7  "),  -- middle-dot
             face  = meta_face,
             bold  = meta_bold,
-            fgcolor = rich and (band and require("lib/bookshelf_popup_kit").DIM_ON_GREY or Blitbuffer.COLOR_DARK_GRAY) or nil,
+            fgcolor = rich and PopupKit.DIM or nil,
             width = text_w,
         }
     end
@@ -865,6 +864,10 @@ function BookshelfWidget:_buildBookMenuHeader(book, override_width, pill_specs, 
     -- Expose the cover thumb frame (stamps its painted dimen) so the detail
     -- popup can flex it open as tap feedback on its Open button.
     result._cover_thumb = thumb_widget and thumb_widget[1] or nil
+    -- What of it a tap does, for the keys: the cover, shown full screen
+    -- (ReviewsModal:_assemble puts it above the tabs).
+    result._key_cover = thumb_widget
+        and require("lib/bookshelf_popup_kit").ringFocus(thumb_widget, 0, 0) or nil
     return result
 end
 
@@ -1120,7 +1123,7 @@ function BookshelfWidget:_sectionHeadingBar(text, content_w, font_size, inset)
     local TextWidget     = require("lib/bookshelf_colour_text")
     local face, bold = BFont:getFace("cfont", math.max(10, (font_size or 18) - 4), { bold = true })
     local label = TextWidget:new{ text = TextSegments.upper(text), face = face, bold = bold,
-        fgcolor = Blitbuffer.COLOR_DARK_GRAY }
+        fgcolor = PopupKit.DIM }
     local pad_top, pad_bottom = Space.px(22), Space.px(10)
     local widget = label
     return FrameContainer:new{
@@ -1568,10 +1571,8 @@ end
 -- + on_tab_close) for a book's description(s), or nil when the book has no
 -- usable description. Shared by _showFullDescription and the combined
 -- book-detail popup (_showBookDetail).
-function BookshelfWidget:_descriptionArgs(book)
-    if not book then return nil end
-    local Tokens = require("lib/bookshelf_tokens")
-    -- Render a raw description (either source) to HTML. Two shapes:
+-- _descriptionHtml(raw) -> a raw description (any source) rendered to HTML,
+-- or nil when there is nothing in it. Two shapes:
     --   * EPUB / Calibre blurbs are HTML (<p>, <b>, <br>, …) -> keep the markup
     --     via the shared sanitiser (whitelisted tags, attributes stripped).
     --   * Hardcover blurbs are PLAIN TEXT with \n\n paragraph breaks and no
@@ -1580,19 +1581,24 @@ function BookshelfWidget:_descriptionArgs(book)
     -- A real tag is "<" immediately followed by an (optional "/" then a) letter
     -- -- e.g. <p> or </p>. This deliberately does NOT match prose like "x < y"
     -- (space after "<"), so plain-text blurbs with a stray angle bracket still
-    -- take the plain-text path.
-    local function toHtml(raw)
-        if type(raw) ~= "string" or raw == "" then return nil end
-        local html
-        if raw:find("</?%a") then html = Tokens.sanitiseReviewHtml(raw) end
-        if not html or html:gsub("%s+", "") == "" then
-            local text = Tokens.cleanDescription(raw) or ""
-            if text == "" then return nil end
-            local esc = text:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
-            html = "<p>" .. (esc:gsub("\n\n+", "</p><p>"):gsub("\n", "<br>")) .. "</p>"
-        end
-        return html
+-- take the plain-text path.
+function BookshelfWidget._descriptionHtml(raw)
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local Tokens = require("lib/bookshelf_tokens")
+    local html
+    if raw:find("</?%a") then html = Tokens.sanitiseReviewHtml(raw) end
+    if not html or html:gsub("%s+", "") == "" then
+        local text = Tokens.cleanDescription(raw) or ""
+        if text == "" then return nil end
+        local esc = text:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+        html = "<p>" .. (esc:gsub("\n\n+", "</p><p>"):gsub("\n", "<br>")) .. "</p>"
     end
+    return html
+end
+
+function BookshelfWidget:_descriptionArgs(book)
+    if not book then return nil end
+    local toHtml = BookshelfWidget._descriptionHtml
 
     -- The book's OWN (embedded / Calibre) description and Hardcover's. enrichBook
     -- stashes file_description (the original, even when Hardcover's is the one
@@ -1644,6 +1650,177 @@ function BookshelfWidget:_descriptionArgs(book)
         if hc_html and not file_html then args.subtitle = _("(from Hardcover)") end
     end
     return args
+end
+
+-- _descriptionTab(book, getModal) -> tab, empty: the book-detail popup's
+-- Description tab for a local book. Its sources are the book's own
+-- description and Hardcover's (as _descriptionArgs gives them), and, after a
+-- search, "Online": what Apple Books and Google Books have for it (issue
+-- 623), one at a time with arrows, kept only by Use this -- closing on one
+-- keeps nothing. Use this writes it as the book's description in KOReader's
+-- own metadata (Repo.setDescription). empty: the book has no description of
+-- its own or from Hardcover.
+-- _sameTitle(found, own) -> true when an online result's title names the
+-- book: the same letters and digits, case and punctuation aside, one the
+-- start of the other ("The Traveler: A Novel" for "The Traveler").
+function BookshelfWidget._sameTitle(found, own)
+    local function squash(s) return (tostring(s or ""):lower():gsub("[%W_]", "")) end
+    local a, b = squash(found), squash(own)
+    if a == "" or b == "" then return false end
+    return a:sub(1, #b) == b or b:sub(1, #a) == a
+end
+
+function BookshelfWidget:_descriptionTab(book, getModal)
+    local bw = self
+    local toHtml = BookshelfWidget._descriptionHtml
+    local online, at = nil, 1   -- the search's results, the one on show
+    local tab = { id = "description", label = _("Description") }
+    local close_cb             -- _descriptionArgs' on_tab_close (1 own, 2 Hardcover)
+    local empty = false
+
+    local function esc(s)
+        return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+    end
+    -- The result's own title and author over it only when it names another
+    -- book (a search on a title can find a different one, maintainer): for
+    -- this book they said what the menu says already.
+    local function onlineHtml(r)
+        local body = toHtml(r.text) or ""
+        if BookshelfWidget._sameTitle(r.title, book.title) then return body end
+        local from = r.title and (r.author and T(_("%1: %2, %3"), r.source_label, r.title, r.author)
+            or T(_("%1: %2"), r.source_label, r.title)) or r.source_label
+        return "<p><i>" .. esc(from) .. "</i></p>" .. body
+    end
+    -- (Re)build the sources from the book as it now is, the online one last.
+    local function build(want)
+        local a = bw:_descriptionArgs(book) or {}
+        local list = {}
+        close_cb = a.on_tab_close
+        if a.tabs then
+            list[1] = { kind = "file", label = a.tabs[1].label, html = a.tabs[1].html }
+            list[2] = { kind = "hardcover", label = a.tabs[2].label, html = a.tabs[2].html }
+        elseif a.html_body then
+            local hc = a.subtitle ~= nil
+            list[1] = { kind = hc and "hardcover" or "file",
+                label = hc and _("Hardcover") or _("Embedded"), html = a.html_body }
+        else
+            empty = true
+            -- With every description source off, Search online is greyed out:
+            -- the note doesn't point at it.
+            local any = require("lib/bookshelf_search_sources").anyOn("description")
+            list[1] = { kind = "none", label = _("Embedded"), html = "<p><i>"
+                .. esc(any and _("This book has no description. Search online to find one.")
+                    or _("This book has no description."))
+                .. "</i></p>" }
+        end
+        local active = a.active_tab or 1
+        if online and online[at] then
+            list[#list + 1] = { kind = "online", html = onlineHtml(online[at]),
+                label = #online > 1 and T(_("Online %1/%2"), at, #online) or _("Online") }
+            if want == "online" then active = #list end
+        end
+        tab.sources = list
+        tab._active_source = active
+        tab.active_source = active
+    end
+    build()
+
+    local function refresh(want)
+        local keep = tab.sources[tab._active_source or 1]
+        build(want or (keep and keep.kind))
+        if not want and keep then
+            for i, src in ipairs(tab.sources) do
+                if src.kind == keep.kind then tab._active_source = i end
+            end
+        end
+        local m = getModal()
+        if m and m.refreshSources then m:refreshSources() end
+    end
+
+    local function search()
+        -- Every source off (Online tools): nowhere to look.
+        if not require("lib/bookshelf_search_sources").anyOn("description") then return end
+        local CoverFetch = require("lib/bookshelf_cover_fetch")
+        CoverFetch.runWhenOnline(function()
+            local function run()
+                local found = require("lib/bookshelf_description_sources").searchOnline(book)
+                if #found == 0 then
+                    bw:_hardcoverToast(_("No descriptions found"))
+                    return
+                end
+                online, at = found, 1
+                refresh("online")
+            end
+            local ok_t, Trapper = pcall(require, "ui/trapper")
+            if ok_t and Trapper and Trapper.wrap then Trapper:wrap(run) else run() end
+        end, function(err)
+            bw:_hardcoverToast(_("Description search failed"))
+            logger.warn("[bookshelf description] online search error", tostring(err))
+        end)
+    end
+
+    local function use()
+        local r = online and online[at]
+        if not r then return end
+        local function apply()
+            Repo.setDescription(book.filepath, r.text)
+            -- The book's own description now; Hardcover's stands down.
+            if book.hardcover_description then
+                local ok_hc, Hardcover = pcall(require, "lib/bookshelf_hardcover")
+                if ok_hc and Hardcover and Hardcover.setUseDescription then
+                    Hardcover.setUseDescription(book.filepath, false)
+                end
+            end
+            book.description = r.text
+            book.file_description = r.text
+            book.hardcover_description = nil
+            online, at = nil, 1
+            refresh("file")
+            bw:_refreshHardcoverEnrichmentView("online-description", book.filepath)
+            bw:_hardcoverToast(_("Description saved"))
+        end
+        if Repo.customDescription(book.filepath) then
+            UIManager:show(require("ui/widget/confirmbox"):new{
+                text = _("Replace the description set for this book in Book information?"),
+                ok_text = _("Replace"),
+                ok_callback = apply,
+            })
+        else
+            apply()
+        end
+    end
+
+    tab.header_buttons = function(m, t)
+        local fs = (m and m.font_size) or 18
+        local src = t.sources[t._active_source or 1]
+        if not (src and src.kind == "online") then
+            return { PopupKit.headerButton{ text = _("Search online\xE2\x80\xA6"),
+                icon = "\xEE\xB8\x8D", font_size = fs, -- search-web
+                enabled = require("lib/bookshelf_search_sources").anyOn("description"),
+                on_tap = search } }
+        end
+        local btns = {}
+        if #online > 1 then
+            btns[#btns + 1] = PopupKit.iconButton{ icon = "\xEE\xA1\x80", font_size = fs, -- chevron-left
+                enabled = at > 1,
+                on_tap = function() if at > 1 then at = at - 1; refresh("online") end end }
+            btns[#btns + 1] = PopupKit.iconButton{ icon = "\xEE\xA1\x81", font_size = fs, -- chevron-right
+                enabled = at < #online,
+                on_tap = function() if at < #online then at = at + 1; refresh("online") end end }
+        end
+        btns[#btns + 1] = PopupKit.headerButton{ text = _("Use this"), font_size = fs, on_tap = use }
+        return btns
+    end
+
+    -- On close, the own / Hardcover choice is adopted as before; an online
+    -- result on show is not (only Use this keeps one).
+    tab.on_source_close = function(idx)
+        local src = tab.sources[idx]
+        if close_cb and src and (src.kind == "file" or src.kind == "hardcover") then
+            close_cb(src.kind == "hardcover" and 2 or 1)
+        end
+    end
+    return tab, empty
 end
 
 -- Tapping the description opens the unified book-detail popup (pills always on
@@ -1903,7 +2080,7 @@ function BookshelfWidget:_actionTileGrid(o)
     local tile_border = PopupKit.BORDER
     local gap = Space.px(12)
     local icon_face  = BFont:getFace("symbols", font_size + 10)
-    local label_face = Font:getFace("cfont", math.max(10, font_size - 3))
+    local label_face = BFont:getFace("cfont", math.max(10, font_size - 3))
     local pad_v = Space.px(12)
     local function innerW(c)
         return math.floor((w - (c - 1) * gap) / c) - 2 * tile_border - 2 * Space.px(6)
@@ -2411,7 +2588,7 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
     -- Curated shelves (issue 390), straight after Favorite: the way books get
     -- onto one. The chooser opens over this menu and stays while shelves are
     -- ticked; the card is lit when the book is on any of them. (Arranging a
-    -- book on a hand-ordered shelf is a long-press on it there: _holdBook
+    -- book is a long-press on it on a hand-ordered or Spines shelf: _holdBook
     -- opens Arrange, which has a way back here.)
     do
         local CUI = require("lib/bookshelf_curated_ui")
@@ -2853,7 +3030,7 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
         local function colHeading(text, w, tighten)
             local face, bold = BFont:getFace("cfont", math.max(10, font_size - 4), { bold = true })
             local t = TextWidget:new{ text = require("lib/bookshelf_text_segments").upper(text),
-                face = face, bold = bold, fgcolor = Blitbuffer.COLOR_DARK_GRAY, max_width = w }
+                face = face, bold = bold, fgcolor = PopupKit.DIM, max_width = w }
             return FrameContainer:new{ bordersize = 0, margin = 0, padding = 0,
                 padding_top = Space.px(22),
                 padding_bottom = math.max(0, Space.px(10) - (tighten or 0)), t }
@@ -2884,7 +3061,7 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
             if note then
                 col[#col + 1] = VerticalSpan:new{ width = Space.px(4) }
                 col[#col + 1] = TextBoxWidget:new{ text = note,
-                    face = src_face, fgcolor = Blitbuffer.COLOR_DARK_GRAY, width = w }
+                    face = src_face, fgcolor = PopupKit.DIM, width = w }
             end
             return col
         end
@@ -3065,7 +3242,7 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
             local line = TextBoxWidget:new{
                 text = T(_("Hardcover linked to: %1"), hc_linked_label),
                 face = BFont:getFace("cfont", math.max(10, font_size - 3)),
-                fgcolor = Blitbuffer.COLOR_DARK_GRAY, width = content_w - 2 * inset }
+                fgcolor = PopupKit.DIM, width = content_w - 2 * inset }
             local tap = InputContainer:new{ dimen = Geom:new{ w = line:getSize().w, h = line:getSize().h }, line }
             tap.ges_events = { TapHcLinked = { GestureRange:new{ ges = "tap",
                 range = function() return tap.dimen end } } }
@@ -3445,7 +3622,7 @@ function BookshelfWidget:_buildMyReviewBody(book, modal, avail_w, avail_h, above
             padding_left = inset, padding_right = inset,
             padding_top = Space.px(16), padding_bottom = 0,
             TextWidget:new{ text = _("No review yet."), face = text_face,
-                fgcolor = Blitbuffer.COLOR_DARK_GRAY, max_width = content_w },
+                fgcolor = PopupKit.DIM, max_width = content_w },
         }
         local used = 0
         for _i, w in ipairs(col) do used = used + w:getSize().h end
@@ -3536,8 +3713,11 @@ function BookshelfWidget:_buildBookCoverTab(book, show_parent, avail_w, avail_h,
     local device_btn = PopupKit.headerButton{ text = _("Choose from device"),
         icon = "\xEE\xA5\x8E", font_size = base, -- folder-image
         on_tap = function() bw:_pickBookCoverFromDevice(book, modal, state) end }
+    -- Greyed out with every cover source off (Online tools).
+    local online_on = require("lib/bookshelf_search_sources").anyOn("cover")
     local online_btn = PopupKit.headerButton{ text = _("Search online\xE2\x80\xA6"),
         icon = "\xEE\xB8\x8D", font_size = base, -- search-web
+        enabled = online_on,
         on_tap = function() bw:_searchOnlineCovers(book, state, modal) end }
     local strip = PopupKit.headerRow{ width = avail_w, inset = side_pad,
         buttons = { device_btn, online_btn } }
@@ -3596,7 +3776,8 @@ function BookshelfWidget:_buildBookCoverTab(book, show_parent, avail_w, avail_h,
         col[#col + 1] = CenterContainer:new{
             dimen = Geom:new{ w = content_w, h = math.max(cell_h, Screen:scaleBySize(80)) },
             TextWidget:new{
-                text = _("No covers stored yet. Use Search online or Choose from device."),
+                text = online_on and _("No covers stored yet. Use Search online or Choose from device.")
+                    or _("No covers stored yet. Use Choose from device."),
                 face = BFont:getFace("cfont", 15),
                 max_width = content_w - Space.px(20),
             },
@@ -3814,34 +3995,30 @@ function BookshelfWidget:_applyCoverCandidate(book, candidate, modal, state)
         and _("Reverted to embedded cover") or _("Cover updated"))
 end
 
--- File picker (any image) -> apply as cover. Same PathChooser shape as
+-- File picker (any image) > apply as cover. Same image picker as
 -- _pickFolderImage; routes through _applyCoverCandidate so refresh/reopen match.
 function BookshelfWidget:_pickBookCoverFromDevice(book, modal, state)
     if not (book and book.filepath) then return end
-    local PathChooser = require("ui/widget/pathchooser")
-    local ImageSource = require("lib/bookshelf_image_source")
     local bw = self
     local start_path = require("lib/bookshelf_home_dir").get()
         or (book.filepath:match("^(.*)/[^/]+$")) or "/"
-    UIManager:show(PathChooser:new{
+    require("lib/bookshelf_image_chooser").show{
         title            = _("Choose cover image"),
         path             = start_path,
-        select_directory = false,
-        select_file      = true,
-        show_files       = true,
-        file_filter      = function(file) return ImageSource.isImageFile(file) end,
         onConfirm        = function(image_path)
             bw:_applyCoverCandidate(book,
                 { kind = "device", local_path = image_path, source_label = _("Device") },
                 modal, state)
         end,
-    })
+    }
 end
 
 -- "Search online" -> fetch candidates (Wi-Fi-gated, user-initiated), then drop
 -- them into the grid. Wrapped in Trapper so per-source progress shows and the
 -- user can cancel; never auto-fetches (privacy invariant).
 function BookshelfWidget:_searchOnlineCovers(book, state, modal)
+    -- Every source off (Online tools): nowhere to look.
+    if not require("lib/bookshelf_search_sources").anyOn("cover") then return end
     local CoverFetch = require("lib/bookshelf_cover_fetch")
     local bw = self
     CoverFetch.runWhenOnline(function()
@@ -3963,7 +4140,7 @@ function BookshelfWidget:_buildSourceActionsTab(model, modal, avail_w, avail_h)
                     { label = _("Finished"), key = "complete" },
                 },
                 active = active,
-                face = Font:getFace("cfont", font_size), width = content_w - 2 * inset,
+                face = BFont:getFace("cfont", font_size), width = content_w - 2 * inset,
                 on_pick = function(key)
                     if st.path then self:_commitBookStatus({ filepath = st.path }, key) end
                     if st.on_pick then st.on_pick(key) end
@@ -4248,7 +4425,7 @@ function BookshelfWidget:_showBookDetail(book, opts)
                             padding_top = 0, padding_bottom = Space.px(4),
                             TextBoxWidget:new{ text = empty_msg,
                                 face = BFont:getFace("cfont", base),
-                                fgcolor = Blitbuffer.COLOR_DARK_GRAY, width = pills_w },
+                                fgcolor = PopupKit.DIM, width = pills_w },
                         }
                     end
                 end
@@ -4786,7 +4963,15 @@ function BookshelfWidget:_showBookDetail(book, opts)
     -- tab strip short. The chosen source persists on close (on_source_close).
     local desc_args = remote and { html_body = self._sourceDetailHtml(remote) }
         or self:_descriptionArgs(book) or {}
-    if desc_args.tabs then
+    local desc_empty = false
+    if not remote and book.filepath then
+        -- A local book's tab is always there, with Search online (issue 623):
+        -- a book with no description is the one most in want of it.
+        local dtab
+        dtab, desc_empty = self:_descriptionTab(book, function() return modal end)
+        desc_idx = #tabs + 1
+        tabs[desc_idx] = dtab
+    elseif desc_args.tabs then
         desc_idx = #tabs + 1
         tabs[desc_idx] = {
             id = "description", label = _("Description"),
@@ -4834,7 +5019,7 @@ function BookshelfWidget:_showBookDetail(book, opts)
         -- A count with nothing under it: say why, not "no reviews".
         local empty_text
         if Hardcover.reviewsWithheld and Hardcover.reviewsWithheld(result) then
-            empty_text = _("Hardcover does not show other readers' reviews to this kind of sign-in. Add a Hardcover API key to see them: Hardcover enrichment > Hardcover API key. You stay signed in.")
+            empty_text = _("Hardcover does not show other readers' reviews to this kind of sign-in. Add a Hardcover API key to see them: Online tools > Hardcover > Hardcover API key. You stay signed in.")
         end
         return Tokens.reviewsHtml{ reviews = list, empty_text = empty_text }
     end
@@ -5010,7 +5195,7 @@ function BookshelfWidget:_showBookDetail(book, opts)
         active_tab = cover_idx
     elseif opts.active == "highlights" and highlights_idx then
         active_tab = highlights_idx
-    elseif desc_idx then
+    elseif desc_idx and not desc_empty then
         active_tab = desc_idx  -- the chip bar defaults to the hero's source
     else
         active_tab = edit_idx or 1

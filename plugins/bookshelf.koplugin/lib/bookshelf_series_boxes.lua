@@ -38,6 +38,32 @@ local function name(book)
     return type(value) == "string" and value:match("%S") and value or nil
 end
 
+-- shownName(book) -> the name a box shows: its series', or for a series
+-- inside a nested parent its own part of it (nestedNames).
+function M.shownName(book)
+    return (book and (book.shown_name or book.series_name)) or ""
+end
+
+-- nestedNames(items, parent) -> items: inside a nested parent (issue 638) a
+-- box of one of its series, "Realm of the Elderlings.Farseer" (or "Realm of
+-- the Elderlings: Farseer"), shows just "Farseer". Its series_name stays whole: looks, restores and the series'
+-- own pages go by it.
+function M.nestedNames(items, parent)
+    if type(parent) ~= "string" or parent == "" then return items end
+    local prefix = parent:lower()
+    for _, item in ipairs(items or {}) do
+        local sname = M.isBox(item) and item.series_name
+        local rest = type(sname) == "string" and sname:lower():sub(1, #prefix) == prefix
+            and sname:sub(#prefix + 1)
+        local short = rest and (rest:match("^%.(.+)$") or rest:match("^%s*:%s+(.+)$"))
+        if short then
+            item.shown_name, item.label, item.name = short, short, short
+            item.title, item.display_title = short, short
+        end
+    end
+    return items
+end
+
 function M.isBox(item)
     return type(item) == "table" and item._series_box == true
 end
@@ -167,6 +193,19 @@ function M.prepare(items, light_meta, opts)
     return out
 end
 
+-- showCount() -> do series boxes print how many books they hold (Cover display >
+-- Show count on series boxes)? On unless switched off.
+function M.showCount()
+    return require("lib/bookshelf_settings_store").read("series_box_count") ~= false
+end
+
+-- flatSuffix(item) -> what follows the name of a series laid flat: how many
+-- books it holds, or nil with the count switched off.
+function M.flatSuffix(item)
+    if not M.showCount() then return nil end
+    return " \xC2\xB7 " .. tostring(tonumber(item.book_count) or #(item.books or {}))
+end
+
 function M.displayCount(item)
     if M.isBox(item) then return 1 end
     local books = item._series_display_books or item.books
@@ -195,14 +234,16 @@ end
 -- none. record_for(fp) (optional): the shelf source's own record for a file
 -- the library does not hold (a Kindle Virtual Library book, issue 634);
 -- without it such a book was dropped, and the box reopened with only the
--- books the library's Series shelf has.
+-- books the library's Series shelf has. The source's record comes first: a
+-- converted Kindle book is a library file too, and the library's record
+-- (EPUB) failed the shelf's Format filter that the source's (KFX) passed.
 function M.restore(group, files, title, light_meta, record_for)
     local by, books = {}, {}
     for _, book in ipairs(group and group.books or {}) do
         if book.filepath then by[book.filepath] = book end
     end
     for _, fp in ipairs(files) do
-        local book = by[fp] or (record_for and record_for(fp)) or nil
+        local book = (record_for and record_for(fp)) or by[fp]
         if book then books[#books+1] = book end
     end
     if #books == 0 then return nil end
@@ -240,17 +281,10 @@ end
 -- The most books a slipcase shows; its count label says how many it holds.
 M.SLIPCASE_SPINES = 8
 
--- FLAT_BOXES: the Lay flat box style (a pile of the series' books). Off
--- for now: it doesn't work well enough yet. The drawing stays, so turning
--- this on brings it back; while off, a box set to it (shelf or its own)
--- draws with a cover and the editors don't offer it.
-M.FLAT_BOXES = false
-
--- boxStyleOn(style) -> the style, or "cover" for Lay flat while it's off.
-function M.boxStyleOn(style)
-    if style == "flat" and not M.FLAT_BOXES then return "cover" end
-    return style
-end
+-- Lay flat ("flat") is not a box at all: the series stands as its books
+-- laid flat, in loose stacks under its name badge (SpineShelf._flattenItems
+-- and FlatStack.fold). Only a box that still reaches geometry() -- one of an
+-- author's or genre's books, inside that group's run -- is drawn, as Cover.
 -- The narrowest a slipcase goes, as a share of a face-out cover's width, and
 -- whether it also widens to fit its series name.
 M.SLIPCASE_MIN_SHARE = 0.5
@@ -393,7 +427,7 @@ function M.slipcaseGeometry(book, base, opts, style)
     local name_lines
     if M.SLIPCASE_NAME_FIT then
         pcall(function()
-            local fit = nameFit(book.series_name or "", label_size)
+            local fit = nameFit(M.shownName(book), label_size)
             local frame = 2 * border + 2 * pad
             local one = fit.one + frame
             if one <= base_w then return end
@@ -484,134 +518,6 @@ function M.spinesGeometry(book, base, opts)
              label_size = label_size, pad = pad, spines = spines, count = count }
 end
 
--- memberTitle(member) -> the title a member's spine shows inside its box. A
--- title that starts with the member's own series name and ", " ("Solo
--- Leveling, Volume 1", as a source or a download names its books) shows only
--- the rest: the box's band already names the series. The top panel and book
--- details keep the whole title.
-M.TITLE_SEP = ", "
-function M.memberTitle(member)
-    local title = member.display_title or member.title or member.label or ""
-    local series = member.series_name
-    if type(series) ~= "string" or series == "" then series = member.series end
-    if type(series) ~= "string" or series == "" then return title end
-    local prefix = series .. M.TITLE_SEP
-    if #title <= #prefix or title:sub(1, #prefix) ~= prefix then return title end
-    local rest = title:sub(#prefix + 1)
-    if not rest:find("%S") then return title end
-    return rest
-end
-
--- memberLook(member, i, shared, box) -> the look member i's spine takes in
--- its box: its own cover's, as a loose spine's (SpineShelf.shownLook), when
--- it has a picture of its own; else the series' look for its place
--- (SpineShelf.seriesLook), so a box of a server's books, which share their
--- title's one cover or have none, is not a pile of one grey. shared: how
--- many of the box's members show each picture (pictureCounts); one shown by
--- several, or the box's own, is borrowed, not the member's.
-function M.memberLook(member, i, shared, box)
-    local SpineShelf = require("lib/bookshelf_spine_shelf")
-    local shown = SpineShelf.shownLook(member)
-    local p = member.cover_image_path
-    local borrowed = type(p) == "string" and p ~= ""
-        and ((shared and (shared[p] or 0) > 1) or p == (box and box.cover_image_path))
-    if shown and shown.sampled and not borrowed then return shown end
-    local look = SpineShelf.seriesLook((box and box.series_name) or member.series_name, i)
-    if shown and shown.aspect then
-        local copied = {}
-        for k, v in pairs(look) do copied[k] = v end
-        copied.aspect = shown.aspect
-        look = copied
-    end
-    return look
-end
-
--- pictureCounts(books) -> { [cover_image_path] = how many of them show it }.
-function M.pictureCounts(books)
-    local out = {}
-    for _, m in ipairs(books or {}) do
-        local p = m.cover_image_path
-        if type(p) == "string" and p ~= "" then out[p] = (out[p] or 0) + 1 end
-    end
-    return out
-end
-
--- flatGeometry(book, base, opts) -> the laid-flat box's shape (Series
--- boxes: Lay flat).
---
--- The box set stands as a pile of its own books lying on their sides, first
--- in the series on top (its cover is the top face, as a box's front shows
--- its first book's), on a slim band carrying the series name (the
--- band counts in its height). Each member is the entry a loose spine of it
--- would be (its width from the page count and the shelf's thickness
--- modifiers, as plan sizes spines), standing as tall as the box (base.h),
--- and they pile as a stack of loose flat books does (FlatStack.shape). As
--- many as fit under the row's limit less the band; the rest are inside.
-function M.flatGeometry(book, base, opts)
-    local Screen = require("device").screen
-    local SpineLayout = require("lib/bookshelf_spine_layout")
-    local SpineShelf = require("lib/bookshelf_spine_shelf")
-    local FlatStack = require("lib/bookshelf_flat_stack")
-    local BookBinding = require("lib/bookshelf_book_binding")
-    local px_per_dp = Screen:scaleBySize(100) / 100
-    local auto_thick = SpineLayout.autoThickness(
-        opts.row_h and px_per_dp > 0 and (opts.row_h / px_per_dp) or nil)
-    local text_k = (SpineShelf.textThicken and SpineShelf.textThicken(opts.text_scale)) or 1
-    local pct = tonumber(opts.thickness_pct)
-    if not (pct and pct >= 40 and pct <= 300 and pct ~= 100) then pct = nil end
-    -- The name is set at the size of the shelf's spine titles, as the
-    -- slipcase's is, on a band at the foot. A box standing as a shelf item
-    -- of its own (base.own) has its name on the shelf edge instead, as a
-    -- group's badge (rowWidget), and no band.
-    local label_size = SpineShelf.titleSize(base.ref_w_dp)
-    local band_h = (not base.own)
-        and (SpineShelf.textHeight(label_size) + Screen:scaleBySize(4)) or nil
-    local limit = FlatStack.limit(opts.row_h or base.h) - (band_h or 0)
-    -- Favourites, as plan marks a loose spine's (its star or heart).
-    local ok_rc, rc = pcall(require, "readcollection")
-    local favs = ok_rc and type(rc) == "table" and rc.coll and rc.coll.favorites or nil
-    local run, sum_t, peak = {}, 0, 0
-    local shared = M.pictureCounts(book.books)
-    for i, member in ipairs(book.books or {}) do
-        local _aspect, look, pages = SpineShelf.bookShape(M.memberLook(member, i, shared, book),
-            memberPages(member), opts.same_size)
-        local w_dp = SpineLayout.spineWidthDp(pages) * auto_thick
-        if pct then w_dp = w_dp * pct / 100 end
-        w_dp = math.max(8, w_dp * text_k)
-        local e = {
-            book = member, item = member, w = Screen:scaleBySize(w_dp), h = base.h,
-            w_dp = w_dp, ref_w_dp = base.ref_w_dp, look = look,
-            author = member.author or (member.authors and member.authors[1]) or nil,
-            binding = BookBinding.resolve(member, member, opts),
-            face_out = false, flat = true,
-            favourite = (favs and member.filepath and favs[member.filepath] ~= nil) or false,
-        }
-        -- A filename-style "2 - Title" loses its number to the foot, as a
-        -- group's spines do (SpineShelf.seriesPrefix).
-        local num = member.series_num and tostring(member.series_num) ~= ""
-                    and tostring(member.series_num) or nil
-        e.label, e.series_num = SpineShelf.seriesPrefix(M.memberTitle(member), num)
-        -- Never an empty pile: the first book stands even past the limit.
-        local h = FlatStack.peak(peak, sum_t, e)
-        if #run > 0 and h > limit then break end
-        run[#run + 1] = e
-        sum_t, peak = sum_t + e.w, h
-    end
-    -- Piled the other way up: the first books chosen, the first on top.
-    -- Turned over, a lower book's face may poke up where it did not: the
-    -- last in the series (now at the bottom) goes until the pile fits.
-    local pile = {}
-    for i = #run, 1, -1 do pile[#pile + 1] = run[i] end
-    local stack, w, h = FlatStack.shape(pile)
-    while #pile > 1 and h > limit do
-        table.remove(pile, 1)
-        stack, w, h = FlatStack.shape(pile)
-    end
-    return { style = "flat", w = w, h = h + (band_h or 0), face_h = stack.face_h,
-             depth = stack.face_h, stack = stack, band_h = band_h,
-             label_size = label_size, count = #(book.books or {}) }
-end
-
 -- styleFor(book, opts) -> "cover" | "plain" | "spines" | "flat": the style
 -- this box is drawn in. The series' own (lib/bookshelf_box_looks) when it
 -- has one, else the shelf's: opts.series_box_style "spines" or "flat",
@@ -619,9 +525,9 @@ end
 function M.styleFor(book, opts)
     opts = opts or {}
     local own = book and require("lib/bookshelf_box_looks").style(book.series_name)
-    if own then return M.boxStyleOn(own) end
+    if own then return own end
     local shelf = opts.series_box_style
-    if shelf == "spines" or (shelf == "flat" and M.FLAT_BOXES) then return shelf end
+    if shelf == "spines" or shelf == "flat" then return shelf end
     if opts.series_box_plain then return "plain" end
     return "cover"
 end
@@ -688,8 +594,9 @@ function M.lookColors(series_name, first_look, night, ink_on)
 end
 
 -- geometry(book, base, opts) -> the box's shape, or nil for anything else.
--- By styleFor: "spines" is the spine-out box, "flat" the pile of its books
--- (Lay flat), "cover" and "plain" the slipcase (plain = true for Plain).
+-- By styleFor: "spines" is the spine-out box, "cover" and "plain" the
+-- slipcase (plain = true for Plain). "flat" (Lay flat) draws its books as
+-- loose stacks, so any box shape asked of it is the cover slipcase.
 -- Readers go by the shape's own style, never the shelf's, as one shelf can
 -- hold boxes of every style.
 function M.geometry(book, base, opts)
@@ -697,7 +604,7 @@ function M.geometry(book, base, opts)
     opts = opts or {}
     local style = M.styleFor(book, opts)
     if style == "spines" then return M.spinesGeometry(book, base, opts) end
-    if style == "flat" then return M.flatGeometry(book, base, opts) end
+    if style == "flat" then style = "cover" end
     return M.slipcaseGeometry(book, base, opts, style)
 end
 
@@ -706,11 +613,6 @@ end
 function M.shadowColumns(p, x, _inset)
     -- The spine-out box stands at the front edge like a spine: one rectangle.
     if p.style == "spines" then return { { x = x, w = p.w, h = p.h, foot = 0 } } end
-    -- Laid flat: the pile's skyline, as a stack of loose flat books casts,
-    -- standing on its name band.
-    if p.style == "flat" then
-        return require("lib/bookshelf_flat_stack").shadowColumns(p.stack, x, p.band_h)
-    end
     -- Stands at the front edge like a spine, so no face-out inset. The
     -- slipcase's outline: its books the full height in the middle, its side
     -- walls only as high as their tops. One rectangle cast the books' shadow

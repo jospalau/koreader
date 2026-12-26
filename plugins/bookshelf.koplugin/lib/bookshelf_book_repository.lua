@@ -517,17 +517,14 @@ local function _resolveTextMeta(filepath, cb, info, cp)
     return out
 end
 
--- Write an edit of the embedded genres to KOReader's custom Keywords override
--- (the same field Show info edits), shared both ways. `genres` is the full
--- replacement list; an empty list clears the keywords (shows as no genres).
+-- Repo._setCustomProp(filepath, key, value, reason): one field of KOReader's
+-- custom metadata (the overrides Book information edits), shared both ways.
 -- Creates the custom-metadata file with a copy of the original doc_props (as
 -- KOReader expects) when none exists, flushes it, and broadcasts so KOReader's
--- own book-info UIs refresh. Invalidates the book cache so genres re-resolve.
-function Repo.setEmbeddedGenres(filepath, genres)
-    if not filepath then return end
+-- own book-info UIs refresh. Invalidates the book cache so the field
+-- re-resolves.
+function Repo._setCustomProp(filepath, key, value, reason)
     local DocSettings = require("docsettings")
-    local keywords = (type(genres) == "table" and #genres > 0)
-        and table.concat(genres, ", ") or ""
     local cmf = DocSettings:findCustomMetadataFile(filepath)
     local cds
     if cmf then
@@ -553,23 +550,54 @@ function Repo.setEmbeddedGenres(filepath, genres)
         cds:saveSetting("doc_props", props or {})  -- originals, for restore/“customized”
     end
     local custom_props = cds:readSetting("custom_props", {})
-    custom_props.keywords = keywords
+    custom_props[key] = value
     cds:flushCustomMetadata(filepath)
-    -- The file's effective keywords changed: drop the grouping caches AND the
-    -- light-meta records (invalidateBookCache keeps the latter warm) so genres
-    -- re-resolve from the new override on the next read.
-    Repo.invalidateBookCache("embedded-genres")
+    -- The file's effective metadata changed: drop the grouping caches AND the
+    -- light-meta records (invalidateBookCache keeps the latter warm) so the
+    -- field re-resolves from the new override on the next read.
+    Repo.invalidateBookCache(reason)
     Repo.invalidateLightMeta()
     local ok_ev, Event = pcall(require, "ui/event")
     local ok_um, UIManager = pcall(require, "ui/uimanager")
     if ok_ev and ok_um then
         -- InvalidateMetadataCache deletes BIM's cached row so its next
-        -- getDocProps re-extracts and overlays the new keywords; without it
-        -- KOReader's Show-info keeps showing the pre-edit keywords (it reads
+        -- getDocProps re-extracts and overlays the new field; without it
+        -- KOReader's Show-info keeps showing the pre-edit value (it reads
         -- the stale cached row). BookMetadataChanged then refreshes the UIs.
         UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", filepath))
         UIManager:broadcastEvent(Event:new("BookMetadataChanged", { filepath = filepath }))
     end
+end
+
+-- Write an edit of the embedded genres to KOReader's custom Keywords override
+-- (the same field Show info edits). `genres` is the full replacement list; an
+-- empty list clears the keywords (shows as no genres).
+function Repo.setEmbeddedGenres(filepath, genres)
+    if not filepath then return end
+    local keywords = (type(genres) == "table" and #genres > 0)
+        and table.concat(genres, ", ") or ""
+    Repo._setCustomProp(filepath, "keywords", keywords, "embedded-genres")
+end
+
+-- Issue 623: a description found online, written as KOReader's custom
+-- description (the field Book information > Description edits), so it shows
+-- everywhere, KOReader's own screens included, and outlives Bookshelf. It
+-- wins over the book's own (see `description` in the record build).
+function Repo.setDescription(filepath, text)
+    if not filepath or type(text) ~= "string" or text == "" then return end
+    Repo._setCustomProp(filepath, "description", text, "online-description")
+end
+
+-- customDescription(filepath) -> the description set in Book information (or
+-- by setDescription), or nil.
+function Repo.customDescription(filepath)
+    if not filepath then return nil end
+    local DocSettings = require("docsettings")
+    local cmf = DocSettings:findCustomMetadataFile(filepath)
+    if not cmf then return nil end
+    local cp = DocSettings.openSettingsFile(cmf):readSetting("custom_props")
+    local d = type(cp) == "table" and cp.description or nil
+    return (type(d) == "string" and d ~= "") and d or nil
 end
 
 -- Supported e-book extensions (used in getCurrent and walkBooks via
@@ -2686,10 +2714,11 @@ local _recordMatches
 -- above that.
 local _sourceFilterChoices, _sourceFilterCounts
 
--- State for Repo.countFinishedBooks, which is DEFINED after cachedWalk --
--- the walk is a later local and Lua does not hoist. The state lives here
--- so invalidateWalkCache below can clear it.
-local _finished_count = { value = nil, expires_at = 0 }
+-- State for Repo.countFinishedBooks (value) and Repo.countUnreadBooks
+-- (unread), which are DEFINED after cachedWalk -- the walk is a later local
+-- and Lua does not hoist. The state lives here so invalidateWalkCache below
+-- can clear it. One tally fills both, so clearing `value` clears the pair.
+local _finished_count = { value = nil, unread = nil, expires_at = 0 }
 
 -- Repo.countStartedBooks() -> how many books the statistics plugin has ANY
 -- reading time for, or nil when its database is unavailable.
@@ -3272,8 +3301,30 @@ function Repo._keepProgress(Facts, fp, smt, pct, status, rating, page_count, pag
     if Facts.flushSoon then Facts.flushSoon() end
 end
 
+-- prefetchProgress(fps, with_sidecar) - the facts rows behind readProgress
+-- for a whole batch in one query, before a loop asks book by book: a cold
+-- Facts.get a book cost about 4x the batch's share (audit 2026-12-20).
+-- Leaves out books already answered this session and ones not on the device;
+-- with_sidecar, also books with no sidecar, which the loops never read.
+function Repo.prefetchProgress(fps, with_sidecar)
+    if type(fps) ~= "table" or #fps == 0 then return end
+    local want = {}
+    for _i, fp in ipairs(fps) do
+        if type(fp) == "string" and not _progress_cache[fp] and not _isRemotePath(fp)
+                and (not with_sidecar or _hasSidecar(fp)) then
+            want[#want + 1] = fp
+        end
+    end
+    if #want == 0 then return end
+    local okF, Facts = pcall(require, "lib/bookshelf_book_facts_db")
+    if okF and Facts and Facts.prefetch then pcall(Facts.prefetch, want) end
+end
+
 function Repo.readProgress(filepath)
     if not filepath then return nil, nil, nil, nil end
+    -- Not a file on the device: no sidecar to open, and no facts row to keep
+    -- for it (issue 658: one per record of a 15,000-book source).
+    if _isRemotePath(filepath) then return nil, nil, nil, nil end
     local now = os.time()
     local cached = _progress_cache[filepath]
     if cached then
@@ -3826,6 +3877,22 @@ local function _walkPersist()
     return ok_new and p or nil
 end
 
+-- Repo._persistsWalk(home) -> true for the library's own walk, the one start-up
+-- needs. There is one snapshot file, and a shelf on another folder (a
+-- folder_flat shelf, a folder outside the library) walks that folder: saving
+-- it replaced the library's walk, so the next launch walked the whole library
+-- again. On a PW5 the file held a deleted folder's empty walk for days.
+-- A field, not a local: this file is at Lua's 200-local limit.
+function Repo._persistsWalk(home)
+    local lib = HomeDir.get()
+    if type(home) ~= "string" or type(lib) ~= "string" then return false end
+    local function strip(x)
+        while #x > 1 and x:sub(-1) == "/" do x = x:sub(1, -2) end
+        return x
+    end
+    return strip(home) == strip(lib)
+end
+
 local function _loadWalkSnapshot(key)
     local p = _walkPersist()
     if not p then return nil end
@@ -3875,7 +3942,7 @@ local function cachedWalk(home, depth)
         -- Nothing in memory: try the previous launch's walk. It is adopted
         -- only as a CANDIDATE -- _dirsChanged below is what accepts or
         -- rejects it, exactly as it does for an in-session entry.
-        local snap = _loadWalkSnapshot(key)
+        local snap = Repo._persistsWalk(home) and _loadWalkSnapshot(key) or nil
         if snap and (snap.formats or "") ~= formats then
             -- Walked with another plugin format set: not a candidate, and
             -- anything else persisted from that library (the finished count)
@@ -3945,7 +4012,17 @@ local function cachedWalk(home, depth)
         entry = { list = fresh, dirs = dirs, listings = listings,
                   formats = formats, expires_at = now + WALK_CACHE_TTL }
         _walk_cache[key] = entry
-        _saveWalkSnapshot(key, fresh, dirs, listings, formats)
+        if Repo._persistsWalk(home) then
+            -- A library folder changed with no invalidation: books copied in
+            -- while KOReader was closed, or a sidecar synced from another
+            -- device. The stored counts are from before it. (A plain miss
+            -- follows an invalidation, which dropped them already.)
+            if stale_reason ~= "miss" then
+                _finished_count.value = nil
+                _dropFinishedCount()
+            end
+            _saveWalkSnapshot(key, fresh, dirs, listings, formats)
+        end
         if files_changed and stale_reason ~= "miss" then
             -- Downstream caches were built against the previous book set
             -- and won't include newly-added (or still-include removed)
@@ -4032,6 +4109,11 @@ end
 -- through invalidateWalkCache, and both drop the stored value. The 24h TTL is
 -- only a backstop for a status changed behind our back (a sync from another
 -- device), which the old 60s in-memory TTL used to catch.
+--
+-- The unread count (%books_unread, issue 652) is tallied in the same pass and
+-- stored beside it. It also changes when a book simply arrives, which can
+-- happen while KOReader is closed, so the stored pair is only trusted once
+-- cachedWalk has checked the library's folders and not dropped it.
 -- Assigned further down, next to search, which shares this gate.
 local _librarySourceBooks
 
@@ -4089,22 +4171,27 @@ local function _finishedCountPersist()
     return ok_new and p or nil
 end
 
-local function _loadFinishedCount()
+-- `key` is the library folder and depth the counts were taken with. A file
+-- from a version that stored the finished count alone has no key, and is
+-- counted afresh.
+local function _loadFinishedCount(key)
     local p = _finishedCountPersist()
     if not p then return nil end
     local ok, t = pcall(p.load, p)
-    if ok and type(t) == "table" and type(t.value) == "number"
+    if ok and type(t) == "table" and t.key == key
+            and type(t.value) == "number" and type(t.unread) == "number"
             and type(t.saved_at) == "number"
             and os.time() - t.saved_at < FINISHED_COUNT_TTL then
-        return t.value
+        return t.value, t.unread
     end
     return nil
 end
 
-local function _saveFinishedCount(n)
+local function _saveFinishedCount(key, finished, unread)
     local p = _finishedCountPersist()
     if not p then return end
-    pcall(p.save, p, { value = n, saved_at = os.time() })
+    pcall(p.save, p, { key = key, value = finished, unread = unread,
+                       saved_at = os.time() })
 end
 
 _dropFinishedCount = function()
@@ -4113,38 +4200,45 @@ _dropFinishedCount = function()
     pcall(p.save, p, {})
 end
 
-local function _finishedCountWalked()
+-- _walkedCounts() -> finished, unread: the walked library's share of both.
+local function _walkedCounts()
     local now = os.time()
     if _finished_count.value and now < _finished_count.expires_at then
-        return _finished_count.value
-    end
-    -- Adopt the stored count rather than re-walking on the first access after
-    -- a restart. Anything that could have changed it dropped it (see the note
-    -- on FINISHED_COUNT_TTL).
-    local stored = _loadFinishedCount()
-    if stored then
-        _finished_count.value      = stored
-        _finished_count.expires_at = now + 60
-        return stored
+        return _finished_count.value, _finished_count.unread
     end
     local home  = HomeDir.get() or "/"
     local depth = BookshelfSettings.read("latest_walk_depth") or 3
-    local live = {}
-    for _i, c in ipairs(cachedWalk(home, depth) or {}) do
-        local _pct, status = Repo.progressFor(c.fp)
-        -- Both spellings: readProgress normalises complete -> finished, but
-        -- accept the raw value too so this cannot break if that mapping moves.
-        if status == "finished" or status == "complete" then
-            live[#live + 1] = Repo._finishedEntry(c.fp)
+    local key   = home .. ":" .. tostring(depth)
+    -- The walk first: it drops the stored counts when a folder has changed
+    -- since they were taken. From the saved walk this is a stat per folder.
+    local cands = cachedWalk(home, depth) or {}
+    -- Then adopt the stored counts rather than reading every sidecar on the
+    -- first access after a restart. Anything else that could have changed
+    -- them dropped them (see the note on FINISHED_COUNT_TTL).
+    local finished, unread = _loadFinishedCount(key)
+    if not finished then
+        local live = {}
+        unread = 0
+        for _i, c in ipairs(cands) do
+            local status = _statusForFp(c.fp)
+            -- Both spellings: readProgress normalises complete -> finished,
+            -- but accept the raw value too so this cannot break if that
+            -- mapping moves.
+            if status == "finished" or status == "complete" then
+                live[#live + 1] = Repo._finishedEntry(c.fp)
+            elseif status == "unread" then
+                unread = unread + 1
+            end
         end
+        -- One per book (the same book under two paths counts once), plus the
+        -- finished books whose files have been deleted since.
+        finished = #require("lib/bookshelf_finished_ledger").counted(live)
+        _saveFinishedCount(key, finished, unread)
     end
-    -- One per book (the same book under two paths counts once), plus the
-    -- finished books whose files have been deleted since.
-    local n = #require("lib/bookshelf_finished_ledger").counted(live)
-    _finished_count.value = n
+    _finished_count.value      = finished
+    _finished_count.unread     = unread
     _finished_count.expires_at = now + 60
-    _saveFinishedCount(n)
-    return n
+    return finished, unread
 end
 
 -- A book finished on the Kindle is a book the user finished, so it belongs in
@@ -4156,9 +4250,19 @@ end
 -- Kindle contribution would keep a stale number for up to 24h. Recomputing it
 -- per call is free: it is a tally over an in-memory catalogue.
 function Repo.countFinishedBooks()
-    local n = _finishedCountWalked()
+    local n = _walkedCounts()
     local k = _librarySourceStatusCounts()
     if k then n = n + k.finished end
+    return n
+end
+
+-- Repo.countUnreadBooks() -> how many books in the library are unread, for
+-- %books_unread: never opened, or marked unread. The same number as the Shelf
+-- size module's, with the Kindle share added per call as above.
+function Repo.countUnreadBooks()
+    local _finished, n = _walkedCounts()
+    local k = _librarySourceStatusCounts()
+    if k then n = n + k.unread end
     return n
 end
 
@@ -5487,6 +5591,11 @@ function Repo.getAll(path, limit, offset, sort_priority, filter, opts)
         -- rating / page_count: set on the record (the comparator reads
         -- a.rating / a.page_count, no underscore) so a sort by either
         -- actually reorders. Only written when that key is in the priority.
+        local batch = {}
+        for _i, e in ipairs(entries) do
+            if e.attr and e.attr.mode == "file" then batch[#batch + 1] = e.fp end
+        end
+        Repo.prefetchProgress(batch)
         for _i, e in ipairs(entries) do
             if e.attr and e.attr.mode == "file" then
                 -- [change]
@@ -6267,6 +6376,8 @@ local function hydrateSeriesShape(shape, filter, light_only)
         stack_author = (not light_only) and _modalAuthor(shown) or nil,
         latest       = shape.latest,
         latest_added = shape.latest_added or 0,
+        -- A nested parent's series (issue 638): opening it boxes them.
+        sub_series   = shape.sub_series,
     }
 end
 
@@ -6369,6 +6480,97 @@ end
 -- hide_single (#127) interaction: in the mixed "both" view a one-book series
 -- isn't noise, it's just a book -- so instead of being dropped it DEGRADES to
 -- a plain single. Elsewhere the drop behaviour is unchanged.
+-- Repo.nestedSeriesSplit(name, colons) -> parent, child: a series named the
+-- way Calibre writes a series inside a series, "Realm of the Elderlings.Farseer"
+-- (issue 638), split at its first dot with no space either side and no
+-- digit after ("Mr. Monk", "Book 1.5" are names, not nesting). With colons,
+-- at a colon with a space after it too ("Series: Sub series", not "Re:Zero"),
+-- whichever comes first. nil when the name is not one.
+function Repo.nestedSeriesSplit(name, colons)
+    if type(name) ~= "string" then return nil end
+    local parent, child = name:match("^(.-%S)%.([^%s%d%.].*)$")
+    if colons then
+        local p, c = name:match("^(.-[^%s:])%s*:%s+(%S.*)$")
+        if p and (not parent or #p < #parent) then parent, child = p, c end
+    end
+    if not parent or #parent < 2 then return nil end
+    return parent, child
+end
+
+-- Repo._nestSeriesShapes(shapes, colons): issue 638, with "Nested series" on. Every
+-- parent named by two or more series' dotted names (and by a series of its
+-- own name, if there is one) becomes a series of its own: their books, a
+-- sub-series at a time (the parent's own books first, then by the sub-series'
+-- names), each by its number. colons: names split at a colon as well (the
+-- setting's "colon"). The series inside it are marked nested_in and
+-- left off the Series shelf (_seriesReadout), but stay in the shapes so a
+-- book's series still opens it. Two levels: "A.B.C" is B.C inside A.
+function Repo._nestSeriesShapes(shapes, colons)
+    local parents, order, exact = {}, {}, {}
+    for _i, sh in ipairs(shapes) do
+        local name = sh.series_name or ""
+        local p, c = Repo.nestedSeriesSplit(name, colons)
+        if p then
+            local k = p:lower()
+            local e = parents[k]
+            if not e then
+                e = { name = p, kids = {}, seen = {}, distinct = 0 }
+                parents[k] = e
+                order[#order + 1] = k
+            end
+            -- One series spelt both ways ("A.B", "A: B") counts once towards
+            -- the two a parent needs, but both spellings go inside it.
+            if not e.seen[name:lower()] then
+                e.seen[name:lower()] = true
+                e.kids[#e.kids + 1] = { child = c, shape = sh }
+                local ck = "\0" .. c:lower()
+                if not e.seen[ck] then e.seen[ck] = true; e.distinct = e.distinct + 1 end
+            end
+        else
+            exact[name:lower()] = sh
+        end
+    end
+    for _i, k in ipairs(order) do
+        local e = parents[k]
+        local own = exact[k]
+        if e.distinct >= 2 then
+            table.sort(e.kids, function(a, b)
+                local x, y = a.child:lower(), b.child:lower()
+                if x ~= y then return x < y end
+                return (a.shape.series_name or "") < (b.shape.series_name or "")
+            end)
+            local members = {}
+            if own then members[1] = own end
+            for _j, kid in ipairs(e.kids) do members[#members + 1] = kid.shape end
+            local fps, meta, seen, subs = {}, {}, {}, {}
+            local latest, added = 0, 0
+            for _j, sh in ipairs(members) do
+                sh.nested_in = k
+                subs[#subs + 1] = sh.series_name
+                for m = 1, #(sh.filepaths or {}) do
+                    local fp = sh.filepaths[m]
+                    if not seen[fp] then
+                        seen[fp] = true
+                        fps[#fps + 1] = fp
+                        meta[#meta + 1] = sh.books_meta and sh.books_meta[m] or { filepath = fp }
+                    end
+                end
+                if (sh.latest or 0) > latest then latest = sh.latest end
+                if (sh.latest_added or 0) > added then added = sh.latest_added end
+            end
+            shapes[#shapes + 1] = {
+                series_name  = own and own.series_name or e.name,
+                sub_series   = subs,
+                filepaths    = fps,
+                books_meta   = meta,
+                latest       = latest,
+                latest_added = added,
+            }
+        end
+    end
+    return shapes
+end
+
 local function _seriesReadout(group_shapes, standalone_shapes, filter,
                               hide_single, sk, limit, offset, light_only)
     local mode = filter and filter.series_membership
@@ -6378,8 +6580,9 @@ local function _seriesReadout(group_shapes, standalone_shapes, filter,
     local sorted = {}
     if want_groups then
         for _i, s in ipairs(group_shapes or {}) do
-            -- Degraded 1-book stacks are re-added as singles below.
-            if not (degrade and s.filepaths and #s.filepaths == 1)
+            -- Degraded 1-book stacks are re-added as singles below. A series
+            -- inside a nested parent shows inside it only (issue 638).
+            if not s.nested_in and not (degrade and s.filepaths and #s.filepaths == 1)
                     and _shapeVisible(s, filter, hide_single) then
                 sorted[#sorted + 1] = s
             end
@@ -6396,7 +6599,7 @@ local function _seriesReadout(group_shapes, standalone_shapes, filter,
         for _i, std in ipairs(standalone_shapes or {}) do addSingle(std) end
         if degrade then
             for _i, s in ipairs(group_shapes or {}) do
-                if s.filepaths and #s.filepaths == 1 then
+                if s.filepaths and #s.filepaths == 1 and not s.nested_in then
                     local m = (s.books_meta and s.books_meta[1]) or {}
                     addSingle({
                         standalone  = true,
@@ -6695,6 +6898,10 @@ function Repo.getSeriesGroups(limit, offset, sort_priority_override, filter, opt
             latest_added = group.latest_added or 0,
         }
     end
+    -- Nested series (issue 638): parents made from Calibre's dotted names
+    -- (true), or from names with a colon as well ("colon").
+    local nested = BookshelfSettings.read("nested_series")
+    if nested then Repo._nestSeriesShapes(shapes, nested == "colon") end
     _series_cache[key] = { groups = shapes, standalones = standalones,
                            expires_at = now + SERIES_CACHE_TTL }
 
@@ -6887,7 +7094,8 @@ local function _hydrateGroupShape(shape, within_priority, filter, light_only)
     -- skip the within-group re-sort (it only decides WHICH book's cover
     -- shows) and the per-group buildBookMeta cover decode. The cover decode
     -- is what made a full-list group fetch (e.g. 292 authors) take ~7s.
-    if not light_only
+    -- A nested parent keeps its books a sub-series at a time (issue 638).
+    if not light_only and not shape.sub_series
             and within_priority and #within_priority > 0 and meta and #meta > 1 then
         local SortEngine = require("lib/bookshelf_sort_engine")
         local meta_copy = {}
@@ -6971,6 +7179,7 @@ local function _hydrateGroupShape(shape, within_priority, filter, light_only)
         latest       = shape.latest,
         latest_added = shape.latest_added,
         decade_year  = shape.decade_year,
+        sub_series   = shape.sub_series,
     }
 end
 
@@ -7529,6 +7738,11 @@ local function _prefetchSortProgress(recs, sort_priority, tag)
     if not needs_progress then return end
     local _t0 = _gettime()
     local fast_skipped, full_read = 0, 0
+    local batch = {}
+    for _i, b in ipairs(recs) do
+        if not b._progress_fetched and b.filepath then batch[#batch + 1] = b.filepath end
+    end
+    Repo.prefetchProgress(batch, true)
     for _i, b in ipairs(recs) do
         if not b._progress_fetched and b.filepath then
             local has_sdr = _hasSidecar(b.filepath)
@@ -7946,6 +8160,9 @@ function Repo.filterValueCounts(dim, filter, source)
         local cands = cachedWalk(home, depth)
         local counts = { unrated = 0 }
         for i = 1, 5 do counts[tostring(i)] = 0 end
+        local batch = {}
+        for _i, c in ipairs(cands) do batch[#batch + 1] = c.fp end
+        Repo.prefetchProgress(batch, true)
         for _i, c in ipairs(cands) do
             local rec = _lightMetaForFp(light_cache, c.fp)
             if rec and _recordMatches(rec, compiled) then
@@ -8394,6 +8611,9 @@ local function _buildRatingGroups()
         if t > (read_time[entry.file] or 0) then read_time[entry.file] = t end
     end
     local buckets = { [1]={}, [2]={}, [3]={}, [4]={}, [5]={}, unrated={} }
+    local batch = {}
+    for _i, c in ipairs(cands) do batch[#batch + 1] = c.fp end
+    Repo.prefetchProgress(batch, true)
     for _i, c in ipairs(cands) do
         local book = _lightMetaForFp(light_cache, c.fp)
         if book then
@@ -8787,9 +9007,14 @@ function Repo.enrichStats(book)
     local ok_sq, SQ3         = pcall(require, "lua-ljsqlite3/init")
     if not (ok_ds and DataStorage and ok_sq and SQ3) then return end
     local db_path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
-
-    local ok_conn, conn = pcall(SQ3.open, db_path)
+    -- Read-only, and only an existing file, like the other statistics
+    -- readers: the default mode makes the file, so a device without the
+    -- statistics plugin's database was left an empty one.
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not (ok_lfs and lfs and lfs.attributes(db_path, "mode") == "file") then return end
+    local ok_conn, conn = pcall(SQ3.open, db_path, "ro")
     if not ok_conn or not conn then return end
+    pcall(function() conn:exec("PRAGMA busy_timeout=200;") end)
 
     -- Roll-ups from the book table (kept in sync by ReaderStatistics).
     -- KOReader keys a row by title + authors + md5 and starts a NEW row when
@@ -9347,9 +9572,13 @@ function Repo.getBySource(source, filter, sort_priority, offset, limit, opts)
         -- next save. slice() copied what it handed back; win.entries read here
         -- is the stored table, so copy it before it enters the page.
         if not light_only then
+            local ok_f, OpdsFeed = pcall(require, "lib/bookshelf_opds_feed")
+            local keepsFolder = ok_f and OpdsFeed.keepsFolder
+                or function(r) return r.nav_keep_folder end
             for _i = 1, #page do
                 local rec = page[_i]
-                if rec.is_opds_nav and rec.opds and rec.opds.feed_url then
+                if rec.is_opds_nav and rec.opds and rec.opds.feed_url
+                        and not keepsFolder(rec) then
                     local lone = opdsLoneChildBook(childWindow(rec.opds.feed_url))
                     if lone then
                         local copy = {}

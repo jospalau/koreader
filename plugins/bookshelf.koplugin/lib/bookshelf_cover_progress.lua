@@ -56,6 +56,9 @@ M.FAV_GLYPH_HEART = "\u{f004}"  -- nf-fa-heart
 -- bundled symbols.ttf cmap (the same cmap lib/bookshelf_nerdfont_names.lua was
 -- generated from, where it is entry "ok_sign", code=0xF058).
 M.GLYPH_DOWNLOADED = "\u{f058}"  -- nf-fa-check_circle
+-- Not on the device yet (a MangaDex chapter or volume only on the server).
+M.GLYPH_CLOUD = "\u{e861}"  -- cloud-download, the bookmark glyph's own set
+M.GLYPH_CLOUD_SYNC = "\u{ed3e}"  -- cloud-sync: queued or coming down
 -- [change]
 M.GLYPH_TBR = "TBR" -- "\u{f00c}" -- tbr
 M.GLYPH_TBRI = "\u{f00c}" -- tbr icon

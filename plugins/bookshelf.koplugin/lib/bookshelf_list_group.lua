@@ -142,6 +142,7 @@ function Group.countText(item, selection)
     -- Finished is an OUT-of-selection format on the badge too: while a
     -- selection is live the user is being told about the selection instead.
     if format == "finished_total" and not sel_active then
+        if Repo.prefetchProgress then Repo.prefetchProgress(paths) end
         local f = countIn(paths, function(fp)
             local _pct, status = Repo.readProgress(fp)
             return status == "finished"
@@ -275,6 +276,9 @@ function Group.deckBooks(item, limit)
     -- the one view that had not been carrying it. Nav entries fall through to
     -- Group.tile now, which forces TEXT.
     if item.kind ~= "folder" then return out end
+    -- A sub-shelf with a picture of its own shows that, not its books' covers
+    -- (issue 564): no deck, so it falls through to the tile, which draws it.
+    if item.custom_image then return out end
     -- The first book is already a record; taking it from here rather than from
     -- the walk keeps the cover cell and the deck's front card agreeing about
     -- which book comes first.
@@ -504,6 +508,7 @@ function Group.tile(item, width, height, opts)
             on_tap         = opts.on_tap and function() return opts.on_tap() end,
             on_hold        = opts.on_hold and function() return opts.on_hold() end,
             is_selected    = opts.selected or nil,
+            note_key_cell  = opts.note_key_cell,
             reserve_shadow = false,
             ink            = require("lib/bookshelf_list_row").ROW_FG,
             no_fill        = true,

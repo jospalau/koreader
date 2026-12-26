@@ -131,18 +131,20 @@ end
 Box.fitName = fitName
 
 -- countText(book, done, total) -> the count printed on a box: "read / all",
--- or nothing for a source's series whose count is not known yet
--- (count_unknown: a MangaDex title not opened, whose volumes are not all
--- known). done and total are boxCounts' when the caller has them already.
+-- or nothing with the count switched off (Boxes.showCount), or for a source's
+-- series whose count is not known yet (count_unknown: a MangaDex title not
+-- opened, whose volumes are not all known). done and total are boxCounts'
+-- when the caller has them already.
 function Box.countText(book, done, total)
+    if not Boxes.showCount() then return "" end
     if book.source_series and book.count_unknown then return "" end
     if not total then done, total = boxCounts(book) end
     return string.format(COUNT_FORMAT, done, total)
 end
 
--- allRead(book, done, total) -> is every book in the box read: the count
--- printed on it reads n / n. Never a source's series with no count printed,
--- nor a box with nothing in it. done and total as for countText.
+-- allRead(book, done, total) -> is every book in the box read: its count is
+-- n / n, printed or switched off. Never a source's series whose count is not
+-- known, nor a box with nothing in it. done and total as for countText.
 function Box.allRead(book, done, total)
     if book.source_series and book.count_unknown then return false end
     if not total then done, total = boxCounts(book) end
@@ -171,6 +173,8 @@ function Box:init()
     -- series read through is one read book on the shelf.
     self._faded = require("lib/bookshelf_cover_marks").shown("finished_fade", "spines")
         and Box.allRead(self.book, done, total) or false
+    local note = self.callbacks and self.callbacks.note_key_cell
+    if note then note(self.book, self) end
     if shape.style == "spines" then return self:_initSpines() end
     return self:_initSlipcase()
 end
@@ -357,7 +361,7 @@ function Box:_initLabels(shape)
             self.name_lines[i] = fitName(line, shape.label_size, room, font)
         end
     else
-        self.name = fitName(entry.book.series_name or "", shape.label_size, room, font)
+        self.name = fitName(require("lib/bookshelf_series_boxes").shownName(entry.book), shape.label_size, room, font)
     end
 end
 
@@ -655,7 +659,7 @@ function Box:_initSpines()
     end)
     self.count = TextWidget:new{ text = self.count_text,
         face = countFace(math.max(8, math.floor(14 * scale / 100 + 0.5)), font), padding = 0 }
-    self.name = fitName(entry.book.series_name or "", shape.label_size,
+    self.name = fitName(require("lib/bookshelf_series_boxes").shownName(entry.book), shape.label_size,
         math.max(1, shape.w - 2 * shape.border - 2 * shape.pad), font)
 end
 
@@ -902,6 +906,12 @@ function Box:paintTo(bb, x, y)
     -- After the mix: the tick stays sharp on a faded box, as a cover's
     -- badges do on a faded cover.
     self:_paintDownloaded(bb, x, y)
+    -- The keys' cursor is on this box (BookshelfWidget:_noteKeyCell): a ring
+    -- just inside its outline.
+    if self.key_focus and self.key_focus() then
+        local Kit = require("lib/bookshelf_popup_kit")
+        Kit.invertRing(bb, x, y + (self.top or 0), p.w, p.h, Kit.focusWidth(), 0)
+    end
 end
 
 return Box

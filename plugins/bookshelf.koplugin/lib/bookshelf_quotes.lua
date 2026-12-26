@@ -28,6 +28,8 @@ Quotes.REFRESH_KEY = "micromodule_quote_of_day_refresh" -- "daily" | "open"
 --                %quote token still draws from it: that is asked for by name)
 --   skip_colors  KOReader highlight colour name -> true: left out of both (a
 --                colour kept for names makes a poor quote anywhere)
+--   skip_styles  KOReader highlight style (its drawer: lighten, underscore,
+--                strikeout, invert) -> true: the same, by style (issue 556)
 -- filter_gen counts changes to either, and is part of the daily cache key, so
 -- a pick persisted before a change is never adopted after it.
 -- Issue 258: where the quote of the day comes from -- the reader's highlights
@@ -37,6 +39,7 @@ Quotes.REFRESH_KEY = "micromodule_quote_of_day_refresh" -- "daily" | "open"
 Quotes.SOURCE_KEY = "micromodule_quote_of_day_source" -- "highlights" | "files" | "both"
 Quotes.SKIP_BOOKS_KEY  = "micromodule_quote_of_day_skip_books"
 Quotes.SKIP_COLORS_KEY = "micromodule_quote_of_day_skip_colors"
+Quotes.SKIP_STYLES_KEY = "micromodule_quote_of_day_skip_styles"
 local FILTER_GEN_KEY   = "micromodule_quote_of_day_filter_gen"
 
 local MAX_QUOTES = 200 -- highlights collected from one walk of sidecars
@@ -71,6 +74,11 @@ local function readSet(key)
     return type(v) == "table" and v or {}
 end
 
+-- _skipSets() -> the colours and styles left out, as _collectFromSidecar takes them.
+function Quotes._skipSets()
+    return { colors = readSet(Quotes.SKIP_COLORS_KEY), styles = readSet(Quotes.SKIP_STYLES_KEY) }
+end
+
 function Quotes.readSource()
     local Store = require("lib/bookshelf_settings_store")
     local v = Store.read(Quotes.SOURCE_KEY, "highlights")
@@ -101,22 +109,16 @@ local function truncateQuote(s)
     return cut .. "\xE2\x80\xA6"
 end
 
--- Quotes exclude explicit no-quote highlights and highlights with notes.
-local function isQuote(a, legacy)
-    return type(a) == "table"
-        and (legacy or a.drawer)
-        and not a.no_quote
-        and (not a.note or a.note == "")
-        and type(a.text) == "string" and a.text ~= ""
-end
-
 -- Collect every highlight from ONE book's sidecar into `quotes`. Used by both
 -- the all-books daily walk and the per-book token (issue #174). Caller wraps in
 -- pcall; this also guards each file access.
--- skip_colors: colour name -> true, highlights to leave out (nil: none).
--- colours_seen: when a table, every highlight colour met is recorded in it,
--- left out or not (the settings dialog lists them).
-local function _collectFromSidecar(fp, quotes, skip_colors, colours_seen)
+-- skip: { colors = { [name] = true }, styles = { [drawer] = true } },
+-- highlights to leave out (nil, or either set nil: none).
+-- seen: when a table, every highlight colour and style met is recorded in
+-- seen.colors / seen.styles, left out or not (the settings dialog lists them).
+local function _collectFromSidecar(fp, quotes, skip, seen)
+    local skip_colors = skip and skip.colors
+    local skip_styles = skip and skip.styles
     local DocSettings = require("docsettings")
     -- hasSidecarFile gates the heavier open and is correct for all three
     -- metadata locations (doc/dir/hash) -- never stat a sibling .sdr path.
@@ -174,10 +176,15 @@ local function _collectFromSidecar(fp, quotes, skip_colors, colours_seen)
                     for _j, a in ipairs(ann) do
                         -- `drawer` set = real highlight; bookmarks (no drawer)
                         -- carry auto-filler text we must not quote.
-                        if isQuote(a) then
+                        if type(a) == "table" and a.drawer then
                             local colour = type(a.color) == "string" and a.color or nil
-                            if colour and colours_seen then colours_seen[colour] = true end
-                            if not (colour and skip_colors and skip_colors[colour]) then
+                            local style = type(a.drawer) == "string" and a.drawer or nil
+                            if seen then
+                                if colour then seen.colors[colour] = true end
+                                if style then seen.styles[style] = true end
+                            end
+                            if not (colour and skip_colors and skip_colors[colour])
+                                    and not (style and skip_styles and skip_styles[style]) then
                                 add(a.text, a.page, a.pos0, false, a.chapter,
                                     a.pageref or a.pageno)
                             end
@@ -197,7 +204,7 @@ local function _collectFromSidecar(fp, quotes, skip_colors, colours_seen)
                             local list = hl[page]
                             if type(list) == "table" then
                                 for _j, h in ipairs(list) do
-                                    if isQuote(h, true) then
+                                    if type(h) == "table" then
                                         -- Legacy sidecars key highlights BY
                                         -- page, so the key is the number.
                                         add(h.text, tonumber(page) or page,
@@ -240,7 +247,7 @@ function Quotes.countHighlights(ds)
     local ok_a, ann = pcall(ds.readSetting, ds, "annotations")
     if ok_a and type(ann) == "table" and #ann > 0 then
         for _i, a in ipairs(ann) do
-            if isQuote(a) then n = n + 1 end
+            if type(a) == "table" and a.drawer and type(a.text) == "string" and a.text ~= "" then n = n + 1 end
         end
         return n
     end
@@ -249,7 +256,7 @@ function Quotes.countHighlights(ds)
         for _page, list in pairs(hl) do
             if type(list) == "table" then
                 for _i, h in ipairs(list) do
-                    if isQuote(h, true) then n = n + 1 end
+                    if type(h) == "table" and type(h.text) == "string" and h.text ~= "" then n = n + 1 end
                 end
             end
         end
@@ -260,10 +267,10 @@ end
 -- bookCount(fp, st, opened_at) -> the book's highlight count, or nil when it
 -- has never been counted and st.budget is spent. opened_at is its last
 -- opening (ReadHistory), when known: not opened since the count, it stands.
-local function bookCount(fp, st, opened_at, force)
+local function bookCount(fp, st, opened_at)
     local F = facts()
     local f = F and F.get(fp)
-    if not force and f and f.hl ~= nil and f.hm and opened_at and opened_at <= f.hm then return f.hl end
+    if f and f.hl ~= nil and f.hm and opened_at and opened_at <= f.hm then return f.hl end
     local DocSettings = require("docsettings")
     local sidecar
     if DocSettings.findSidecarFile then
@@ -282,7 +289,7 @@ local function bookCount(fp, st, opened_at, force)
         local ok_l, lfs = pcall(require, "libs/libkoreader-lfs")
         mt = ok_l and lfs and lfs.attributes(sidecar, "modification") or nil
     end
-    if not force and mt and f and f.hl ~= nil and f.hm == mt then return f.hl end
+    if mt and f and f.hl ~= nil and f.hm == mt then return f.hl end
     if st.budget then
         if st.budget <= 0 then return nil end
         st.budget = st.budget - 1
@@ -339,7 +346,7 @@ end
 -- lost them since its count) leaves the pool and the pick moves on, a few
 -- times at most.
 function Quotes._pickAt(pool, total, files, k)
-    local skip_colors = readSet(Quotes.SKIP_COLORS_KEY)
+    local skip = Quotes._skipSets()
     files = files or {}
     for _try = 1, 6 do
         local all = total + #files
@@ -350,7 +357,7 @@ function Quotes._pickAt(pool, total, files, k)
         for i, b in ipairs(pool) do
             if k <= before + b.n then
                 local quotes = {}
-                _collectFromSidecar(b.fp, quotes, skip_colors)
+                _collectFromSidecar(b.fp, quotes, skip)
                 if #quotes > 0 then
                     local idx = ((k - before - 1) % #quotes) + 1
                     if Quotes.readRefresh() == "open" and #quotes > 1 and _last_text
@@ -381,29 +388,28 @@ function Quotes.scanLibrary(fps, progress)
     local books, quotes = 0, 0
     for i, fp in ipairs(fps or {}) do
         if progress and progress(i, #fps) == false then break end
-        local n = bookCount(fp, st, nil, true) or 0
+        local n = bookCount(fp, st, nil) or 0
         if n > 0 then books = books + 1; quotes = quotes + n end
     end
     if st.dirty and F and F.flush then pcall(F.flush) end
     _cache = nil
-    _book_cache = nil
-    _nonce = _nonce + 1
     return books, quotes
 end
 
--- collectQuotes(colours_seen) -> highlights from the books in the pool (and
--- the quotes files, by source), for the settings dialog's list of colours.
-local function collectQuotes(colours_seen)
+-- collectQuotes(seen) -> highlights from the books in the pool (and the
+-- quotes files, by source), for the settings dialog's lists of colours and
+-- styles (seen = { colors = {}, styles = {} }).
+local function collectQuotes(seen)
     local quotes = {}
     local source = Quotes.readSource()
-    if source == "files" and not colours_seen then return Quotes.fileQuotes() end
-    local skip_colors = readSet(Quotes.SKIP_COLORS_KEY)
+    if source == "files" and not seen then return Quotes.fileQuotes() end
+    local skip = Quotes._skipSets()
     local pool = buildPool(Quotes.INDEX_BUDGET)
     for _i, b in ipairs(pool) do
         if #quotes >= MAX_QUOTES then break end
-        _collectFromSidecar(b.fp, quotes, skip_colors, colours_seen)
+        _collectFromSidecar(b.fp, quotes, skip, seen)
     end
-    if source == "both" and not colours_seen then
+    if source == "both" and not seen then
         for _i, q in ipairs(Quotes.fileQuotes()) do quotes[#quotes + 1] = q end
     end
     return quotes
@@ -491,7 +497,7 @@ end
 -- Every highlight from a SINGLE book -- backs the per-book %quote token (#174).
 local function collectBookQuotes(fp)
     local quotes = {}
-    _collectFromSidecar(fp, quotes, readSet(Quotes.SKIP_COLORS_KEY))
+    _collectFromSidecar(fp, quotes, Quotes._skipSets())
     return quotes
 end
 
@@ -575,17 +581,37 @@ function Quotes.setColorSkipped(colour, skipped)
     filtersChanged()
 end
 
--- coloursInUse() -> sorted list of the highlight colours in the books the
--- quote of the day draws from, left out or not. A sidecar walk, so for the
--- settings dialog only.
-function Quotes.coloursInUse()
-    local seen = {}
-    pcall(collectQuotes, seen)
-    local out = {}
-    for c in pairs(seen) do out[#out + 1] = c end
-    table.sort(out)
-    return out
+function Quotes.isStyleSkipped(style)
+    return readSet(Quotes.SKIP_STYLES_KEY)[style] == true
 end
+
+function Quotes.setStyleSkipped(style, skipped)
+    if type(style) ~= "string" then return end
+    local Store = require("lib/bookshelf_settings_store")
+    local set = readSet(Quotes.SKIP_STYLES_KEY)
+    set[style] = skipped and true or nil
+    if next(set) then Store.save(Quotes.SKIP_STYLES_KEY, set)
+    else Store.delete(Quotes.SKIP_STYLES_KEY) end
+    filtersChanged()
+end
+
+-- highlightsInUse() -> colours, styles: sorted lists of the highlight colours
+-- and styles in the books the quote of the day draws from, left out or not.
+-- One sidecar walk for both, so for the settings dialog only.
+function Quotes.highlightsInUse()
+    local seen = { colors = {}, styles = {} }
+    pcall(collectQuotes, seen)
+    local function sorted(set)
+        local out = {}
+        for k in pairs(set) do out[#out + 1] = k end
+        table.sort(out)
+        return out
+    end
+    return sorted(seen.colors), sorted(seen.styles)
+end
+
+function Quotes.coloursInUse() return (Quotes.highlightsInUse()) end
+function Quotes.stylesInUse() return select(2, Quotes.highlightsInUse()) end
 
 -- Pick one quote from the collection.
 --   daily: deterministic seed (date + count) plus the session nonce -- stable
@@ -618,7 +644,7 @@ math.randomseed(os.time())
 -- would be meaningless. The no-highlights verdict (data = false) is NOT
 -- persisted: a user's first-ever highlight should show the same day, not
 -- after midnight.
-local DAILY_CACHE_KEY = "quote_of_day_daily_cache_v2"
+local DAILY_CACHE_KEY = "quote_of_day_daily_cache"
 
 -- The daily quote (cached). Returns { text, title, author, filepath, page,
 -- pos0, legacy } or nil when there are no highlights.

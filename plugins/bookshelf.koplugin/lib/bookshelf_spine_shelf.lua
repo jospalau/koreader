@@ -547,10 +547,25 @@ local function _sidecarMtime(fp)
     return ok and (m or 0) or 0
 end
 
+-- _remote(fp): a record of a source that is not a file on the device (an
+-- OPDS entry, a path under a source's remote_prefix). It has no sidecar to
+-- read and nothing of it is kept in the facts store: a 15,000-book source
+-- shown as spines looked for 15,000 sidecars and wrote a row for each
+-- (issue 658). The registry is only asked once it is loaded, which is the
+-- only way a remote source can exist.
+local function _remote(fp)
+    if type(fp) ~= "string" then return false end
+    if fp:find("^OPDS://") then return true end
+    local Sources = package.loaded["lib/bookshelf_sources"]
+    return type(Sources) == "table" and Sources.isRemotePath(fp) or false
+end
+
 -- sidecarMtime(fp) -> the book's sidecar's mtime, or 0 for none.
 SpineShelf.sidecarMtime = function(fp) return _sidecarMtime(fp) end
 
 function SpineShelf.cachedProgress(fp)
+    -- Known, and nothing to know: the record carries what its source said.
+    if _remote(fp) then return nil, nil, true end
     local F = fp and _facts()
     local e = F and F.get(fp)
     if not e then return nil, nil, false end
@@ -607,7 +622,7 @@ local SHOWN_TAGS = { print = true, user = true, calibre = true, filename = true,
 SpineShelf.SCAN_TAGS = SCAN_TAGS
 
 function SpineShelf.persistProgress(fp, pages, status, src)
-    if not fp then return end
+    if not fp or _remote(fp) then return end
     local F = _facts()
     if not F then return end
     local e = F.get(fp)
@@ -697,6 +712,16 @@ function SpineShelf.bookShape(look, pages, same_size)
     copy.aspect = SpineLayout.DEFAULT_ASPECT
     if same_size == "height" then return look.aspect, copy, pages, copy.aspect end
     return copy.aspect, copy, nil, copy.aspect
+end
+
+-- sizePct(sizes, src) / bookScale(sizes, src): a book's Size, from Arrange
+-- (lib/bookshelf_book_size), by its pose key. bookScale is nil for the
+-- book's usual size.
+function SpineShelf.sizePct(sizes, src)
+    return require("lib/bookshelf_book_size").pct(sizes, SpineShelf.poseKey(src))
+end
+function SpineShelf.bookScale(sizes, src)
+    return require("lib/bookshelf_book_size").scale(sizes, SpineShelf.poseKey(src))
 end
 
 -- faceOutCover(row_h, aspect, height_aspect) -> face_h, w: a face-out's
@@ -1686,7 +1711,7 @@ function SpineShelf.liesFlat(face_spec, src)
         and type(face_spec.flat) == "table" and face_spec.flat[SpineShelf.poseKey(src)] == true
 end
 
--- poseKey(src) -> what a book's hand-set look (tab.spine_poses) is kept under:
+-- poseKey(src) -> what a book's hand-set look (lib/bookshelf_shelf_looks) is kept under:
 -- the key its source gives it when its path changes under it (pose_key: a
 -- MangaDex chapter's mangadex:// path stays its key once it is a file on the
 -- device), else its path.
@@ -3822,6 +3847,58 @@ function ShelfBadges:paintDeferred(bb)
     self:drawAt(bb, self.dimen.x, self.dimen.y)
 end
 
+-- fitNameAndSuffix(name, suffix, face, max_w) -> text: name .. suffix when
+-- it fits in max_w px, else the name cut short with an ellipsis and the
+-- suffix whole ("Allan Quat\xE2\x80\xA6 \xC2\xB7 4"): a laid-flat series' count is what its
+-- badge must keep. Remembered per name, suffix, face and width.
+local _fit_memo, _fit_n = {}, 0
+function SpineShelf.fitNameAndSuffix(name, suffix, face, max_w)
+    local key = table.concat({ name, suffix, tostring(face and face.orig_size or face),
+                               tostring(face and face.orig_font), max_w }, "\0")
+    local hit = _fit_memo[key]
+    if hit then return hit end
+    local function width(t)
+        local tw = TextWidget:new{ text = t, face = face, padding = 0 }
+        local w = tw:getSize().w
+        tw:free()
+        return w
+    end
+    local out = name .. suffix
+    if width(out) > max_w then
+        -- Whole characters off the end (UTF-8 lead bytes start each one).
+        local starts = {}
+        for i = 1, #name do
+            local c = name:byte(i)
+            if c < 0x80 or c >= 0xC0 then starts[#starts + 1] = i end
+        end
+        local lo, hi, best = 1, #starts - 1, nil
+        while lo <= hi do
+            local mid = math.floor((lo + hi) / 2)
+            local cut = name:sub(1, starts[mid + 1] - 1):gsub("%s+$", "")
+            local t = cut .. "\xE2\x80\xA6" .. suffix
+            if width(t) <= max_w then best, lo = t, mid + 1 else hi = mid - 1 end
+        end
+        out = best or suffix:gsub("^%s+", "")
+    end
+    if _fit_n > 200 then _fit_memo, _fit_n = {}, 0 end
+    _fit_memo[key], _fit_n = out, _fit_n + 1
+    return out
+end
+
+-- screenAligned(bb, screen_bb) -> true when bb is the screen's buffer or an
+-- offscreen one the size of it. The shelf composes a page offscreen (a turn,
+-- the next page made ahead) at the screen's own coordinates, then copies it
+-- over, so what lands there lands at the same place on screen.
+function SpineShelf.screenAligned(bb, screen_bb)
+    if not (bb and screen_bb) then return false end
+    if rawequal(bb, screen_bb) then return true end
+    local ok, same = pcall(function()
+        return bb:getWidth() == screen_bb:getWidth()
+           and bb:getHeight() == screen_bb:getHeight()
+    end)
+    return ok and same or false
+end
+
 function ShelfBadges:drawAt(bb, x, y)
     local h = self.dimen.h
     local ok_sd, StackDisplay = pcall(require, "lib/bookshelf_stack_display")
@@ -3861,11 +3938,16 @@ function ShelfBadges:drawAt(bb, x, y)
                 -- dense authors shelf fall out naturally; anything with a
                 -- run, a face-out or breathing room keeps its name.
                 if allow < Screen:scaleBySize(55) then return end
+                local max_w = math.max(8, allow - 2 * pad_x)
+                local text = s.label
+                if s.suffix and s.name then
+                    text = SpineShelf.fitNameAndSuffix(s.name, s.suffix, face, max_w)
+                end
                 local tw = TextWidget:new{
-                    text      = s.label,
+                    text      = text,
                     face      = face,
                     fgcolor   = fg,
-                    max_width = math.max(8, allow - 2 * pad_x),
+                    max_width = max_w,
                     padding   = 0,
                 }
                 local sz = tw:getSize()
@@ -3888,10 +3970,15 @@ function ShelfBadges:drawAt(bb, x, y)
                     -- Folder overlay colour came out as its grey (issue 525).
                     CoverProgress.paintRoundedRect(bb, bx, by, bw, badge_h, fill,
                                                    Screen:scaleBySize(2))
-                    -- Where it stands ON SCREEN, for a tap (BadgeOverlay):
-                    -- only the screen's own buffer, never a wipe's scratch.
-                    if rawequal(bb, Screen.bb) then
+                    -- Where it stands ON SCREEN, for a tap (BadgeOverlay).
+                    -- The page is mostly composed offscreen and copied
+                    -- across, so any buffer standing in for the screen
+                    -- counts; drawn only there, a tap found no badge.
+                    if SpineShelf.screenAligned(bb, Screen.bb) then
                         s._rect = { x = bx, y = by, w = bw, h = badge_h }
+                    end
+                    -- What the layout editor keeps clear: this paint's.
+                    if rawequal(bb, Screen.bb) then
                         SpineShelf._screen_badges[s] = self
                         SpineShelf._badge_seq = (SpineShelf._badge_seq or 0) + 1
                         s._seq = SpineShelf._badge_seq
@@ -3920,43 +4007,59 @@ local BadgeOverlay = InputContainer:extend{}
 
 function BadgeOverlay:init()
     self.ges_events = {}
-    if self.on_tap then
+    if self.on_tap or self.on_series_tap then
         self.ges_events.Tap = { GestureRange:new{ ges = "tap", range = self.dimen } }
     end
-    if self.on_hold then
+    if self.on_hold or self.on_series_hold then
         self.ges_events.Hold = { GestureRange:new{ ges = "hold", range = self.dimen } }
     end
 end
 
--- subShelfAt(pos) -> the sub-shelf id of the badge under `pos`, or nil.
-function BadgeOverlay:subShelfAt(pos)
+-- itemAt(pos) -> the item of the badge under `pos` that answers a touch (a
+-- sub-shelf, or a series laid flat), or nil.
+function BadgeOverlay:itemAt(pos)
     local list = self.get_badges and self.get_badges() or nil
     if not (pos and list) then return nil end
     for i = 1, #list do
         for _j, sp in ipairs((list[i] and list[i].spans) or {}) do
-            local r = sp._rect
-            local id = sp.item and sp.item.shelf_subshelf
-            if r and id and pos.x >= r.x and pos.x < r.x + r.w
+            local r, it = sp._rect, sp.item
+            if r and it and (it.shelf_subshelf or it._series_box)
+                    and pos.x >= r.x and pos.x < r.x + r.w
                     and pos.y >= r.y and pos.y < r.y + r.h then
-                return id
+                return it
             end
         end
     end
     return nil
 end
 
-function BadgeOverlay:onTap(_args, ges)
-    local id = self.on_tap and self:subShelfAt(ges and ges.pos)
-    if not id then return false end
-    self.on_tap(id)
+-- subShelfAt(pos) -> the sub-shelf id of the badge under `pos`, or nil.
+function BadgeOverlay:subShelfAt(pos)
+    local it = self:itemAt(pos)
+    return it and it.shelf_subshelf or nil
+end
+
+-- A sub-shelf's badge opens (holds) that shelf; a laid-flat series' badge
+-- opens the series (or its menu), as a tap on a box does.
+function BadgeOverlay:_answer(ges, shelf_cb, series_cb)
+    local it = self:itemAt(ges and ges.pos)
+    if not it then return false end
+    if it.shelf_subshelf then
+        if not shelf_cb then return false end
+        shelf_cb(it.shelf_subshelf)
+        return true
+    end
+    if not series_cb then return false end
+    series_cb(it)
     return true
 end
 
+function BadgeOverlay:onTap(_args, ges)
+    return self:_answer(ges, self.on_tap, self.on_series_tap)
+end
+
 function BadgeOverlay:onHold(_args, ges)
-    local id = self.on_hold and self:subShelfAt(ges and ges.pos)
-    if not id then return false end
-    self.on_hold(id)
-    return true
+    return self:_answer(ges, self.on_hold, self.on_series_hold)
 end
 
 function BadgeOverlay:paintTo(bb, _x, _y)
@@ -3968,12 +4071,14 @@ function BadgeOverlay:paintTo(bb, _x, _y)
     end
 end
 
-function SpineShelf.badgeOverlay(get_badges, w, h, on_tap, on_hold)
+function SpineShelf.badgeOverlay(get_badges, w, h, on_tap, on_hold, on_series_tap, on_series_hold)
     return BadgeOverlay:new{
         dimen      = Geom:new{ x = 0, y = 0, w = w, h = h },
         get_badges = get_badges,
         on_tap     = on_tap,
         on_hold    = on_hold,
+        on_series_tap  = on_series_tap,
+        on_series_hold = on_series_hold,
     }
 end
 
@@ -4165,6 +4270,23 @@ SpineShelf.PLANK_CONTACT_SHADE = 0.42
 -- takes the ROW HEIGHT, because it is derived from the books, not the unit.
 function SpineShelf.plankInset(b)
     return math.max(0, math.floor((tonumber(b) or 0) * SpineShelf.PLANK_INSET_UNITS))
+end
+
+-- stackHeadroom(row_h, gap) -> px: the clear height above a row's books' feet,
+-- for a stack of laid-flat books to pile into (FlatStack.stackLimit). The
+-- feet stand a front face and an inset above the row's foot, so a stack the
+-- row's whole height rose that far into the strip above the row (gap, the
+-- row gap) and, where a plank design hangs a deep front below its shelf
+-- (designDrop), over the bottom of the shelf above (PW5: 5px into a 41px
+-- front), and its cast shadow under that (designReach): a stack in the
+-- shadow covered it, cut off as if it stood over the shelf. One plank unit
+-- of daylight is kept under the shadow.
+function SpineShelf.stackHeadroom(row_h, gap)
+    row_h = tonumber(row_h) or 0
+    if row_h <= 0 then return nil end
+    local b = SpineShelf.plankUnit(row_h)
+    local feet = row_h - SpineShelf.plankFace(row_h) - SpineShelf.plankInset(b)
+    return math.max(1, feet + (tonumber(gap) or 0) - SpineShelf.designReach(row_h) - b)
 end
 
 -- plankLift(b) -> how far a selected or tipping book rises above its feet, so
@@ -4500,8 +4622,11 @@ SpineShelf.DROP_ALPHA, SpineShelf.DROP_COVER = 128, 0.5
 local _drop_memo = {}
 -- _dropRows(path) -> rows, B0: the drop in the file's own pixels and its
 -- band height; memoised, so a placement reads no file.
-local function _bandRows(path, rise)
-    local key = path .. (rise and "|rise" or "|drop")
+-- reach: the soft cast shadow counted too (any row at least faintly shaded
+-- across half the columns), for what must keep clear of all of it.
+SpineShelf.REACH_ALPHA = 24
+local function _bandRows(path, rise, reach)
+    local key = path .. (rise and "|rise" or (reach and "|reach" or "|drop"))
     local hit = _drop_memo[key]
     if hit ~= nil then return hit[1], hit[2] end
     -- Measured once per file, not per session (a full decode of the plank).
@@ -4515,7 +4640,7 @@ local function _bandRows(path, rise)
     end
     local rows = 0
     local info = _pngInfo(path)
-    if info and not rise and info.bottom then
+    if info and not rise and not reach and info.bottom then
         rows = info.bottom
     elseif info and rise and info.top then
         rows = info.top
@@ -4529,10 +4654,11 @@ local function _bandRows(path, rise)
             local alpha = _alphaAt(src)
             local step = math.max(1, math.floor(w0 / 240))
             local need = SpineShelf.DROP_COVER * math.ceil(w0 / step)
+            local floor_a = reach and SpineShelf.REACH_ALPHA or SpineShelf.DROP_ALPHA
             local function covered(y)
                 local n = 0
                 for x = 0, w0 - 1, step do
-                    if alpha(x, y) >= SpineShelf.DROP_ALPHA then n = n + 1 end
+                    if alpha(x, y) >= floor_a then n = n + 1 end
                 end
                 return n >= need
             end
@@ -4568,6 +4694,20 @@ function SpineShelf.designDrop(row_h)
     if rows <= 0 then return 0 end
     local plank = SpineShelf.plankSurface(row_h) + SpineShelf.plankFace(row_h)
     return math.floor(rows * plank / B0 + 0.5)
+end
+
+-- designReach(row_h) -> px the active plank design's shelf AND its soft
+-- cast shadow show below the nominal plank, at this row height; never less
+-- than designDrop; 0 with no design (the plain plank casts none below). What
+-- a stack of laid-flat books keeps clear of (stackHeadroom): one standing
+-- in the shadow cut it off, as if over the shelf (maintainer, PW5).
+function SpineShelf.designReach(row_h)
+    local design = SpineShelf.activePlankDesign()
+    if not design or not design.middle then return 0 end
+    local rows, B0 = _bandRows(design.middle, false, true)
+    local plank = SpineShelf.plankSurface(row_h) + SpineShelf.plankFace(row_h)
+    local px = (rows > 0) and math.floor(rows * plank / B0 + 0.5) or 0
+    return math.max(px, SpineShelf.designDrop(row_h))
 end
 
 -- designRise(row_h) -> px the active plank design's shelf stands ABOVE the
@@ -4960,7 +5100,11 @@ end
 --              page could never be paged through if the folder were the item.
 --   first_of_group  the head of a run of more than one, which the "first in
 --              series" face-out mode stands cover-forward.
-function SpineShelf._flattenItems(items)
+--   series_stack  a member of a series box laid flat (Series boxes > Lay
+--              flat): stacked(box) says which boxes are. Its books are a run
+--              of their own, the box their one item, and plan() lays every
+--              one of them flat for FlatStack.fold to pile.
+function SpineShelf._flattenItems(items, stacked)
     local flat, n_items = {}, 0
     local run_n, prev_key = 0, nil
     for i = 1, #items do
@@ -4968,7 +5112,8 @@ function SpineShelf._flattenItems(items)
         if it then
             n_items = n_items + 1
             local members = it._series_display_books or it.books
-            if it._series_box then members = nil end
+            local stack_box = it._series_box and stacked and stacked(it) or nil
+            if it._series_box and not stack_box then members = nil end
             if members and #members > 0 then
                 run_n = run_n + 1
                 -- A group is its own run whatever stands next to it.
@@ -4982,7 +5127,8 @@ function SpineShelf._flattenItems(items)
                                         -- cover-forward at the head of
                                         -- its run.
                                         first_of_group = m == 1
-                                            and #members > 1 or nil }
+                                            and #members > 1 or nil,
+                                        series_stack = stack_box }
                 end
             else
                 -- A plain book. Consecutive books sharing a section tag are
@@ -5198,7 +5344,7 @@ end
 -- Stripped even when it DISAGREES with the metadata number (Culture numbering
 -- is contested territory): the foot is authoritative, and a conflicting index
 -- inside the title reads as two different numbers on one spine. plan applies
--- it to a group's spines, series_boxes.flatGeometry to a box's members.
+-- it to a group's spines, a laid-flat series' books among them.
 function SpineShelf.seriesPrefix(label, series_num)
     if type(label) ~= "string" then return label, series_num end
     local pre, rest = label:match("^%s*(%d+%.?%d*)%s*[%-%.:]%s+(.+)$")
@@ -5540,7 +5686,11 @@ function SpineShelf.plan(items, opts)
     -- the Home-folders source hands over books carrying the folder they live
     -- in, because a folder with more books than fit a page could never be
     -- paged through if the folder were the item (see Repo.getFolderSections).
-    local flat = SpineShelf._flattenItems(items)
+    -- A series box in the Lay flat style stands as its books laid flat.
+    local SeriesBoxes = require("lib/bookshelf_series_boxes")
+    local flat = SpineShelf._flattenItems(items, function(box)
+        return SeriesBoxes.styleFor(box, opts) == "flat"
+    end)
     -- The newest N across this shelf's WHOLE list, worked out once: a per-book
     -- test would re-sort the library for every spine.
     -- Worked out by the CALLER from the chip's whole item list, because
@@ -5911,6 +6061,8 @@ function SpineShelf.plan(items, opts)
         -- Laid flat by the reader: sized as its spine, then piled with its
         -- flat neighbours by FlatStack.fold after the loop.
         local lies_flat = SpineShelf.liesFlat(face_spec, src) or nil
+        -- A laid-flat series' books: always flat, never faced out.
+        if f.series_stack then lies_flat, face_out = true, false end
         -- A shelf of shelves' "+ Add shelf" takes a face-out cover's place
         -- and size, as a dashed outline (see the tile branch below). A
         -- source's folder record (issue 588: a fetch-mode source on Spines)
@@ -5950,6 +6102,11 @@ function SpineShelf.plan(items, opts)
         local aspect, shape_pages, height_aspect
         aspect, look, shape_pages, height_aspect = SpineShelf.bookShape(look,
             SpineShelf.thicknessPages(thick), opts.same_size)
+        -- Size, from Arrange: this book larger or smaller than the shelf
+        -- would make it, as if its row were that much taller. Never taller
+        -- than the row itself.
+        local size_k = SpineShelf.bookScale(opts.book_sizes, src)
+        local own_budget = size_k and math.floor(budget * size_k + 0.5) or budget
         local h = SpineLayout.spineHeight(budget, height_aspect)
         -- [change]
         if not opts.same_size and not face_out then
@@ -5964,7 +6121,7 @@ function SpineShelf.plan(items, opts)
             -- the same page-count width its spine would have had (auto scale
             -- and the chip's thickness % included), capped so the cover
             -- stays the point.
-            local depth_dp = SpineLayout.spineWidthDp(shape_pages) * auto_thick
+            local depth_dp = SpineLayout.spineWidthDp(shape_pages) * auto_thick * (size_k or 1)
             local t = tonumber(opts.thickness_pct)
             if t and t >= 40 and t <= 300 and t ~= 100 then
                 depth_dp = depth_dp * t / 100
@@ -5987,10 +6144,18 @@ function SpineShelf.plan(items, opts)
             -- left the cover a whole spine's top edge taller than its
             -- neighbours, because a book's thickness is far smaller than its
             -- cover width.
-            face_h, w = SpineShelf.faceOutCover(budget, aspect, height_aspect)
+            face_h, w = SpineShelf.faceOutCover(own_budget, aspect, height_aspect)
+            if own_budget ~= budget then
+                -- Sized up past the row: the whole cover held to it.
+                local full = SpineLayout.spineHeight(own_budget, height_aspect)
+                if full > budget then
+                    local f = budget / full
+                    face_h, w = math.floor(face_h * f), math.floor(w * f)
+                end
+            end
             w_dp = math.floor(w / (Screen:scaleBySize(100) / 100) + 0.5)
         else
-            w_dp = SpineLayout.spineWidthDp(shape_pages) * auto_thick
+            w_dp = SpineLayout.spineWidthDp(shape_pages) * auto_thick * (size_k or 1)
             -- Per-chip thickness: a straight multiplier on top of the
             -- height-scaled width. Face-out covers are aspect-true and
             -- stay out of both.
@@ -6151,9 +6316,13 @@ function SpineShelf.plan(items, opts)
     end
     -- Runs of flat books pile into stacks, one entry each, so a stack pages
     -- as a unit. Inside the cached block: the cache holds folded entries.
-    if type(face_spec.flat) == "table" and next(face_spec.flat) then
+    -- A laid-flat series (series_stack) piles too, with no flat book set.
+    local any_stacked = false
+    for k = 1, #flat do if flat[k].series_stack then any_stacked = true break end end
+    if any_stacked or (type(face_spec.flat) == "table" and next(face_spec.flat)) then
         local FlatStack = require("lib/bookshelf_flat_stack")
-        entries = FlatStack.fold(entries, FlatStack.stackLimit(opts.row_h or 0))
+        entries = FlatStack.fold(entries, FlatStack.stackLimit(opts.row_h or 0,
+            SpineShelf.stackHeadroom(opts.row_h, opts.hang_gap)))
     end
     -- Leaning books, decided on the whole list once the stacks are piled and
     -- kept with it, their room in the gaps the fill packs with (leanBase).
@@ -6166,7 +6335,11 @@ function SpineShelf.plan(items, opts)
     -- drops its leading gap in the layout, and next_skip is derived below
     -- from skip itself.
     local lean_in = 0
+    -- The books of this item already behind the page, for the footer's range
+    -- (skip counts spines, and a stack is one of those).
+    local skip_books = 0
     if skip > 0 then
+        skip_books = require("lib/bookshelf_flat_stack").booksIn(entries, skip)
         -- A right lean of the last book left behind rests on the page's
         -- first, whose gap holds its room (leanRows takes it back out).
         local cut = opts.lean and entries[skip]
@@ -6398,6 +6571,7 @@ function SpineShelf.plan(items, opts)
     if OrnScan and OrnScan.allowRecent and not orn_scan_was_open then OrnScan.allowRecent(false) end
     return { entries = entries, rows = rows, shown = shown,
              next_item = next_item, next_skip = next_skip,
+             skip_books = skip_books,
              -- Where the deck stands after this plan's rows (the next page
              -- starts here), every page's start (paginating), and the
              -- pieces for the empty planks under the last books (render).
@@ -6815,6 +6989,10 @@ function SpineShelf.rowWidget(opts)
     -- right). The lead span absorbs half the row's leftover, floored at the
     -- end margin so books never reach the shelf's ends -- an overwide
     -- single book keeps the old left anchor and clips right as before.
+    -- Spine colors: the row's spines coloured by their place along it (or
+    -- given back their covers' colours). Before anything paints.
+    require("lib/bookshelf_spine_colors").apply(opts.plan.entries,
+        opts.row.first, opts.row.last, opts.spine_colors)
     local content_w = 0
     for i = opts.row.first, opts.row.last do
         local e = opts.plan.entries[i]
@@ -6942,11 +7120,10 @@ function SpineShelf.rowWidget(opts)
             -- name on its front and gets no badge; a box inside a group or a
             -- tagged section is one of its books, under its badge (issue
             -- 620: an author whose books were all boxed lost its name).
-            -- Except one laid flat: its name is its own badge on the shelf
-            -- edge, as a group's is (it has no front to print it on).
+            -- A series laid flat is no box: its books are a run, under a
+            -- badge as a group's (with the count, below).
             local own_box = e.series_box and e.item == e.book and not e.section_label
-            local own_flat = own_box and e.series_box.style == "flat"
-            if (own_flat or not own_box) and ((e.item and e.item.books) or e.section_label) then
+            if not own_box and ((e.item and e.item.books) or e.section_label) then
                 -- Every GROUP gets a badge, single-member ones included --
                 -- on a grouping chip each item is a section, and an
                 -- unbadged lone book reads as a stray (user report: the
@@ -6973,12 +7150,24 @@ function SpineShelf.rowWidget(opts)
                             label = AuthorName.formatted(label, "last_first")
                         end)
                     end
+                    -- A series laid flat (its books are this run): how many
+                    -- it holds, as a box's front would say, since a long one
+                    -- stands as several stacks and may run onto the next row.
+                    -- No suffix with the count switched off.
+                    local name, suffix
+                    if it._series_box and label and not e.section_label then
+                        suffix = require("lib/bookshelf_series_boxes").flatSuffix(it)
+                        if suffix then name, label = label, label .. suffix end
+                    end
                     badge_spans[#badge_spans + 1] = {
                         item  = e.item,
                         run   = e.run_idx,
                         x     = cursor,
                         w     = e.w,
                         label = label,
+                        -- Shortened, the name gives way and the count stays.
+                        name  = name,
+                        suffix = suffix,
                     }
                 end
             end
@@ -7002,15 +7191,6 @@ function SpineShelf.rowWidget(opts)
                 tile = SpineShelf._pinnedPieceTile(e, stand_h, opts)
             elseif e.shelf_module then
                 tile = SpineShelf._moduleTile(e, stand_h, opts, inset)
-            elseif e.series_box and e.series_box.style == "flat" then
-                -- A box set laid flat (Series boxes: Lay flat): its books
-                -- piled on its name band, drawn as a stack is.
-                tile = require("lib/bookshelf_flat_stack_widget"):new{
-                    entry = e, width = e.w, height = stand_h,
-                    callbacks = opts.callbacks,
-                    show_author = opts.show_author,
-                    plank = { b = b, inset = inset, face = fh, surf = surf },
-                }
             elseif e.series_box then
                 tile = require("lib/bookshelf_series_box_widget"):new{
                     entry = e, width = e.w, height = stand_h, inset = inset,
@@ -7078,6 +7258,7 @@ function SpineShelf.rowWidget(opts)
                     item           = e.book,
                     on_tap         = cbs.on_folder_tap,
                     on_hold        = cbs.on_folder_hold,
+                    note_key_cell  = cbs.note_key_cell,
                     reserve_shadow = false,
                 }
                 stack[#stack + 1] = VerticalSpan:new{ width = tail }
@@ -7166,8 +7347,13 @@ function SpineShelf.rowWidget(opts)
                         -- book faces out, and covers can be identical (a
                         -- MangaDex volume's chapters share its cover): there
                         -- the pill is the number.
-                        suppress_number_badges  = not opts.number_face_outs,
-                        in_series = opts.number_face_outs and true or nil,
+                        -- Unless the reader asked for it (Show series # >
+                        -- Show on books facing out, issue 653): then it
+                        -- follows the spine shelf switch and the series #
+                        -- choice, Within series folder included.
+                        suppress_number_badges  = not (opts.number_face_outs or opts.face_out_numbers),
+                        series_num_surface = opts.face_out_numbers and "spines" or nil,
+                        in_series = opts.number_face_outs and true or opts.in_series_view or nil,
                         -- The rest follow the "Show on spine shelves" switches
                         -- (issue 597). The "<n>p" pill is off until a reader
                         -- asks for it: a book's length is its width here.

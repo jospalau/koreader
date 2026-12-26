@@ -37,6 +37,8 @@ pcall(function() require("lib/bookshelf_start_guard").arm() end)
 pcall(function()
     if require("lib/bookshelf_start_guard").bytecodeOn() then
         require("lib/bookshelf_bytecode").install()
+        -- New copies wait for the shelf to be on screen (Bookshelf:init).
+        require("lib/bookshelf_bytecode").hold()
     end
 end)
 
@@ -52,6 +54,7 @@ end
 require("lib/bookshelf_storage_move").run()
 local BookshelfSettings = require("lib/bookshelf_settings_store")
 local UIManager       = require("ui/uimanager")
+pcall(function() require("lib/bookshelf_start_guard").watchQuit(UIManager) end)
 local logger          = require("logger")
 local _               = require("lib/bookshelf_i18n").gettext
 local T               = require("ffi/util").template
@@ -70,7 +73,7 @@ local Bookshelf = WidgetContainer:extend{
 -- action, which probes addToMainMenu and hosts these in this order.
 -- Display order, banded with separators (set on the last item of each band in
 -- addToMainMenu): actions (Open) | customise (Shelf size, Chips) | configure
--- (Hardcover, Settings) | meta (Updates, About). The reader's own look
+-- (Online tools, Settings) | meta (Updates, About). The reader's own look
 -- joined the customise band in 5.1: it is what a reader changes to make the
 -- shelf look like theirs, and it was buried two levels down under Settings. The detail-view editor and
 -- collection manager moved under Settings in 4.0, and the selection-mode
@@ -83,7 +86,7 @@ Bookshelf.MENU_ORDER = {
     "bookshelf_shelf_size",
     "bookshelf_shelf_tabs",
     "bookshelf_theme",
-    "bookshelf_hardcover",
+    "bookshelf_online",
     "bookshelf_settings",
     "bookshelf_updates",
     "bookshelf_about",
@@ -617,6 +620,14 @@ function Bookshelf:init()
         end
     end)
 
+    -- The compiled copies this start made (all of them, after an install or
+    -- an update) go to disk now, a few at a time so nothing waits for them.
+    afterFirstPaint(3, function()
+        pcall(function() require("lib/bookshelf_bytecode").release(function(fn)
+            UIManager:scheduleIn(0.1, fn)
+        end) end)
+    end)
+
     -- The start got through: well after the first paint, since the freeze
     -- in issue 621 came once the shelf was on screen (lib/bookshelf_start_guard).
     afterFirstPaint(20, function()
@@ -1013,28 +1024,25 @@ function Bookshelf:buildMenuItems(menu_items)
         end,
     }
 
-    -- Hardcover enrichment, promoted from Settings to the top level (below
-    -- Manage collections). Always there: Bookshelf can reach Hardcover
-    -- itself with an API key, so a reader with no sync plugin finds the
-    -- key here, and the menu's first line says whether it is connected.
-    -- The actions that need Hardcover grey themselves while it is not.
-    menu_items.bookshelf_hardcover = {
-        text                = MenuIcons.label(MenuIcons.HARDCOVER,
-                                  _("Hardcover enrichment")),
+    -- Online tools: everything that goes online, each only when chosen
+    -- (lib/bookshelf_online_menu): Hardcover (it was the top-level
+    -- "Hardcover enrichment"), MangaDex, the theme pack upload page, author
+    -- photos and the Search online sources.
+    menu_items.bookshelf_online = {
+        text                = MenuIcons.label(MenuIcons.ONLINE, _("Online tools")),
         sub_item_table_func = function()
             S._bw = _live_widget
-            return S:_hardcoverSubItems()
+            return require("lib/bookshelf_online_menu").items(S)
         end,
     }
 
-    -- MangaDex shelves: off until switched on here (lib/bookshelf_mangadex_ui).
     menu_items.bookshelf_settings = {
         text                = MenuIcons.label(MenuIcons.SETTINGS, _("Settings")),
         sub_item_table_func = function()
             S._bw = _live_widget
             return S:_settingsSubItems()
         end,
-        -- End the configure band (Hardcover, Settings) before Updates / About.
+        -- End the configure band (Online tools, Settings) before Updates / About.
         separator = true,
     }
 
@@ -1441,7 +1449,7 @@ function Bookshelf:onBookshelfGoHome()
             end
         end
         _live_widget._pending_restore_drill = nil
-        _live_widget._cursor = 1
+        if _live_widget._goToItem then _live_widget:_goToItem(1) else _live_widget._cursor = 1 end
         if _live_widget._syncPageFromCursor then
             _live_widget:_syncPageFromCursor()
         end
@@ -1982,15 +1990,20 @@ end
 -- True when the shelf is the full-screen layer on top: the topmost
 -- covers_fullscreen widget, not counting the file browser's own menu (its
 -- "Previous" item runs before the menu closes). False when the shelf is
--- buried under another home screen or a reader.
-function Bookshelf._shelfIsFront(fm, shelf)
+-- buried under another home screen or a reader. past_ours: look past a
+-- full-screen window of our own over it too (the full-screen modules), which
+-- closes with the shelf (lib/bookshelf_own_windows).
+function Bookshelf._shelfIsFront(fm, shelf, past_ours)
     local stack = UIManager._window_stack
     if not (stack and shelf) then return false end
     local menu_container = fm and fm.menu and fm.menu.menu_container
     for i = #stack, 1, -1 do
         local w = stack[i].widget
         if w == shelf then return true end
-        if w and w.covers_fullscreen and w ~= menu_container then return false end
+        if w and w.covers_fullscreen and w ~= menu_container
+                and not (past_ours and require("lib/bookshelf_own_windows").isOurs(w)) then
+            return false
+        end
     end
     return false
 end
@@ -2073,7 +2086,7 @@ function Bookshelf:onToggleBookshelf()
         self:_safeShow()
         return true
     end
-    if self:_isShowing() and Bookshelf._shelfIsFront(self.ui, _live_widget) then
+    if self:_isShowing() and Bookshelf._shelfIsFront(self.ui, _live_widget, true) then
         UIManager:close(_live_widget)
     elseif self:_isShowing() then
         -- On the stack but out of sight (under the file browser a book's close
@@ -2592,15 +2605,27 @@ function Bookshelf:onExit()
     -- And its databases written, checkpointed and closed.
     local mdx_store = package.loaded["lib/bookshelf_mangadex_store"]
     if mdx_store then pcall(mdx_store.close) end
+    -- The book facts and OPDS cache too: close() flushes the facts' pending
+    -- writes (flushSoon waits 3 s, and an exit inside that lost them) and
+    -- cuts each -wal to nothing, so the next start does not read it back.
+    for _i, m in ipairs({ "lib/bookshelf_book_facts_db", "lib/bookshelf_opds_db" }) do
+        local db = package.loaded[m]
+        if db then pcall(db.close) end
+    end
 end
 Bookshelf.onRestart = Bookshelf.onExit
 
--- Going to sleep, or powering off: the MangaDex databases are checkpointed
--- and closed, as on exit (a battery that dies asleep loses nothing committed).
--- Must NOT return true: other handlers still have to see the event.
+-- Going to sleep, or powering off: every database is checkpointed and
+-- closed, as on exit (a battery that dies asleep loses nothing committed).
+-- Each opens again on its next use. Must NOT return true: other handlers
+-- still have to see the event.
 function Bookshelf:onSuspend()
     local mdx_store = package.loaded["lib/bookshelf_mangadex_store"]
     if mdx_store then pcall(mdx_store.close) end
+    for _i, m in ipairs({ "lib/bookshelf_book_facts_db", "lib/bookshelf_opds_db" }) do
+        local db = package.loaded[m]
+        if db then pcall(db.close) end
+    end
 end
 Bookshelf.onPowerOff = Bookshelf.onSuspend
 Bookshelf.onReboot = Bookshelf.onSuspend
@@ -3003,7 +3028,17 @@ function Bookshelf:scanPageCounts(opts)
     -- Before it, a book whose pages turn (Progress.BOOK_ICONS).
 
     local function classify()
-        for _i, fp in ipairs(fps) do
+        -- Each book's facts read in blocks rather than one cold lookup a book
+        -- (a quarter of the database time; audit 2026-12-20), a block at a
+        -- time so a slice between breaths stays short on a large library.
+        local okF, Facts = pcall(require, "lib/bookshelf_book_facts_db")
+        local BLOCK = 500
+        for i, fp in ipairs(fps) do
+            if okF and Facts.prefetch and i % BLOCK == 1 then
+                local block = {}
+                for k = i, math.min(i + BLOCK - 1, #fps) do block[#block + 1] = fps[k] end
+                pcall(Facts.prefetch, block)
+            end
             maybeBreathe()
             local fn = Repo.pageCountFromFilename
                        and Repo.pageCountFromFilename(fp)
