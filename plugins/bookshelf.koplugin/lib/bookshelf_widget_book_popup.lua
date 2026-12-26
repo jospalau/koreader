@@ -2242,7 +2242,7 @@ function BookshelfWidget:_buildBookOrderTab(book, modal, avail_w, avail_h)
         local gap   = Space.px(12)
         local tw    = math.floor((content_w - 2 * inset - 3 * gap) / 4)
         local pad_v = Space.px(12)
-        local face  = Font:getFace("cfont", font_size)
+        local face  = BFont:getFace("cfont", font_size)
         local function tile(text, enabled, cb)
             local label = TextWidget:new{ text = text, face = face,
                 fgcolor = enabled and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_GRAY }
@@ -2791,7 +2791,7 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
             local seg, seg_focus = PopupKit.segmented{
                 items = items,
                 active = (info and info.status == "mbr") and "mbr" or BookList.getBookStatus(book.filepath),
-                face = Font:getFace("cfont", font_size), width = content_w - 2 * inset,
+                face = BFont:getFace("cfont", font_size), width = content_w - 2 * inset,
                 on_pick = function(key)
                     local was_queued = queueStatus(book.filepath) ~= nil
                     bw:_commitBookStatus(book, key)

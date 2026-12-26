@@ -419,7 +419,7 @@ function filemanagerutil.genResetSettingsButton(doc_settings_or_file, caller_cal
                         first_element_history = require("readhistory").hist[1].file
                     end
                     local data_to_purge = {
-                        doc_settings         = check_button_settings.checked,
+                        doc_settings         = check_button_settings.checked or check_button_mbr.checked,
                         custom_cover_file    = check_button_cover.checked and custom_cover_file,
                         custom_metadata_file = check_button_metadata.checked and custom_metadata_file,
                     }

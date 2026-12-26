@@ -198,7 +198,7 @@ end
 -- (lib/bookshelf_book_kv), when it opens; else this file, as before.
 -- [change]
 local function kv() return require("lib/bookshelf_book_kv") end
-local SUB_STORES = { pos = pos, loc = loc, od = od, mm = mm, hc = hc, opds = opds }
+local SUB_STORES = { pos = pos, loc = loc, od = od, mm = mm, hc = hc, opds = opds, kv = kv }
 local _route = {}       -- key -> a SUB_STORES name, or false (the main file)
 local function subStoreFor(key)
     if type(key) ~= "string" then return nil end
