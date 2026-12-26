@@ -40,6 +40,17 @@ local function closeMenuInstance(touchmenu_instance)
     end
 end
 
+--- Compact label for the auto-hide delay. Values step in tens of seconds, so
+--- exact minutes get the friendlier form and everything else stays in seconds.
+local function formatAutoHideDelay(seconds)
+    seconds = tonumber(seconds) or 0
+    if seconds <= 0 then return _("off") end
+    if seconds % 60 == 0 then
+        return (seconds / 60) .. " " .. _("min")
+    end
+    return seconds .. " s"
+end
+
 --- Save current overlay as a new preset — opens an input dialog.
 --- Extracted so the top-level Bookends menu and any future entry point
 --- can share the flow.
@@ -263,14 +274,50 @@ function Bookends:buildMainMenu()
 end
 
 --- Global Bookends settings (never saved with presets).
+-- One of the two bottom center gestures: its row names the action picked, and
+-- opens the list to pick from. get() and set() use "none" for Pass through.
+function Bookends:bottomCenterMenuItem(label, help_text, get, set, opts)
+    opts = opts or {}
+    local actions = {
+        { "none",    _("Pass through") },
+        { "toggle",  _("Toggle bookends"),       _("toggle bookends") },
+        { "cycle",   _("Cycle starred presets"), _("cycle presets") },
+        { "library", _("Open preset library"),   _("preset library") },
+    }
+    if opts.skim then
+        table.insert(actions, 2, { "skim", _("Skim document"), _("skim document") })
+    end
+    return {
+        text_func = function()
+            local current = get()
+            for _i, a in ipairs(actions) do
+                if a[1] == current and a[3] then return label .. " (" .. a[3] .. ")" end
+            end
+            return label
+        end,
+        help_text = help_text,
+        sub_item_table_func = function()
+            local items = {}
+            for _i, a in ipairs(actions) do
+                table.insert(items, {
+                    text = a[2],
+                    checked_func = function() return get() == a[1] end,
+                    callback = function() set(a[1]) end,
+                    radio = true,
+                })
+            end
+            return items
+        end,
+        separator = opts.separator,
+    }
+end
+
 function Bookends:buildBookendsSettingsMenu()
     return {
         {
             text = _("Enable bookends"),
             checked_func = function() return self.enabled end,
             callback = function()
-                local footer = self.ui.view.footer
-                footer:applyFooterMode(footer.mode_list.off)
                 if self.ui.view.topbar then
                     -- self.ui.view.topbar:onToggleShowTopBar()
                     self.ui.view.topbar.settings:saveSetting("show_top_bar", self.enabled)
@@ -282,9 +329,66 @@ function Bookends:buildBookendsSettingsMenu()
                     end
                 end
                 self.settings:saveSetting("stock_bar_disabled", true)
-                self.enabled = not self.enabled
-                self.settings:saveSetting("enabled", self.enabled)
-                self:markDirty()
+                -- Route through the event handler so re-enabling also clears
+                -- any transient auto-hidden state left from before.
+                self:onSetBookends(not self.enabled)
+            end,
+        },
+        {
+            text_func = function()
+                local seconds = tonumber(self.auto_hide_seconds) or 0
+                local label = _("Auto-hide overlay after inactivity")
+                return label .. " (" .. formatAutoHideDelay(seconds) .. ")"
+            end,
+            help_text = _("Hides the Bookends overlay after this many seconds without screen input. Choose what shows it again: a page turn, a tap, or only the visibility toggle gesture."),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                -- Stop the timer while the dialog is open. Restarting it from
+                -- the nudge callback used to start a countdown under the
+                -- dialog, and some devices froze when it fired mid-edit.
+                self:stopAutoHideTimer()
+                -- A slider over 0 to 5 minutes (maintainer): an hour's range
+                -- was a stepper, a slider across it too coarse to aim. A
+                -- longer delay saved before opens at the slider's end.
+                local MAX_S = 300
+                self:showNudgeDialog(
+                    _("Auto-hide overlay after inactivity"),
+                    math.min(tonumber(self.auto_hide_seconds) or 0, MAX_S),
+                    0, MAX_S, 0, " s",
+                    function(val)
+                        self.auto_hide_seconds = val
+                        self.settings:saveSetting("auto_hide_seconds", val)
+                    end,
+                    function()
+                        if (tonumber(self.auto_hide_seconds) or 0) > 0 then
+                            self:startAutoHideTimer()
+                        else
+                            self:stopAutoHideTimer()
+                        end
+                    end,
+                    -- 1 s beside the track (a second or two is a common
+                    -- choice, maintainer), 10 s outside it.
+                    1, 10, touchmenu_instance,
+                    -- 0 never hides: Default is called Never, and 0 reads
+                    -- Never.
+                    nil, _("Never"), nil, nil,
+                    {
+                        label = _("Hide after"),
+                        format = function(v)
+                            if v == 0 then return _("Never") end
+                            return v .. " s"
+                        end,
+                        no_default_tick = true,
+                        -- What shows it again, on the same panel: a page
+                        -- turn, a tap (taken, so it doesn't turn the page),
+                        -- or only the visibility toggle. Saved as it is
+                        -- picked; Cancel, the X and Back put it back.
+                        blocks = function(refresh)
+                            return self:autoHideRevealBlocks(refresh)
+                        end,
+                        on_revert = self:autoHideRevealRevert(),
+                    }
+                )
             end,
         },
         -- {
@@ -349,95 +453,22 @@ function Bookends:buildBookendsSettingsMenu()
                 end, Font.fontmap["ffont"])
             end,
         },
-        {
-            text_func = function()
-                local action = self.settings:readSetting("bottom_center_tap_action")
-                local label = _("Bottom center tap gesture")
-                if action == "toggle" then
-                    return label .. " (" .. _("toggle bookends") .. ")"
-                elseif action == "cycle" then
-                    return label .. " (" .. _("cycle presets") .. ")"
-                elseif action == "library" then
-                    return label .. " (" .. _("preset library") .. ")"
+        self:pageBackgroundMenuItem(),
+        self:bottomCenterMenuItem(_("Bottom center tap gesture"),
+            _("What a tap at the bottom center of the screen does."),
+            function() return self.settings:readSetting("bottom_center_tap_action") or "none" end,
+            function(action)
+                if action == "none" then
+                    self.settings:delSetting("bottom_center_tap_action")
+                else
+                    self.settings:saveSetting("bottom_center_tap_action", action)
                 end
-                return label
-            end,
-            help_text = _("Configure what happens when you tap the centre of the status bar area, and whether long-pressing a progress bar opens the skim dialog."),
-            sub_item_table_func = function()
-                local function setTapAction(val)
-                    if val == nil then
-                        self.settings:delSetting("bottom_center_tap_action")
-                    else
-                        self.settings:saveSetting("bottom_center_tap_action", val)
-                    end
-                end
-                return {
-                    {
-                        text = _("Pass through"),
-                        checked_func = function()
-                            return not self.settings:readSetting("bottom_center_tap_action")
-                        end,
-                        callback = function() setTapAction(nil) end,
-                        radio = true,
-                    },
-                    {
-                        text = _("Toggle bookends"),
-                        checked_func = function()
-                            return self.settings:readSetting("bottom_center_tap_action") == "toggle"
-                        end,
-                        callback = function()
-                            if self.settings:readSetting("bottom_center_tap_action") == "toggle" then
-                                setTapAction(nil)
-                            else
-                                setTapAction("toggle")
-                            end
-                        end,
-                        radio = true,
-                    },
-                    {
-                        text = _("Cycle starred presets"),
-                        checked_func = function()
-                            return self.settings:readSetting("bottom_center_tap_action") == "cycle"
-                        end,
-                        callback = function()
-                            if self.settings:readSetting("bottom_center_tap_action") == "cycle" then
-                                setTapAction(nil)
-                            else
-                                setTapAction("cycle")
-                            end
-                        end,
-                        radio = true,
-                    },
-                    {
-                        text = _("Open preset library"),
-                        checked_func = function()
-                            return self.settings:readSetting("bottom_center_tap_action") == "library"
-                        end,
-                        callback = function()
-                            if self.settings:readSetting("bottom_center_tap_action") == "library" then
-                                setTapAction(nil)
-                            else
-                                setTapAction("library")
-                            end
-                        end,
-                        radio = true,
-                        separator = true,
-                    },
-                    {
-                        text = _("Long-press progress bars to skim document"),
-                        checked_func = function()
-                            return self.skim_on_hold
-                        end,
-                        callback = function()
-                            self.skim_on_hold = not self.skim_on_hold
-                            self.settings:saveSetting("skim_on_hold", self.skim_on_hold)
-                        end,
-                        help_text = _("Opens the skim dialog when you long-press on a full-width progress bar. Replaces the stock status bar's long-press to skim feature."),
-                    },
-                }
-            end,
-            separator = true,
-        },
+            end),
+        self:bottomCenterMenuItem(_("Bottom center long-press gesture"),
+            _("What a long-press at the bottom center of the screen does, below the text or on a progress bar there. A corner with its own long-press gesture keeps it.\n\nThis is separate from the long-press setting of KOReader's own status bar."),
+            function() return self:getHoldAction() end,
+            function(action) self:setHoldAction(action) end,
+            { skim = true, separator = true }),
         {
             text = _("Include current page in pages-left tokens"),
             help_text = _("Affects %L (pages left in book) and %l (pages left in chapter). Off (default): 'n−1 → 0'. On: 'n → 1'."),
@@ -574,10 +605,10 @@ function Bookends:buildFormatPresetRulesMenu()
             text = ext .. " \xE2\x86\x92 " .. formatRuleTargetLabel(self, target), -- "->"
             keep_menu_open = true,
             callback = function(touchmenu_instance)
-                local ButtonDialogTitle = require("ui/widget/buttondialogtitle")
+                local ButtonDialog = require("ui/widget/buttondialog")
                 local UIManager = require("ui/uimanager")
                 local dlg
-                dlg = ButtonDialogTitle:new{
+                dlg = ButtonDialog:new(require("bookends_dialog_helpers").withClose{
                     title = ext,
                     buttons = {
                         {{ text = _("Change"), callback = function()
@@ -600,9 +631,8 @@ function Bookends:buildFormatPresetRulesMenu()
                                 touchmenu_instance:updateItems()
                             end
                         end }},
-                        {{ text = _("Cancel"), callback = function() UIManager:close(dlg) end }},
                     },
-                }
+                })
                 UIManager:show(dlg)
             end,
         })
@@ -633,6 +663,16 @@ function Bookends:buildPresetAdjustmentsMenu()
             closeMenuInstance(touchmenu_instance)
             local PresetManagerModal = require("menu/preset_manager_modal")
             PresetManagerModal.show(self)
+        end,
+    })
+
+    table.insert(items, {
+        text = _("Build on a phone or computer…"),
+        help_text = _("Shows an address and a QR code. Open it on a phone or computer on the same Wi-Fi to lay out a preset there with a live preview, then send it to this device."),
+        keep_menu_open = false,
+        callback = function(touchmenu_instance)
+            closeMenuInstance(touchmenu_instance)
+            require("bookends_builder_link").start(self)
         end,
         separator = true,
     })
@@ -682,6 +722,33 @@ function Bookends:buildPresetAdjustmentsMenu()
         keep_menu_open = true,
         callback = function(touchmenu_instance)
             self:showMarginAdjuster(touchmenu_instance)
+        end,
+    })
+
+    -- One-shot resize of every pixel value in the preset (margins, bar sizes
+    -- and offsets, nudges, inline bar widths), for a preset made on a screen of
+    -- another size that predates presets recording their scale. Each step
+    -- rescales the snapshot taken on open, never the previous step, so stepping
+    -- up and back down returns exactly to where it started.
+    table.insert(items, {
+        text = _("Scale spacing…"),
+        enabled_func = function() return self.enabled end,
+        keep_menu_open = true,
+        callback = function(touchmenu_instance)
+            local PresetScale = require("bookends_preset_scale")
+            local snapshot = self:buildPreset()
+            self:showNudgeDialog(_("Scale spacing"), 100, 50, 250, 100, "%",
+                function(val)
+                    -- loadPreset keeps references into the table it is given,
+                    -- so hand it a copy and keep the snapshot pristine.
+                    local p = val == 100 and require("util").tableDeepCopy(snapshot)
+                        or PresetScale.rescale(snapshot, val / 100)
+                    self:loadPreset(p)
+                    self:markDirty()
+                end,
+                function()
+                    pcall(self.autosaveActivePreset, self)
+                end, 5, 25, touchmenu_instance)
         end,
     })
 

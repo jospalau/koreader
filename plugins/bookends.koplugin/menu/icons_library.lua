@@ -309,17 +309,22 @@ function IconsLibrary._renderCell(item, dimen)
         VerticalSpan:new{ width = Size.span.vertical_default or 4 },
         label_w,
     }
-    return FrameContainer:new{
+    -- A tile that shows a picture stays a grey card, the glyph drawn on its
+    -- grey, though a tap only picks it (bookshelf STYLE.md, "Which look a
+    -- button takes").
+    return require("kit/popup_kit").cardify(FrameContainer:new{
         bordersize = Size.border.thin,
         radius = Size.radius.default,
         padding = 0,
         margin = 0,
         background = Blitbuffer.COLOR_WHITE,
+        -- Inside the border, so the card is the cell's size, not 2 px over.
         CenterContainer:new{
-            dimen = Geom:new{ w = dimen.w, h = dimen.h },
+            dimen = Geom:new{ w = dimen.w - 2 * Size.border.thin,
+                              h = dimen.h - 2 * Size.border.thin },
             stack,
         },
-    }
+    })
 end
 
 -- Brief notification with the canonical name + codepoint on long-tap.

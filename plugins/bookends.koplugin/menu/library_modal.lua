@@ -89,26 +89,41 @@ local FOCUS_BORDER = Device.screen:scaleBySize(2)
 -- build a matching reserved focus-border slot that _attachFocus toggles.
 LibraryModal.FOCUS_BORDER = FOCUS_BORDER
 
---- Attach a d-pad focus highlight to a focusable wrapper `ic`. FocusManager
---- dispatches Focus/Unfocus to whichever layout cell is current; we toggle a
---- border on `frame` (the FrameContainer the wrapper renders through) to BLACK
---- when focused and restore the original border on unfocus. FocusManager
---- issues the repaint after dispatching (focusmanager.lua), so we only mutate
---- fields here. `ic.focusable = true` marks it for FocusManager.
-function LibraryModal._attachFocus(ic, frame)
+--- Show the keys' focus on `ic`, a focusable wrapper, over `frame` (the
+--- FrameContainer it renders through). FocusManager repaints after sending
+--- Focus and Unfocus, so only fields are set here. `ic.focusable = true`
+--- marks it for FocusManager.
+--- `card`: one of the kit's cards. One black border, no second line round or
+--- inside it (maintainer): a grey card's shadow turned black and carried all
+--- the way round, a white one's own border made heavier; the shape stays the
+--- size it was. Anything else (a tab, a star) gets the kit's ring, inverted,
+--- so it shows on a black tab too.
+function LibraryModal._attachFocus(ic, frame, card)
     ic.focusable = true
-    local orig_border = frame.bordersize or 0
-    local orig_color = frame.color
-    function ic:onFocus()
-        frame.bordersize = FOCUS_BORDER
-        frame.color = Blitbuffer.COLOR_BLACK
-        return true
+    local paint = frame.paintTo
+    function frame:paintTo(bb, x, y)
+        local bg = self.background
+        -- A white card goes grey too: the preset in use has a heavy border.
+        if self._focus_ring and card == "white" and bg then
+            self.background = require("kit/popup_kit").STRIP_BG
+        end
+        paint(self, bb, x, y)
+        self.background = bg
+        if not self._focus_ring then return end
+        local Kit = require("kit/popup_kit")
+        local sz = self:getSize()
+        local w, h = self.width or sz.w, self.height or sz.h
+        if card == "grey" and Kit.focusCard(self, bb) then return end
+        if card then
+            bb:paintBorder(x, y, w, h, Kit.focusWidth(), Blitbuffer.COLOR_BLACK, Kit.RADIUS)
+        else
+            local t = Kit.focusWidth()
+            local i = math.ceil(t / 4)
+            Kit.invertRing(bb, x + i, y + i, w - 2 * i, h - 2 * i, t, math.max(0, (self.radius or 0) - i))
+        end
     end
-    function ic:onUnfocus()
-        frame.bordersize = orig_border
-        frame.color = orig_color
-        return true
-    end
+    function ic:onFocus() frame._focus_ring = true; return true end
+    function ic:onUnfocus() frame._focus_ring = false; return true end
 end
 
 --- Append one focus-row (a flat array of focusable widgets, left→right) to the
@@ -158,6 +173,16 @@ function LibraryModal:init()
                 },
             },
         },
+        -- Swipe to page (west = next, east = prev), as bookshelf's port of
+        -- this modal and bookends' own font picker do.
+        SwipeNextPage = {
+            GestureRange:new{ ges = "swipe", direction = "west",
+                range = Geom:new{ x = 0, y = 0, w = Device.screen:getWidth(), h = Device.screen:getHeight() } },
+        },
+        SwipePrevPage = {
+            GestureRange:new{ ges = "swipe", direction = "east",
+                range = Geom:new{ x = 0, y = 0, w = Device.screen:getWidth(), h = Device.screen:getHeight() } },
+        },
     }
     -- Physical Back closes the modal (issue #61 — non-touch users were trapped
     -- with no dismiss path). Guard on hasKeys (not hasDPad) so ANY device with
@@ -168,6 +193,9 @@ function LibraryModal:init()
     -- self.key_events during _init; we only add Close here.
     if Device:hasKeys() then
         self.key_events.Close = { { Device.input.group.Back } }
+        -- The page buttons turn the list's pages, as a side swipe does.
+        self.key_events.NextPage = { { Device.input.group.PgFwd } }
+        self.key_events.PrevPage = { { Device.input.group.PgBack } }
     end
     -- Build the modal frame on init; populated lazily via :refresh()
     self:_buildFrame()
@@ -210,7 +238,38 @@ function LibraryModal:onCloseWidget()
     if input and input:isKeyboardVisible() then
         input:onCloseKeyboard()
     end
-    UIManager:setDirty("all", "ui")
+    -- Bounded to where the modal was: the windows underneath are repainted
+    -- there, and nowhere else needs it (bookshelf STYLE.md, Refresh).
+    local r = self._shown_rect
+    UIManager:setDirty("all", "ui", r and Geom:new{ x = r.x, y = r.y, w = r.w, h = r.h } or nil)
+end
+
+-- _dirty(): repaint the modal and refresh only its own box. Naming the window
+-- limits what is painted, not what is refreshed: with no region a "ui"
+-- refresh covers the whole screen. Ported from bookshelf's LibraryModal.
+function LibraryModal:_dirty()
+    UIManager:setDirty(self, function()
+        local r = self._shown_rect
+        return "ui", r and Geom:new{ x = r.x, y = r.y, w = r.w, h = r.h } or nil
+    end)
+end
+
+-- _recordShownRect(): where the frame sits now, centred as the
+-- CenterContainer centres it. frame.dimen will not do: FrameContainer sizes it
+-- once at its first paint and only moves it after. When the size changed, the
+-- part of the old box the new one leaves uncovered is repainted from the
+-- windows underneath, and frame.dimen is dropped so taps outside are judged
+-- by the new size. From bookshelf's LibraryModal:_repaintIfResized.
+function LibraryModal:_recordShownRect()
+    local old = self._shown_rect
+    local size = self.frame:getSize()
+    local Screen = Device.screen
+    self._shown_rect = { x = math.floor((Screen:getWidth() - size.w) / 2),
+                         y = math.floor((Screen:getHeight() - size.h) / 2),
+                         w = size.w, h = size.h }
+    if not old or (size.w == old.w and size.h == old.h) then return end
+    self.frame.dimen = nil
+    UIManager:setDirty("all", "ui", Geom:new{ x = old.x, y = old.y, w = old.w, h = old.h })
 end
 
 function LibraryModal:onClose()
@@ -230,8 +289,23 @@ function LibraryModal:_dismissKeyboard()
         -- which is the visible "focus border" the user is asking for.
         -- Setting input.focused = false alone wouldn't update the colour.
         input:unfocus()
-        UIManager:setDirty(self, "ui")
+        self:_dirtyInput()
     end
+end
+
+-- _dirtyInput(): refresh only the search field (its border goes black or
+-- grey as it takes or loses the keyboard). The keyboard flashes its own box
+-- as it opens and closes; a refresh of the whole modal at the same moment
+-- overlapped it, and UIManager merged the two into one flash over the modal
+-- and the keyboard together (maintainer, PW5).
+function LibraryModal:_dirtyInput()
+    local input = self._search_input
+    UIManager:setDirty(self, function()
+        local d = input and input.dimen
+        if d and d.x then return "ui", Geom:new{ x = d.x, y = d.y, w = d.w, h = d.h } end
+        local r = self._shown_rect
+        return "ui", r and Geom:new{ x = r.x, y = r.y, w = r.w, h = r.h } or nil
+    end)
 end
 
 function LibraryModal:onTapDismissKeyboard(_arg, ges)
@@ -297,6 +371,27 @@ function LibraryModal:_buildFrame()
     self:refresh()
 end
 
+-- _splitActions() -> close, help, footer
+-- bookshelf STYLE.md: "Close alone is not a footer: it is the X at the right
+-- of the title", and a footer "holds only the way out". So the footer action
+-- keyed "close" or "done" (the way out of a picker that applies as you go)
+-- becomes the title's X, "help" (a screen action, not a way out) an info icon
+-- beside it, and only the rest stay in the footer.
+local TITLE_CLOSE_KEYS = { close = true, done = true }
+function LibraryModal:_splitActions()
+    local close_a, help_a, rest = nil, nil, {}
+    for _i, a in ipairs(self.config.footer_actions or {}) do
+        if not close_a and TITLE_CLOSE_KEYS[a.key] then
+            close_a = a
+        elseif not help_a and a.key == "help" then
+            help_a = a
+        else
+            rest[#rest + 1] = a
+        end
+    end
+    return close_a, help_a, rest
+end
+
 function LibraryModal:_renderTitleBar(content_width, modal_w)
     local Font = require("ui/font")
     local HorizontalGroup = require("ui/widget/horizontalgroup")
@@ -327,14 +422,34 @@ function LibraryModal:_renderTitleBar(content_width, modal_w)
         right_widget = HorizontalSpan:new{ width = 0 }
     end
 
+    -- The X (and Help) at the right end, after any tabs.
+    local close_a, help_a = self:_splitActions()
+    local icons = HorizontalGroup:new{ align = "center" }
+    local icon_sz = title_w:getSize().h
+    local IconButton = require("ui/widget/iconbutton")
+    if help_a then
+        table.insert(icons, HorizontalSpan:new{ width = bar_pad })
+        local help_btn = IconButton:new{ icon = "info", width = icon_sz, height = icon_sz,
+            callback = function() help_a.on_tap() end, show_parent = self }
+        table.insert(icons, help_btn)
+        -- The keys reach it; the X beside it is their Back.
+        self:_pushFocusRow({ help_btn })
+    end
+    if close_a then
+        table.insert(icons, HorizontalSpan:new{ width = bar_pad })
+        table.insert(icons, IconButton:new{ icon = "close", width = icon_sz, height = icon_sz,
+            callback = function() close_a.on_tap() end, show_parent = self })
+    end
+
     -- Title left, tab segments right, with the gap absorbed by a flexible spacer.
     local row = HorizontalGroup:new{
         align = "center",
         LeftContainer:new{
-            dimen = Geom:new{ w = content_width - right_widget:getSize().w, h = title_bar_h },
+            dimen = Geom:new{ w = content_width - right_widget:getSize().w - icons:getSize().w, h = title_bar_h },
             title_w,
         },
         right_widget,
+        icons,
     }
 
     -- Separator runs the full frame width (modal_w) so it spans edge-to-edge,
@@ -468,7 +583,7 @@ function LibraryModal:_renderSearchInput(content_width)
     -- Input + button borders. Use Size.border.default (thicker than thin)
     -- so the focused-black border reads as a strong outline rather than a
     -- hairline that could pass for unfocused-gray on glance.
-    local input_border = Size.border.default
+    local input_border = require("kit/popup_kit").BORDER
     local input_padding = Size.padding.default
     local input_overhead = 2 * (input_border + input_padding)
 
@@ -487,11 +602,11 @@ function LibraryModal:_renderSearchInput(content_width)
         }
         return tw, tw:getSize().w + 2 * btn_pad_h + 2 * input_border
     end
-    local search_label, search_btn_w = measureLabel(_("Search"))
+    local _search_tw, search_btn_w = measureLabel(_("Search"))
     -- ✕ (U+2715 MULTIPLICATION X) reads as a deliberate close/clear glyph,
     -- where × (U+00D7 MULTIPLICATION SIGN) reads as math typography.
     -- Bold weight balances the visual mass against the longer Search label.
-    local clear_label, clear_btn_w = measureLabel("\xE2\x9C\x95", { bold = true })
+    local _clear_tw, clear_btn_w = measureLabel("\xE2\x9C\x95")
     local input_w = content_width - search_btn_w - clear_btn_w - 2 * gap - input_overhead
 
     -- Persist the InputText across refreshes so the keyboard's reference to
@@ -530,14 +645,26 @@ function LibraryModal:_renderSearchInput(content_width)
             if not this.focused or this._frame_textwidget.color ~= Blitbuffer.COLOR_BLACK then
                 this:focus()
             end
-            UIManager:setDirty(self, "ui")
+            self:_dirtyInput()
             return r
         end
-        -- Slightly rounded corners on the input border distinguish the
-        -- search row from the segmented (square) chip strip below. The
-        -- inner FrameContainer is what InputText renders the border
-        -- through (inputtext.lua:569), so set radius there before paint.
-        input._frame_textwidget.radius = Size.radius.default
+        -- The kit's corner on the field (the inner FrameContainer is what
+        -- InputText draws its border through, inputtext.lua:569), and white:
+        -- it sits on the grey strip.
+        -- InputText builds a new frame on every keystroke (initTextBox), so
+        -- set them again after each: once only, typing left the field square
+        -- with the grey strip round a white text box (maintainer, PW5).
+        local function styleField(this)
+            this._frame_textwidget.radius = require("kit/popup_kit").RADIUS
+            this._frame_textwidget.background = Blitbuffer.COLOR_WHITE
+        end
+        local orig_initTextBox = input.initTextBox
+        input.initTextBox = function(this, ...)
+            local r = orig_initTextBox(this, ...)
+            styleField(this)
+            return r
+        end
+        styleField(input)
     else
         local desired = self.search_query or ""
         if self._search_input:getText() ~= desired then
@@ -550,37 +677,18 @@ function LibraryModal:_renderSearchInput(content_width)
     -- content size, so we shrink the inner CenterContainer.dimen.h by that
     -- amount to keep the button's outer rendered height == row_h.
     local row_h = self._search_input:getSize().h
-    local function chipButton(tw, btn_w, on_tap)
-        local inner_h = row_h - 2 * input_border
-        local fc = FrameContainer:new{
-            bordersize = input_border,    -- match input border for visual unity
-            padding = 0,
-            padding_left = btn_pad_h, padding_right = btn_pad_h,
-            padding_top = 0, padding_bottom = 0,
-            margin = 0,
-            -- Slightly rounded corners — same radius as the InputText so
-            -- the search row reads as a unit, distinct from the square
-            -- (segmented) chip strip below.
-            radius = Size.radius.default,
-            background = Blitbuffer.COLOR_WHITE,
-            CenterContainer:new{
-                dimen = Geom:new{ w = btn_w - 2 * btn_pad_h - 2 * input_border, h = inner_h },
-                tw,
-            },
-        }
-        local ic = InputContainer:new{ dimen = Geom:new{ w = btn_w, h = row_h }, fc }
-        ic.ges_events = { TapSelect = { GestureRange:new{ ges = "tap", range = ic.dimen } } }
-        ic.onTapSelect = function() on_tap(); return true end
-        LibraryModal._attachFocus(ic, fc)
-        return ic
+    local Kit = require("kit/popup_kit")
+    local function chipButton(label, _w, on_tap)
+        return Kit.button{ text = label, face = btn_face, height = row_h,
+            pad_h = btn_pad_h, on_tap = on_tap }
     end
 
-    local search_btn = chipButton(search_label, search_btn_w, function()
+    local search_btn = chipButton(_("Search"), search_btn_w, function()
         local q = self._search_input and self._search_input:getText() or ""
         self:_dismissKeyboard()
         self:_onSearchSubmit(q)
     end)
-    local clear_btn = chipButton(clear_label, clear_btn_w, function()
+    local clear_btn = chipButton("\xE2\x9C\x95", clear_btn_w, function()
         self:_dismissKeyboard()
         if self._search_input then self._search_input:setText("") end
         self:_onSearchSubmit("")
@@ -614,126 +722,140 @@ end
 
 function LibraryModal:_renderChipStrip(content_width)
     local Font = require("ui/font")
-    local GestureRange = require("ui/gesturerange")
     local HorizontalGroup = require("ui/widget/horizontalgroup")
     local TextWidget = require("ui/widget/textwidget")
+    local Kit = require("kit/popup_kit")
     local Screen = Device.screen
 
     if not self.config.chip_strip then return nil end
     local chips = self.config.chip_strip(self.active_tab)
     if not chips or #chips == 0 then return nil end
 
-    local pad_h = Screen:scaleBySize(10)
-    local pad_v = Screen:scaleBySize(4)
-    -- Zero gap so chips butt together into a segmented-control strip.
-    local chip_gap = 0
-    local row_gap = MARGIN
-
-    local function buildChip(chip)
-        -- Honor chip.is_active from the config callback when present (lets
-        -- the domain show NO chip as selected — e.g. cold gallery state
-        -- where neither Latest nor Popular has been engaged yet). Fall back
-        -- to widget-tracked active_chip when the callback omits the flag.
-        local is_active
-        if chip.is_active ~= nil then
-            is_active = chip.is_active
-        else
-            is_active = chip.key == self.active_chip
-        end
-        local fg = is_active and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
-        local bg = is_active and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
-        local tw = TextWidget:new{
-            text = chip.label, face = Font:getFace("cfont", 13), bold = is_active, fgcolor = fg,
-        }
-        -- Border thickness stays constant across active/inactive so the chip
-        -- widths don't shift when selection changes (avoids the "jiggle" of
-        -- adjacent chips contracting/expanding by ~3px on tap). Active chip
-        -- uses black border colour which merges into its black fill, so the
-        -- border is invisible there but still occupies the same space.
-        local fc = FrameContainer:new{
-            bordersize = Size.border.thin,
-            color = Blitbuffer.COLOR_BLACK,
-            padding = 0,
-            padding_left = pad_h, padding_right = pad_h,
-            padding_top = pad_v, padding_bottom = pad_v,
-            -- Square corners: with chip_gap=0 the chips share a vertical edge,
-            -- so we square them off to read as one continuous segmented control.
-            -- Rounded outer corners would require per-corner radius which the
-            -- FrameContainer doesn't support.
-            margin = 0, background = bg, radius = 0,
-            tw,
-        }
-        local ic = InputContainer:new{ dimen = Geom:new{ w = fc:getSize().w, h = fc:getSize().h }, fc }
-        ic.ges_events = { TapSelect = { GestureRange:new{ ges = "tap", range = ic.dimen } } }
-        ic.onTapSelect = function() self:_onChipTap(chip.key); return true end
-        LibraryModal._attachFocus(ic, fc)
-        return ic
+    -- chip.is_active from the config callback wins when present (lets the
+    -- domain show NO chip as selected, e.g. the cold gallery state);
+    -- otherwise the widget-tracked active_chip.
+    local items, active = {}, nil
+    for _i, chip in ipairs(chips) do
+        items[#items + 1] = { key = chip.key, label = chip.label }
+        local on
+        if chip.is_active ~= nil then on = chip.is_active else on = chip.key == self.active_chip end
+        if on then active = chip.key end
     end
+    -- The kit's segmented control (bookshelf STYLE.md, Controls): rounded,
+    -- the active cell black, wrapped to at most two rows joined as one.
+    local strip, strip_rows = Kit.segmentedWrap{
+        items = items, active = active, face = Font:getFace("cfont", 14),
+        pad_h = Screen:scaleBySize(12), pad_v = Screen:scaleBySize(6),
+        max_w = content_width, max_rows = 2,
+        on_pick = function(key) self:_onChipTap(key) end,
+        -- Past two rows (a narrow screen) the last cell is More, a list; the
+        -- chip picked from it then takes the last place shown.
+        more_label = _("More\xE2\x80\xA6"),
+        on_more = function(hidden) self:_showMoreChips(hidden) end,
+    }
+    for _i, r in ipairs(strip_rows or {}) do self._strip_focus[#self._strip_focus + 1] = r end
 
-    local rows = {}
-    local focus_rows_local = {}
-    local current_row = HorizontalGroup:new{ align = "center" }
-    local current_focus = {}
-    local current_w = 0
-    for i, chip in ipairs(chips) do
-        local cw = buildChip(chip)
-        local cw_w = cw:getSize().w
-        local needed = (i == 1) and cw_w or (current_w + chip_gap + cw_w)
-        if needed > content_width and #current_row > 0 then
-            table.insert(rows, current_row)
-            table.insert(focus_rows_local, current_focus)
-            current_row = HorizontalGroup:new{ align = "center", cw }
-            current_focus = { cw }
-            current_w = cw_w
-        else
-            if i > 1 and current_w > 0 then
-                table.insert(current_row, HorizontalSpan:new{ width = chip_gap })
-                current_w = current_w + chip_gap
-            end
-            table.insert(current_row, cw)
-            current_focus[#current_focus + 1] = cw
-            current_w = current_w + cw_w
-        end
-        if #rows >= 2 then break end
-    end
-    table.insert(rows, current_row)
-    table.insert(focus_rows_local, current_focus)
-    for _r = 1, #focus_rows_local do self:_pushFocusRow(focus_rows_local[_r]) end
-
-    -- Optional inline status text rendered alongside the chips on the first
-    -- row, in the empty space to their right. The domain returns a string
-    -- (or nil) via `chip_strip_status` — used for transient feedback like
-    -- "Loading gallery…" so the message reads as part of the modal chrome
-    -- rather than a separate KOReader popup. Matches the slot the legacy
-    -- bespoke chrome used for the approval-queue count.
+    -- Optional status text beside the chips (config.chip_strip_status), for
+    -- transient feedback like "Loading gallery…", so it reads as part of the
+    -- modal rather than a separate popup. Its grey is the kit's
+    -- one text grey, Kit.DIM.
     local status_text = self.config.chip_strip_status
         and self.config.chip_strip_status(self.active_tab) or nil
-    if status_text and #status_text > 0 and rows[1] then
-        local row1 = rows[1]
-        local row1_w = 0
-        for _i, child in ipairs(row1) do
-            local sz = child.getSize and child:getSize() or { w = 0 }
-            row1_w = row1_w + (sz.w or 0)
-        end
+    if status_text and #status_text > 0 then
         local status_gap = Screen:scaleBySize(12)
-        local status_max = content_width - row1_w - status_gap
+        local status_max = content_width - strip:getSize().w - status_gap
         if status_max > 0 then
-            table.insert(row1, HorizontalSpan:new{ width = status_gap })
-            table.insert(row1, TextWidget:new{
-                text = status_text,
-                face = Font:getFace("cfont", 13),
-                max_width = status_max,
-                fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-            })
+            strip = HorizontalGroup:new{ align = "center", strip,
+                HorizontalSpan:new{ width = status_gap },
+                TextWidget:new{ text = status_text, face = Font:getFace("cfont", 13),
+                    max_width = status_max, fgcolor = Kit.DIM } }
         end
     end
+    return strip
+end
 
-    local vg = VerticalGroup:new{ align = "left" }
-    for i, row in ipairs(rows) do
-        if i > 1 then table.insert(vg, VerticalSpan:new{ width = row_gap }) end
-        table.insert(vg, row)
+-- _renderHeaderButtons() -> the screen's own actions, or nil.
+-- config.header_actions(active_tab) -> { { text, icon, on_tap, enabled_when } }
+-- (bookshelf STYLE.md: Kit.headerButton, label then icon, greyed when they
+-- can't act), at the right end of the strip. Not in the footer, which holds
+-- only the way out.
+function LibraryModal:_renderHeaderButtons()
+    local header = self.config.header_actions and self.config.header_actions(self.active_tab)
+    if not header or #header == 0 then return nil end
+    local Kit = require("kit/popup_kit")
+    local btns = {}
+    for _i, a in ipairs(header) do
+        local enabled = true
+        if a.enabled_when then enabled = a.enabled_when() end
+        btns[#btns + 1] = Kit.headerButton{ text = a.text, icon = a.icon, font_size = 16,
+            enabled = enabled, on_tap = function()
+                if not enabled then return end
+                self:_dismissKeyboard()
+                a.on_tap()
+            end }
     end
-    return vg
+    return btns
+end
+
+-- _renderStrip(cw) -> bookshelf's grey strip under the title (STYLE.md,
+-- Strips): edge to edge, the search box on top, the chips at the left inset,
+-- the header buttons at the right end (stacked under the chips when they
+-- don't fit), and a hairline shadow under it. Pushes the keys' rows in
+-- screen order: the search row, the chips' rows, then the buttons (on the
+-- chips' first row when they share a line).
+function LibraryModal:_renderStrip(cw)
+    local Kit = require("kit/popup_kit")
+    self._strip_focus = {}
+    local search = not self.config.no_search and self:_renderSearchInput(cw) or nil
+    local chips = self:_renderChipStrip(cw)
+    local buttons = self:_renderHeaderButtons()
+    if buttons then
+        local bw = 0
+        for i, b in ipairs(buttons) do bw = bw + b:getSize().w + (i > 1 and Device.screen:scaleBySize(10) or 0) end
+        local side_by_side = chips and chips:getSize().w + Device.screen:scaleBySize(10) + bw <= cw
+        local keys = {}
+        for _i, b in ipairs(buttons) do if b.enabled ~= false then keys[#keys + 1] = b end end
+        if side_by_side and self._strip_focus[1] then
+            for _i, b in ipairs(keys) do table.insert(self._strip_focus[1], b) end
+        elseif #keys > 0 then
+            self._strip_focus[#self._strip_focus + 1] = keys
+        end
+    end
+    for _i, r in ipairs(self._strip_focus) do self:_pushFocusRow(r) end
+    -- A modal with header buttons on some tabs only (Manage... on My
+    -- presets, none on Gallery) keeps the chips' row at the buttons' height
+    -- on every tab: the taller button made the strip, and so the whole
+    -- window, change height on a tab switch, and on e-ink the jump shows
+    -- (maintainer, PW5).
+    if chips and self.config.header_actions then
+        local LeftContainer = require("ui/widget/container/leftcontainer")
+        local probe = Kit.headerButton{ text = "Hg", font_size = 16 }
+        local h = math.max(chips:getSize().h, probe:getSize().h)
+        if chips:getSize().h < h then
+            chips = LeftContainer:new{
+                dimen = Geom:new{ w = chips:getSize().w, h = h }, chips }
+        end
+    end
+    return Kit.headerRow{ width = self.modal_w, inset = MARGIN,
+        top = search, left = chips, buttons = buttons,
+        pad_top = MARGIN, pad_bottom = MARGIN }
+end
+
+-- _showMoreChips(hidden): the chips past the strip's two rows, as a list
+-- sized to its labels.
+function LibraryModal:_showMoreChips(hidden)
+    local ButtonDialog = require("ui/widget/buttondialog")
+    local d
+    local buttons = {}
+    for _i, it in ipairs(hidden) do
+        local key = it.key
+        buttons[#buttons + 1] = { { text = it.label, callback = function()
+            UIManager:close(d)
+            self:_onChipTap(key)
+        end } }
+    end
+    d = ButtonDialog:new{ buttons = buttons, shrink_unneeded_width = true }
+    UIManager:show(d)
 end
 
 function LibraryModal:_onChipTap(chip_key)
@@ -835,7 +957,9 @@ function LibraryModal:_renderGridArea(content_width, area_height)
     end
     local rows = math.ceil(cells_per_page / cols)
     -- Cell height divides the area after subtracting inter-row MARGIN gaps.
-    local cell_w = math.floor(content_width / cols)
+    -- Columns are MARGIN apart, as rows are: cards side by side with no gap
+    -- ran their shadows into each other (maintainer, PW5).
+    local cell_w = math.floor((content_width - (cols - 1) * MARGIN) / cols)
     local cell_h = math.floor((area_height - (rows - 1) * MARGIN) / rows)
 
     local start_idx = (self.page - 1) * cells_per_page + 1
@@ -880,9 +1004,12 @@ function LibraryModal:_renderGridArea(content_width, area_height)
                         return true
                     end
                 end
-                LibraryModal._attachFocus(ic, ic[1])
+                LibraryModal._attachFocus(ic, ic[1], "grey")
                 cell_widget = ic
                 focus_row[#focus_row + 1] = ic
+            end
+            if in_row > 0 then
+                table.insert(hg, require("ui/widget/horizontalspan"):new{ width = MARGIN })
             end
             table.insert(hg, cell_widget)
             in_row = in_row + 1
@@ -926,6 +1053,7 @@ function LibraryModal:_renderPagination(content_width)
         per_page = per_page()
     end
     local total_pages = math.max(1, math.ceil(total / per_page))
+    self._total_pages = total_pages
 
     local chev_size = Screen:scaleBySize(32)
 
@@ -945,9 +1073,10 @@ function LibraryModal:_renderPagination(content_width)
 
     local first_btn = chev("chevron.first", self.page > 1,          function() self.page = 1;              self:refresh() end)
     local prev_btn  = chev("chevron.left",  self.page > 1,          function() self.page = self.page - 1;  self:refresh() end)
-    local page_btn  = Button:new{
+    -- A label, not a button that does nothing (bookshelf STYLE.md).
+    local page_btn  = require("ui/widget/textwidget"):new{
         text = T(_("Page %1 of %2"), self.page, total_pages),
-        text_font_size = 15, bordersize = 0, callback = function() end, show_parent = self,
+        face = require("ui/font"):getFace("cfont", 15), bold = true,
     }
     local next_btn  = chev("chevron.right", self.page < total_pages, function() self.page = self.page + 1; self:refresh() end)
     local last_btn  = chev("chevron.last",  self.page < total_pages, function() self.page = total_pages;   self:refresh() end)
@@ -960,92 +1089,64 @@ function LibraryModal:_renderPagination(content_width)
         self:_pushFocusRow({ first_btn, prev_btn, next_btn, last_btn })
     end
 
-    local function divider()
-        -- Fresh widget per slot; sharing one across paint positions corrupts
-        -- KOReader's geometry calculations. Line spans the full content_width
-        -- so its endpoints align with the card rows above and below.
-        return LineWidget:new{
-            background = Blitbuffer.COLOR_DARK_GRAY,
-            dimen = Geom:new{ w = content_width, h = Size.line.thin },
-        }
-    end
-
-    -- Single-page lists (incl. empty / cold-gallery / single-page-fits-all)
-    -- hide the chevrons + top divider but keep the BOTTOM divider so the
-    -- footer (Close/Manage/Install) still has a separator line above it.
-    -- Reserve equivalent total height so the modal stays the same size.
+    -- No rules around the pager: lines belong to the frame (the title's, the
+    -- footer's), and space separates the rest (bookshelf STYLE.md). A single
+    -- page keeps the pager's height so the modal does not change size.
     if total_pages <= 1 then
-        local nav_h = page_nav:getSize().h
-        return VerticalGroup:new{
-            align = "left",
-            VerticalSpan:new{ width = Size.line.thin + MARGIN + nav_h + MARGIN },
-            divider(),
-        }
+        return VerticalSpan:new{ width = page_nav:getSize().h }
     end
-
-    -- Pagination: divider above + MARGIN breathing room + chevron row + MARGIN
-    -- + divider below. The lower divider visually separates the pagination
-    -- from the footer action buttons.
-    return VerticalGroup:new{
-        align = "left",
-        divider(),
-        VerticalSpan:new{ width = MARGIN },
-        CenterContainer:new{
-            dimen = Geom:new{ w = content_width, h = page_nav:getSize().h },
-            page_nav,
-        },
-        VerticalSpan:new{ width = MARGIN },
-        divider(),
+    return CenterContainer:new{
+        dimen = Geom:new{ w = content_width, h = page_nav:getSize().h },
+        page_nav,
     }
 end
 
 function LibraryModal:_renderFooter(content_width)
-    local Button = require("ui/widget/button")
-    local Font = require("ui/font")
-    local HorizontalGroup = require("ui/widget/horizontalgroup")
-    local LineWidget = require("ui/widget/linewidget")
-
-    local actions = self.config.footer_actions or {}
+    local _close, _help, actions = self:_splitActions()
     if #actions == 0 then return nil end
-
-    -- Width must be passed at construction; Button bakes it into inner
-    -- containers in :init, so post-assigning self.width has no effect.
-    local btn_width = #actions > 1 and math.floor(content_width / #actions) or content_width
-
-    local btns = {}
+    -- The kit's footer (bookshelf STYLE.md, Lines and edges): edge to edge
+    -- under its own full-width line, the UI font at 20 bold with the kit's
+    -- padding, full-height separators, and the end buttons' corners rounded
+    -- as the frame's. A stock Button with square corners painted its white
+    -- over the frame's rounded bottom corners, and its padding was thinner.
+    local items = {}
     for _i, action in ipairs(actions) do
         local enabled = true
         if action.enabled_when then enabled = action.enabled_when() end
         -- Dynamic label needed for Apply/Install switching in preset modal;
         -- label_func() takes precedence over the static label fallback.
-        local btn_text = action.label_func and action.label_func() or action.label
-        table.insert(btns, Button:new{
-            text = btn_text,
-            face = Font:getFace("cfont", 16),
-            bold = action.primary == true,
-            bordersize = 0,
-            radius = 0,
-            width = btn_width,
-            callback = function() if enabled then action.on_tap() end end,
+        items[#items + 1] = {
+            text = action.label_func and action.label_func() or action.label,
             enabled = enabled,
-        })
+            callback = action.on_tap,
+        }
     end
-
+    local row, btns = require("kit/popup_kit").footerRow(items, content_width,
+        { radius = self.frame.radius, show_parent = self })
     self:_pushFocusRow(btns)
-    if #btns == 1 then return btns[1] end
-
-    local hg = HorizontalGroup:new{ align = "center" }
-    for i, btn in ipairs(btns) do
-        if i > 1 then
-            table.insert(hg, LineWidget:new{
-                background = Blitbuffer.COLOR_DARK_GRAY,
-                dimen = Geom:new{ w = Size.line.thin, h = Device.screen:scaleBySize(28) },
-            })
-        end
-        table.insert(hg, btn)
-    end
-    return hg
+    return row
 end
+
+-- A swipe at either end is a no-op; true consumes it either way, so it does
+-- not fall through to the reader behind and turn its page.
+function LibraryModal:onSwipeNextPage()
+    if self.page < (self._total_pages or 1) then
+        self.page = self.page + 1
+        self:refresh()
+    end
+    return true
+end
+
+function LibraryModal:onSwipePrevPage()
+    if self.page > 1 then
+        self.page = self.page - 1
+        self:refresh()
+    end
+    return true
+end
+
+function LibraryModal:onNextPage() return self:onSwipeNextPage() end
+function LibraryModal:onPrevPage() return self:onSwipePrevPage() end
 
 function LibraryModal:refresh()
     local Screen = Device.screen
@@ -1060,8 +1161,7 @@ function LibraryModal:refresh()
     local cw = self.content_w
     -- modal_w is passed so _renderTitleBar can draw an edge-to-edge separator.
     local title = self:_renderTitleBar(cw, self.modal_w)
-    local search = self:_renderSearchInput(cw)
-    local chips = self:_renderChipStrip(cw)
+    local strip = self:_renderStrip(cw)
 
     -- Sized to fit content rather than a screen fraction, so the dialog isn't
     -- bigger than necessary. Uses the row renderer's intrinsic card height
@@ -1076,7 +1176,8 @@ function LibraryModal:refresh()
     -- landscape so the modal doesn't dominate the shorter dimension. Same
     -- shave applies to list-mode if its config returned the same value in
     -- both orientations (no-op when the caller already varies by orientation).
-    rows_per_page = rows_per_page or 5
+    -- grid_area_rows: for a grid that needs a taller or shorter area.
+    rows_per_page = rows_per_page or self.config.grid_area_rows or 5
     local landscape = Screen:getWidth() > Screen:getHeight()
     if landscape and self.config.cell_renderer then
         rows_per_page = math.max(2, rows_per_page - 1)
@@ -1101,34 +1202,38 @@ function LibraryModal:refresh()
     end
 
     local result_area
+    local above = #self._focus_rows
     if self.config.cell_renderer then
         result_area = self:_renderGridArea(cw, area_height)
     else
         result_area = self:_renderListArea(cw, area_height)
     end
+    self._results_row = #self._focus_rows > above and above + 1 or nil
     -- Rendered after the content area so their focus-rows are collected in
     -- top→bottom screen order (content sits above pagination/footer). The
     -- visible body assembly below still places them in the same spots.
     local pagination = self:_renderPagination(cw)
-    local footer = self:_renderFooter(cw)
+    -- The footer spans the frame (edge to edge), not the inset content.
+    local footer = self:_renderFooter(self.modal_w)
 
     local body = VerticalGroup:new{
         align = "left",
         title,                                       -- spans full modal_w (separator inside)
-        VerticalSpan:new{ width = MARGIN },
-        padded(search),
+        strip,                                       -- spans full modal_w (grey, shadow under)
         VerticalSpan:new{ width = MARGIN },
     }
-    if chips then
-        table.insert(body, padded(chips))
-        table.insert(body, VerticalSpan:new{ width = MARGIN })
-    end
     table.insert(body, padded(result_area))
     table.insert(body, VerticalSpan:new{ width = MARGIN })
     table.insert(body, padded(pagination))
     if footer then
+        -- A full-width line above the footer, which closes the frame: no
+        -- bottom padding under it (bookshelf STYLE.md, Lines and edges).
+        -- (Kit.footerRow draws the full-width line over it.)
         table.insert(body, VerticalSpan:new{ width = MARGIN })
-        table.insert(body, padded(footer))
+        table.insert(body, footer)
+        self.frame.padding_bottom = 0
+    else
+        self.frame.padding_bottom = MARGIN
     end
 
     self.frame[1] = body
@@ -1136,15 +1241,31 @@ function LibraryModal:refresh()
     -- rebuild, and re-anchor the cursor so it never points at a now-missing
     -- cell (page/tab/chip/search all rebuild the tree and shift the rows).
     self.layout = LibraryModal._buildLayout(self._focus_rows)
-    -- self.selected carries over across rebuilds and is clamped onto the new
-    -- grid — so it always points at a real cell, but on a tab/chip/search
-    -- change (which rebuilds with a different layout) the cursor lands at the
-    -- clamped previous position rather than resetting to {1,1}. Intended.
+    -- The cursor: hidden until the first key, then kept in its place and
+    -- showing through every rebuild (a page, tab, chip or pick rebuilds).
+    -- It starts on the first result, or at the top when there is none.
     self.selected = LibraryModal._clampSelected(self.layout, self.selected)
-    -- Self-bounded dirty rect is sufficient now that the modal is a fixed,
-    -- content-derived size. setDirty(nil, ...) was triggering full-screen
-    -- repaints that stacked ~1s each on e-ink.
-    UIManager:setDirty(self, "ui")
+    self._key_state = self._key_state or {}
+    self.onFocusMove = nil   -- keyFocus wraps the class's, afresh each time
+    require("kit/popup_kit").keyFocus(self, self._key_state, self._results_row or 1)
+    -- Refresh the modal's own box only. setDirty(self, "ui") with no region
+    -- still refreshed the whole screen (it bounds what is painted, not what is
+    -- refreshed), and setDirty(nil, ...) before it repainted everything.
+    self:_recordShownRect()
+    self:_dirty()
+end
+
+-- KOReader's own gestures (the menu, brightness edge swipes) keep working
+-- around it, as around bookshelf's library modal (kit/gesture_zones).
+function LibraryModal:handleEvent(event)
+    return require("kit/gesture_zones").overlayEvent(self, event, FocusManager,
+        function(pos)
+            -- The keyboard up: every tap is the search box's business.
+            local input = self._search_input
+            if input and input.isKeyboardVisible and input:isKeyboardVisible() then return true end
+            local d = self.frame and self.frame.dimen
+            return not (d and d.x) or not pos:notIntersectWith(d)
+        end)
 end
 
 return LibraryModal

@@ -1,13 +1,13 @@
 --- Line-level editing: the InputDialog-based format editor and the
 -- long-press manage dialog (delete/reorder/move-to-region).
 
-local ButtonDialog = require("ui/widget/buttondialog")
 local Colour = require("bookends_colour")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Config = require("bookends_config")
 local Device = require("device")
 local DialogHelpers = require("bookends_dialog_helpers")
 local Font = require("ui/font")
+local Geom = require("ui/geometry")
 local InputDialog = require("ui/widget/inputdialog")
 local Tokens = require("bookends_tokens")
 local UIManager = require("ui/uimanager")
@@ -217,13 +217,6 @@ function LineEditor.attach(Bookends)
             metro = _("Metro"), wavy = _("Wave"), radial = _("Radial"),
             radial_hollow = _("Radial hollow"), pacman = _("Pacman"),
         }
-        local TICKS_CYCLE = { "off", "level1", "level2", "all" }
-        local TICKS_LABELS = {
-            off = _("Chapter ticks: off"),
-            level1 = _("Chapter ticks: top level"),
-            level2 = _("Chapter ticks: top 2 levels"),
-            all = _("Chapter ticks: all levels"),
-        }
 
         local plugin = self  -- captured so openColoursMenu can call self:_buildColorItems
         local _bar_style_dialog
@@ -241,7 +234,6 @@ function LineEditor.attach(Bookends)
             bookmarks = _("Bookmarks"),
             today = _("Today"),
         }
-        local MARKER_STYLE_CYCLE = { "chevron", "solid" }
         local MARKER_STYLE_LABELS = {
             chevron = _("Chevron"), solid = _("Solid"),
         }
@@ -261,98 +253,99 @@ function LineEditor.attach(Bookends)
             return nil
         end
 
+        -- The bar's style settings are pages of one menu (bookshelf STYLE.md,
+        -- Pages), built on the vendored kit's PageDialog: Bar style, and from
+        -- it Bar colours and Markers, and from Markers each marker. A choice
+        -- among a few is a segmented control, among many the same control
+        -- wrapped to rows (the "pills" block, kit/widget); a setting
+        -- that opens something is a row reading its value. A page shows only
+        -- what applies (no fill direction for a radial bar, nothing but Type
+        -- for a marker that is off). The chevron and Back go back a page;
+        -- the X leaves. A nudge or picker opened from a page closes the page
+        -- and opens it again when done.
+        local PageDialog = require("kit/page_dialog")
+        local function showPage(o)
+            if _bar_style_dialog then UIManager:close(_bar_style_dialog) end
+            _bar_style_dialog = PageDialog.show(o)
+            return _bar_style_dialog
+        end
+        local function refreshPage()
+            if _bar_style_dialog then _bar_style_dialog:refresh() end
+        end
+        -- leave(fn): close the page, then fn (a nudge or picker that reopens it).
+        local function leave(fn)
+            return function()
+                if _bar_style_dialog then UIManager:close(_bar_style_dialog); _bar_style_dialog = nil end
+                fn()
+            end
+        end
+        -- A menu item's "Label: value" as a row's label and value.
+        local function splitLabel(text)
+            local label, value = (text or ""):match("^(.-):%s+(.+)$")
+            return label or text or "", value
+        end
+
         openColoursMenu = function()
             local lc = line_bar_colors or {}
-
-            -- saveColors wrapper passed to _buildColorItems. Mirrors the
-            -- global menu's saveColors but writes to line_bar_colors (per-
-            -- line override) rather than settings:bar_colors. Re-opens the
-            -- submenu after each row's nudge dialog closes so the user
-            -- lands back on the colour list, not the main Bar style menu.
+            -- Mirrors the global menu's saveColors but writes the per-line
+            -- override. Reopening the page is on_reopen's job (the 3rd arg to
+            -- _buildColorItems), which runs when a row's picker CLOSES; wiring
+            -- it to saveColors stacked dialogs (issue #57).
             local function saveColors()
-                if next(lc) == nil then
-                    line_bar_colors = nil
-                else
-                    line_bar_colors = lc
-                end
+                line_bar_colors = next(lc) ~= nil and lc or nil
                 applyLivePreview()
             end
-
-            local sub_rows = {}
-
-            -- Row 0: master Enable/Disable toggle for the per-line override.
-            table.insert(sub_rows, {{
-                text = line_bar_colors and _("Disable custom colours") or _("Enable custom colours"),
-                callback = function()
-                    if line_bar_colors then
-                        line_bar_colors = nil
+            local function page()
+                local blocks = {
+                    { type = "segmented", label = _("Custom colours"),
+                      items = { { key = "on", label = _("On") }, { key = "off", label = _("Off") } },
+                      active = line_bar_colors and "on" or "off",
+                      on_pick = function(k)
+                          if k == "on" then
+                              line_bar_colors = line_bar_colors or {}
+                              lc = line_bar_colors
+                          else
+                              line_bar_colors = nil
+                              lc = {}
+                          end
+                          applyLivePreview()
+                          refreshPage()
+                      end },
+                }
+                if not line_bar_colors then return { blocks = blocks } end
+                for _i, item in ipairs(plugin:_buildColorItems(lc, saveColors, function() openColoursMenu() end)) do
+                    if item.checked_func then
+                        -- A saved on/off acts in place, so it is an On | Off
+                        -- control, not a grey row that looks like it opens
+                        -- something (STYLE.md).
+                        blocks[#blocks + 1] = { type = "segmented", label = item.text,
+                            items = { { key = "on", label = _("On") }, { key = "off", label = _("Off") } },
+                            active = item.checked_func() and "on" or "off",
+                            on_pick = function(k)
+                                if (k == "on") ~= (item.checked_func() and true or false) and item.callback then
+                                    item.callback(nil)
+                                end
+                                refreshPage()
+                            end }
                     else
-                        line_bar_colors = {}
+                        local label, value = splitLabel(item.text_func and item.text_func() or item.text)
+                        blocks[#blocks + 1] = { type = "row", label = label, value = value or "",
+                            callback = leave(function() item.callback(nil) end) }
                     end
-                    applyLivePreview()
-                    UIManager:close(_bar_style_dialog); openColoursMenu()
-                end,
-            }})
-
-            if line_bar_colors then
-                -- Reuse the canonical colour-row builder. saveColors here only
-                -- persists + live-previews; reopening the colour list is driven
-                -- by on_reopen (the 3rd arg), which fires when a row's sub-dialog
-                -- CLOSES. Wiring reopen to saveColors instead stacks dialogs,
-                -- because showNudgeDialog calls saveColors on every increment
-                -- while the nudge is still open (issue #57).
-                --
-                -- _buildColorItems returns TouchMenu-style items; each is wrapped
-                -- in its own single-button ButtonDialog row. We close the colour
-                -- list before a row's sub-dialog opens (so it isn't obscured) and
-                -- let on_reopen rebuild it on close.
-                local color_items = plugin:_buildColorItems(lc, saveColors, function()
-                    openColoursMenu()
-                end)
-                for _, item in ipairs(color_items) do
-                    -- Rows that open a sub-dialog (nudge/picker) carry a
-                    -- hold_callback (clear-to-default); they reopen via on_reopen
-                    -- on close. The "Invert tick colour" toggle has no sub-dialog
-                    -- and mutates synchronously, so reopen it here.
-                    local opens_subdialog = item.hold_callback ~= nil
-                    local row_button = {
-                        text_func = item.text_func,
-                        text = item.text,
-                        checked_func = item.checked_func,
-                        callback = function()
-                            UIManager:close(_bar_style_dialog)
-                            if item.callback then item.callback(nil) end
-                            if not opens_subdialog then openColoursMenu() end
-                        end,
-                        hold_callback = item.hold_callback and function()
-                            UIManager:close(_bar_style_dialog)
-                            item.hold_callback(nil)
-                            openColoursMenu()
-                        end or nil,
-                    }
-                    table.insert(sub_rows, {row_button})
                 end
-
-                -- Tick height (% of bar thickness) — parity with full-width bars.
-                table.insert(sub_rows, {{
-                    text = _("Tick height") .. ": " .. (lc.tick_height_pct or 100) .. "%",
-                    callback = function()
-                        UIManager:close(_bar_style_dialog)
+                blocks[#blocks + 1] = { type = "row", label = _("Tick height"),
+                    value = (lc.tick_height_pct or 100) .. "%",
+                    callback = leave(function()
                         self:showNudgeDialog(_("Tick height"), lc.tick_height_pct or 100, 1, 400, 100, "%",
                             function(val)
                                 lc.tick_height_pct = val ~= 100 and val or nil
                                 saveColors()
                             end,
                             function() openColoursMenu() end)
-                    end,
-                }})
-
-                -- Tick width (multiplier) — parity with full-width bars. Changes
-                -- the computed tick fractions, so drop the tick cache.
-                table.insert(sub_rows, {{
-                    text = _("Tick width") .. ": " .. (lc.tick_width_multiplier or self.DEFAULT_TICK_WIDTH_MULTIPLIER) .. "x",
-                    callback = function()
-                        UIManager:close(_bar_style_dialog)
+                    end) }
+                blocks[#blocks + 1] = { type = "row", label = _("Tick width"),
+                    value = (lc.tick_width_multiplier or self.DEFAULT_TICK_WIDTH_MULTIPLIER) .. "x",
+                    callback = leave(function()
                         self:showNudgeDialog(_("Tick width"),
                             lc.tick_width_multiplier or self.DEFAULT_TICK_WIDTH_MULTIPLIER, 1, 5,
                             self.DEFAULT_TICK_WIDTH_MULTIPLIER, "x",
@@ -361,164 +354,108 @@ function LineEditor.attach(Bookends)
                                 self._tick_cache = nil
                                 saveColors()
                             end,
-                            function() openColoursMenu() end, 1)
-                    end,
-                }})
+                            function() openColoursMenu() end, 1, false)
+                    end) }
+                return { blocks = blocks }
             end
-
-            -- Final row: Back navigates to the parent Bar style menu.
-            table.insert(sub_rows, {{
-                text = _("Back"),
-                callback = function()
-                    UIManager:close(_bar_style_dialog); openBarStyleMenu()
-                end,
-            }})
-
-            _bar_style_dialog = ButtonDialog:new{
-                title = _("Bar colours"),
-                buttons = sub_rows,
-            }
-            UIManager:show(_bar_style_dialog)
+            showPage{ title = _("Bar colours"), page = page, on_back = openBarStyleMenu }
         end
 
         openMarkersMenu = function()
-            local m = line_bar_markers or {}
-            local function slotLabel(slot, name)
-                local s = m[slot]
-                local t = (s and s.type) or "off"
-                return name .. ": " .. (MARKER_TYPE_LABELS[t] or MARKER_TYPE_LABELS.off)
+            local function page()
+                local m = line_bar_markers or {}
+                local function slotRow(slot, name)
+                    local t = (m[slot] and m[slot].type) or "off"
+                    return { type = "row", label = name,
+                        value = MARKER_TYPE_LABELS[t] or MARKER_TYPE_LABELS.off,
+                        callback = function() openMarkerSlotMenu(slot) end }
+                end
+                return { blocks = { slotRow("top", _("Top marker")), slotRow("bottom", _("Bottom marker")) } }
             end
-            local rows = {
-                {{ text = slotLabel("top", _("Top marker")), callback = function()
-                    UIManager:close(_bar_style_dialog); openMarkerSlotMenu("top")
-                end }},
-                {{ text = slotLabel("bottom", _("Bottom marker")), callback = function()
-                    UIManager:close(_bar_style_dialog); openMarkerSlotMenu("bottom")
-                end }},
-                {{ text = _("Back"), callback = function()
-                    UIManager:close(_bar_style_dialog); openBarStyleMenu()
-                end }},
-            }
-            _bar_style_dialog = ButtonDialog:new{ title = _("Markers"), buttons = rows }
-            UIManager:show(_bar_style_dialog)
+            showPage{ title = _("Markers"), page = page, on_back = openBarStyleMenu }
         end
 
         openMarkerSlotMenu = function(slot)
             local Colour = require("bookends_colour")
-            line_bar_markers = line_bar_markers or {}
-            local mk = line_bar_markers
-            local title = (slot == "top") and _("Top marker") or _("Bottom marker")
-            local s = mk[slot]
-            local cur_type = (s and s.type) or "off"
-            local enabled = cur_type ~= "off"
-            local rows = {}
-
-            -- Type: Off | Start of session | Book opened
-            table.insert(rows, {{
-                text = _("Type") .. ": " .. (MARKER_TYPE_LABELS[cur_type] or MARKER_TYPE_LABELS.off),
-                callback = function()
-                    local nt = Utils.cycleNext(MARKER_TYPE_CYCLE, cur_type)
-                    if nt == "off" then
-                        mk[slot] = nil
+            -- The markers table is read afresh on every change: saveMarkers
+            -- drops an empty one (line_bar_markers = nil), so a table held from
+            -- before a slot went Off was no longer the stored one, and what was
+            -- set after that was lost.
+            local function marker() return line_bar_markers and line_bar_markers[slot] end
+            local function page()
+                local s = marker()
+                local cur_type = (s and s.type) or "off"
+                local blocks = { { type = "heading", text = _("Type") } }
+                local types = { active = cur_type, on_pick = function(t)
+                    if t == "off" then
+                        if line_bar_markers then line_bar_markers[slot] = nil end
                     else
-                        mk[slot] = mk[slot] or { size = 50, offset = 0 }
-                        mk[slot].type = nt
+                        line_bar_markers = line_bar_markers or {}
+                        line_bar_markers[slot] = line_bar_markers[slot] or { size = 50, offset = 0 }
+                        line_bar_markers[slot].type = t
                     end
                     saveMarkers()
-                    UIManager:close(_bar_style_dialog); openMarkerSlotMenu(slot)
-                end,
-            }})
-
-            -- Style (Chevron / Solid). Unknown/legacy values (e.g. a removed
-            -- "outline") fall back to Chevron so the row never errors.
-            table.insert(rows, {{
-                text = _("Style") .. ": " .. (MARKER_STYLE_LABELS[s and s.style] or MARKER_STYLE_LABELS.chevron),
-                enabled = enabled,
-                callback = function()
-                    if not mk[slot] then return end
-                    local cur = mk[slot].style == "solid" and "solid" or "chevron"
-                    mk[slot].style = Utils.cycleNext(MARKER_STYLE_CYCLE, cur)
-                    saveMarkers()
-                    UIManager:close(_bar_style_dialog); openMarkerSlotMenu(slot)
-                end,
-            }})
-
-            -- Size (% of a fixed screen-scaled base; independent of bar thickness)
-            table.insert(rows, {{
-                text = _("Size") .. ": " .. ((s and s.size) or 50) .. "%",
-                enabled = enabled,
-                callback = function()
-                    UIManager:close(_bar_style_dialog)
-                    self:showNudgeDialog(title .. " \xE2\x80\x94 " .. _("size"),
-                        (mk[slot] and mk[slot].size) or 50, 10, 400, 50, "%",
-                        function(val) if mk[slot] then mk[slot].size = val; saveMarkers() end end,
-                        function() openMarkerSlotMenu(slot) end)
-                end,
-            }})
-
-            -- Offset (px from the bar edge; negative overlaps onto the bar)
-            table.insert(rows, {{
-                text = _("Offset") .. ": " .. ((s and s.offset) or 0) .. "px",
-                enabled = enabled,
-                callback = function()
-                    UIManager:close(_bar_style_dialog)
-                    self:showNudgeDialog(title .. " \xE2\x80\x94 " .. _("offset"),
-                        (mk[slot] and mk[slot].offset) or 0, -50, 200, 0, "px",
-                        function(val) if mk[slot] then mk[slot].offset = val; saveMarkers() end end,
-                        function() openMarkerSlotMenu(slot) end)
-                end,
-            }})
-
-            -- Colour. Gated like the bar colour rows: palette on colour devices,
-            -- a % black nudge on greyscale. nil = inherit the bar's tick colour.
-            table.insert(rows, {{
-                text = (s and s.color) and (_("Colour") .. " \u{2713}") or _("Colour"),
-                enabled = enabled,
-                callback = function()
-                    UIManager:close(_bar_style_dialog)
-                    local ctitle = title .. " \xE2\x80\x94 " .. _("colour")
-                    if Screen:isColorEnabled() then
-                        self:showColourPicker(ctitle,
-                            markerHex(mk[slot] and mk[slot].color), "#000000",
+                    refreshPage()
+                end }
+                for _i, t in ipairs(MARKER_TYPE_CYCLE) do
+                    types[#types + 1] = { key = t, label = MARKER_TYPE_LABELS[t] }
+                end
+                blocks[#blocks + 1] = { type = "pills", items = types }
+                if cur_type == "off" then return { blocks = blocks } end
+                -- Unknown/legacy styles (a removed "outline") read as Chevron.
+                blocks[#blocks + 1] = { type = "segmented", label = _("Style"),
+                    items = { { key = "chevron", label = MARKER_STYLE_LABELS.chevron },
+                              { key = "solid", label = MARKER_STYLE_LABELS.solid } },
+                    active = (s.style == "solid") and "solid" or "chevron",
+                    on_pick = function(k)
+                        if marker() then marker().style = k; saveMarkers() end
+                        refreshPage()
+                    end }
+                blocks[#blocks + 1] = { type = "row", label = _("Size"), value = (s.size or 50) .. "%",
+                    callback = leave(function()
+                        self:showNudgeDialog((slot == "top") and _("Top marker size") or _("Bottom marker size"),
+                            (marker() and marker().size) or 50, 10, 400, 50, "%",
+                            function(val) if marker() then marker().size = val; saveMarkers() end end,
+                            function() openMarkerSlotMenu(slot) end)
+                    end) }
+                blocks[#blocks + 1] = { type = "row", label = _("Offset"), value = (s.offset or 0) .. "px",
+                    callback = leave(function()
+                        self:showNudgeDialog((slot == "top") and _("Top marker offset") or _("Bottom marker offset"),
+                            (marker() and marker().offset) or 0, -50, 200, 0, "px",
+                            function(val) if marker() then marker().offset = val; saveMarkers() end end,
+                            function() openMarkerSlotMenu(slot) end)
+                    end) }
+                -- nil = the bar's tick colour; the picker on every screen
+                -- (grey chips on a greyscale one).
+                blocks[#blocks + 1] = { type = "row", label = _("Colour"),
+                    value = s.color and (markerHex(s.color) or _("Custom")) or _("Tick color"),
+                    callback = leave(function()
+                        local original = marker() and marker().color
+                        self:showColourPicker((slot == "top") and _("Top marker colour") or _("Bottom marker colour"),
+                            markerHex(original), "#000000",
                             function(new_hex)
-                                if mk[slot] then mk[slot].color = Colour.toStorageShape(new_hex); saveMarkers() end
+                                if marker() then marker().color = Colour.toStorageShape(new_hex); saveMarkers() end
                             end,
                             function()
-                                if mk[slot] then mk[slot].color = nil; saveMarkers() end
+                                if marker() then marker().color = nil; saveMarkers() end
                             end,
-                            nil, nil, nil, nil,
-                            function() openMarkerSlotMenu(slot) end)
-                    else
-                        local v = mk[slot] and mk[slot].color
-                        local byte = (type(v) == "table" and v.grey) or nil
-                        local current = byte and math.floor((0xFF - byte) * 100 / 0xFF + 0.5) or 100
-                        self:showNudgeDialog(ctitle, current, 0, 100, 100, "%",
-                            function(val)
-                                if mk[slot] then
-                                    mk[slot].color = { grey = 0xFF - math.floor(val * 0xFF / 100 + 0.5) }
-                                    saveMarkers()
-                                end
+                            -- Cancel, the X, Back: the colour it had (each
+                            -- swatch tap was saved as a preview).
+                            function()
+                                if marker() then marker().color = original; saveMarkers() end
                             end,
-                            function() openMarkerSlotMenu(slot) end,
                             nil, nil, nil,
-                            function() if mk[slot] then mk[slot].color = nil; saveMarkers() end end,
-                            _("Default") .. " (" .. _("tick colour") .. ")")
-                    end
-                end,
-            }})
-
-            table.insert(rows, {{
-                text = _("Back"),
-                callback = function() UIManager:close(_bar_style_dialog); openMarkersMenu() end,
-            }})
-
-            _bar_style_dialog = ButtonDialog:new{ title = title, buttons = rows }
-            UIManager:show(_bar_style_dialog)
+                            function() openMarkerSlotMenu(slot) end)
+                    end) }
+                return { blocks = blocks }
+            end
+            showPage{ title = (slot == "top") and _("Top marker") or _("Bottom marker"),
+                page = page, on_back = openMarkersMenu }
         end
 
         openBarStyleMenu = function()
             -- Normalise legacy book_ticks* into the new (type, ticks) split so
-            -- the submenu always reads the new shape regardless of preset age.
+            -- the page always reads the new shape regardless of preset age.
             -- The legacy mapping wins: see Utils.resolveLineBarTypeAndTicks.
             local norm_type, norm_depth = Utils.resolveLineBarTypeAndTicks(line_bar_type, line_bar_chapter_ticks)
             line_bar_type = norm_type ~= "chapter" and norm_type or nil
@@ -531,78 +468,58 @@ function LineEditor.attach(Bookends)
                 line_bar_chapter_ticks = nil
             end
 
-            local current_type  = line_bar_type or "chapter"
-            local current_style = line_bar_style or "bordered"
-            local current_dir   = line_bar_direction or "ltr"
-            local current_ticks = line_bar_chapter_ticks or "off"
-
-            local rows = {}
-
-            -- Row 1: Type
-            table.insert(rows, {{
-                text = _("Type") .. ": " .. (current_type == "book" and _("Book") or _("Chapter")),
-                callback = function()
-                    local next_type = current_type == "book" and "chapter" or "book"
-                    line_bar_type = next_type ~= "chapter" and next_type or nil
-                    applyLivePreview()
-                    UIManager:close(_bar_style_dialog); openBarStyleMenu()
-                end,
-            }})
-
-            -- Row 2: Chapter ticks (only meaningful for Book + non-Pacman)
-            local ticks_enabled = current_type == "book" and current_style ~= "pacman"
-            table.insert(rows, {{
-                text = TICKS_LABELS[current_ticks] or TICKS_LABELS.off,
-                enabled = ticks_enabled,
-                callback = function()
-                    local next_ticks = Utils.cycleNext(TICKS_CYCLE, current_ticks)
-                    line_bar_chapter_ticks = next_ticks ~= "off" and next_ticks or nil
-                    applyLivePreview()
-                    UIManager:close(_bar_style_dialog); openBarStyleMenu()
-                end,
-            }})
-
-            -- Row 3: Style
-            table.insert(rows, {{
-                text = _("Style") .. ": " .. (STYLE_LABELS[current_style] or _("Bordered")),
-                callback = function()
-                    local next_style = Utils.cycleNext(STYLE_CYCLE, current_style)
-                    line_bar_style = next_style ~= "bordered" and next_style or nil
-                    applyLivePreview()
-                    UIManager:close(_bar_style_dialog); openBarStyleMenu()
-                end,
-            }})
-
-            -- Row 4: Fill direction (hidden for radial — direction is fixed clockwise)
-            if current_style ~= "radial" and current_style ~= "radial_hollow" then
-                table.insert(rows, {{
-                    text = current_dir == "rtl" and _("Fill: right to left") or _("Fill: left to right"),
-                    callback = function()
-                        local next_dir = current_dir == "rtl" and "ltr" or "rtl"
-                        line_bar_direction = next_dir ~= "ltr" and next_dir or nil
-                        applyLivePreview()
-                        UIManager:close(_bar_style_dialog); openBarStyleMenu()
-                    end,
-                }})
+            local function pick(apply)
+                return function(k) apply(k); applyLivePreview(); refreshPage() end
             end
-
-            -- Row 5: Thickness (Read / Unread)
-            do
-                local read_h = line_bar_height
-                local unread_h = line_bar_unread_height
-                local label
-                if not read_h then
-                    label = _("Thickness") .. ": " .. _("auto")
-                elseif unread_h and unread_h ~= read_h then
-                    label = _("Thickness") .. ": " .. read_h .. "/" .. unread_h .. "px"
-                else
-                    label = _("Thickness") .. ": " .. read_h .. "px"
+            local function page()
+                local current_type  = line_bar_type or "chapter"
+                local current_style = line_bar_style or "bordered"
+                local current_dir   = line_bar_direction or "ltr"
+                local current_ticks = line_bar_chapter_ticks or "off"
+                local blocks = {
+                    { type = "segmented", label = _("Type"),
+                      items = { { key = "chapter", label = _("Chapter") }, { key = "book", label = _("Book") } },
+                      active = current_type,
+                      on_pick = pick(function(k) line_bar_type = k ~= "chapter" and k or nil end) },
+                }
+                -- Chapter ticks: a book bar's, and not Pacman's.
+                if current_type == "book" and current_style ~= "pacman" then
+                    blocks[#blocks + 1] = { type = "segmented", label = _("Chapter ticks"),
+                        items = { { key = "off", label = _("Off") }, { key = "level1", label = _("Top level") },
+                                  { key = "level2", label = _("Top 2") }, { key = "all", label = _("All") } },
+                        active = current_ticks,
+                        on_pick = pick(function(k) line_bar_chapter_ticks = k ~= "off" and k or nil end) }
                 end
-                table.insert(rows, {{
-                    text = label,
-                    callback = function()
-                        UIManager:close(_bar_style_dialog)
+                blocks[#blocks + 1] = { type = "heading", text = _("Style") }
+                local styles = { active = current_style,
+                    on_pick = pick(function(k) line_bar_style = k ~= "bordered" and k or nil end) }
+                for _i, st in ipairs(STYLE_CYCLE) do
+                    styles[#styles + 1] = { key = st, label = STYLE_LABELS[st] }
+                end
+                blocks[#blocks + 1] = { type = "pills", items = styles }
+                -- Fill direction: a radial bar always fills clockwise.
+                if current_style ~= "radial" and current_style ~= "radial_hollow" then
+                    blocks[#blocks + 1] = { type = "segmented", label = _("Fill"),
+                        items = { { key = "ltr", label = _("Left to right") }, { key = "rtl", label = _("Right to left") } },
+                        active = current_dir,
+                        on_pick = pick(function(k) line_bar_direction = k ~= "ltr" and k or nil end) }
+                end
+                local read_h, unread_h = line_bar_height, line_bar_unread_height
+                local thickness
+                if not read_h then
+                    thickness = _("Auto")
+                elseif unread_h and unread_h ~= read_h then
+                    thickness = read_h .. "/" .. unread_h .. "px"
+                else
+                    thickness = read_h .. "px"
+                end
+                blocks[#blocks + 1] = { type = "row", label = _("Thickness"), value = thickness,
+                    callback = leave(function()
                         local default = 12
+                        -- What Cancel puts back: the stored values, nil (Auto)
+                        -- included. The grid's own revert sets what get_value
+                        -- showed, which is 12 for Auto.
+                        local raw_h, raw_u = line_bar_height, line_bar_unread_height
                         DialogHelpers.showNudgeGrid{
                             title = _("Bar thickness"),
                             rows = {
@@ -623,50 +540,30 @@ function LineEditor.attach(Bookends)
                                 applyLivePreview()
                             end,
                             on_row_change = function() applyLivePreview() end,
-                            on_cancel = function() applyLivePreview() end,
+                            on_cancel = function()
+                                line_bar_height, line_bar_unread_height = raw_h, raw_u
+                                applyLivePreview()
+                            end,
                             on_default = function()
                                 line_bar_height = nil
                                 line_bar_unread_height = nil
                                 applyLivePreview()
                             end,
-                            default_text = _("Default") .. " (" .. _("auto") .. ")",
+                            default_text = _("Default (auto)"),
                             on_close = function() openBarStyleMenu() end,
                         }
-                    end,
-                }})
+                    end) }
+                blocks[#blocks + 1] = { type = "row", label = _("Custom colours"),
+                    value = line_bar_colors and _("On") or _("Off"),
+                    callback = function() openColoursMenu() end }
+                local m = line_bar_markers or {}
+                local n_on = (m.top and 1 or 0) + (m.bottom and 1 or 0)
+                blocks[#blocks + 1] = { type = "row", label = _("Markers"),
+                    value = n_on == 0 and _("Off") or (n_on == 1 and _("1 marker") or _("2 markers")),
+                    callback = function() openMarkersMenu() end }
+                return { blocks = blocks }
             end
-
-            -- Row 6: Custom colours (Read + Track)
-            local colour_label = line_bar_colors and (_("Custom colours") .. " \u{2713}") or _("Custom colours")
-            table.insert(rows, {{
-                text = colour_label,
-                callback = function()
-                    UIManager:close(_bar_style_dialog)
-                    openColoursMenu()
-                end,
-            }})
-
-            -- Row 7: Markers (session / book-open triangle markers, #77)
-            local markers_label = line_bar_markers and (_("Markers") .. " \u{2713}") or _("Markers")
-            table.insert(rows, {{
-                text = markers_label .. "\u{2026}",
-                callback = function()
-                    UIManager:close(_bar_style_dialog)
-                    openMarkersMenu()
-                end,
-            }})
-
-            -- Close row
-            table.insert(rows, {{
-                text = _("Close"),
-                callback = function() UIManager:close(_bar_style_dialog) end,
-            }})
-
-            _bar_style_dialog = ButtonDialog:new{
-                title = _("Bar style"),
-                buttons = rows,
-            }
-            UIManager:show(_bar_style_dialog)
+            showPage{ title = _("Bar style"), page = page }
         end
 
         bar_style_menu_button.callback = function()
@@ -684,10 +581,13 @@ function LineEditor.attach(Bookends)
         size_button.callback = function()
             format_dialog:onCloseKeyboard()
             local current = line_size or self:getPositionSetting(pos.key, "font_size")
-            self:showNudgeDialog(_("Font size") .. " " .. _("line") .. " " .. line_idx,
+            self:showNudgeDialog(T(_("Font size, line %1"), line_idx),
                 current, 1, 36, self:getPositionSetting(pos.key, "font_size"), "px",
                 function(val)
-                    line_size = val
+                    -- The position's own size is no override (nil), so Cancel or
+                    -- Default on a line that had none leaves it following the
+                    -- position, not pinned to today's number.
+                    line_size = (val ~= self:getPositionSetting(pos.key, "font_size")) and val or nil
                     applyLivePreview()
                 end,
                 function()
@@ -716,32 +616,26 @@ function LineEditor.attach(Bookends)
         -- all four directions (mdi range U+E83F-E842), and ButtonTable does
         -- forward `font_face` to text_font_face — so no patches, no shared-
         -- icons-folder workaround, no stylistic split inside the dialog.
-        -- font_size matches the SVG-icon canvas of the previous chevron icons
-        -- so they read as buttons rather than tiny glyphs against the
-        -- adjacent "Position" text label.
-        local NUDGE_GLYPH_SIZE = 28
+        -- They are drawn over by DialogHelpers.drawChevrons, so they keep the
+        -- default font size: a larger one made this row taller than the rest.
         local nudge_up = {
             text = "\xEE\xA1\x82",  -- U+E842 mdi-chevron-up
             font_face = "symbols",
-            font_size = NUDGE_GLYPH_SIZE,
             callback = function() end,
         }
         local nudge_down = {
             text = "\xEE\xA0\xBF",  -- U+E83F mdi-chevron-down
             font_face = "symbols",
-            font_size = NUDGE_GLYPH_SIZE,
             callback = function() end,
         }
         local nudge_left = {
             text = "\xEE\xA1\x80",  -- U+E840 mdi-chevron-left
             font_face = "symbols",
-            font_size = NUDGE_GLYPH_SIZE,
             callback = function() end,
         }
         local nudge_right = {
             text = "\xEE\xA1\x81",  -- U+E841 mdi-chevron-right
             font_face = "symbols",
-            font_size = NUDGE_GLYPH_SIZE,
             callback = function() end,
         }
         local nudge_label = {
@@ -781,10 +675,32 @@ function LineEditor.attach(Bookends)
         end
 
         local function buildDialogButtons()
+            -- Icons and Tokens insert into the line, as the bar buttons do, so
+            -- they sit with them; the footer holds only the way out, Cancel |
+            -- Save (bookshelf STYLE.md, Lines and edges).
+            local icons_button = {
+                text = _("Icons"),
+                callback = function()
+                    format_dialog:onCloseKeyboard()
+                    IconsLibrary:show(function(value)
+                        format_dialog:addTextToInput(value)
+                    end)
+                end,
+            }
+            local tokens_button = {
+                text = _("Tokens"),
+                callback = function()
+                    format_dialog:onCloseKeyboard()
+                    local TokensLibrary = require("menu.tokens_library")
+                    TokensLibrary:show(self, function(token)
+                        format_dialog:addTextToInput(token)
+                    end)
+                end,
+            }
             local rows = {
                 { style_button, size_button, font_button, case_button, page_filter_button },
                 { nudge_left, nudge_right, nudge_label, nudge_up, nudge_down },
-                { bar_insert_button, bar_style_menu_button },
+                { tokens_button, icons_button, bar_insert_button, bar_style_menu_button },
             }
             table.insert(rows, {
                 {
@@ -801,25 +717,6 @@ function LineEditor.attach(Bookends)
                             touchmenu_instance.item_table = self:buildPositionMenu(pos)
                         end
                         restoreMenu()
-                    end,
-                },
-                {
-                    text = _("Icons"),
-                    callback = function()
-                        format_dialog:onCloseKeyboard()
-                        IconsLibrary:show(function(value)
-                            format_dialog:addTextToInput(value)
-                        end)
-                    end,
-                },
-                {
-                    text = _("Tokens"),
-                    callback = function()
-                        format_dialog:onCloseKeyboard()
-                        local TokensLibrary = require("menu.tokens_library")
-                        TokensLibrary:show(self, function(token)
-                            format_dialog:addTextToInput(token)
-                        end)
                     end,
                 },
                 {
@@ -864,7 +761,7 @@ function LineEditor.attach(Bookends)
         self._live_edit_position = pos.key
         self._live_edit_line_idx = line_idx
         format_dialog = InputDialog:new{
-            title = pos.label .. " \xE2\x80\x94 " .. _("Line") .. " " .. line_idx,
+            title = T(_("%1, line %2"), pos.label, line_idx),
             input = current_text,
             allow_newline = true,
             text_height = input_text_height,
@@ -885,12 +782,31 @@ function LineEditor.attach(Bookends)
                     -- check). Sparing this clear lets typing in the editor
                     -- skip the per-keystroke TOC walk on books with many
                     -- chapters or hidden flows.
+                    --
+                    -- The refresh covers this line's band (top or bottom), not
+                    -- the whole page: where the band was painted before and
+                    -- where it is painted now (read after the repaint, so a
+                    -- line that grew or shrank is covered), as one rectangle.
+                    -- No band known yet: the whole page, as before.
                     self.dirty = true
-                    UIManager:setDirty(self.ui, "fast")
+                    local field = (pos.key:sub(1, 1) == "t") and "_top_paint_rect" or "_bottom_paint_rect"
+                    local before = self[field]
+                    before = before and Geom:new{ x = before.x, y = before.y, w = before.w, h = before.h }
+                    UIManager:setDirty(self.ui, function()
+                        local now = self[field]
+                        if not (before and now) then return "fast" end
+                        return "fast", before:combine(now)
+                    end)
                 end
             end,
             buttons = buildDialogButtons(),
         }
+        -- init runs again on every reinit and keyboard toggle, with new buttons.
+        DialogHelpers.drawChevrons(format_dialog.button_table)
+        function format_dialog:init(...)
+            InputDialog.init(self, ...)
+            DialogHelpers.drawChevrons(self.button_table)
+        end
         -- Allow tap-outside to hide keyboard, but never close dialog
         function format_dialog:onTap(arg, ges)
             if self:isKeyboardVisible() then
@@ -922,7 +838,29 @@ function LineEditor.attach(Bookends)
             -- reinit checks isKeyboardVisible (returns true for layout),
             -- then calls onShowKeyboard if true. Suppress that when kb was actually hidden.
             local was_visible = real_kb_visible
-            orig_reinit(self, ...)
+            -- InputDialog:reinit ends with setDirty("all", "flashui") and no
+            -- region: a whole-screen flash after every Size, Font, Style...
+            -- (maintainer, PW5). The editor keeps its place, so refresh the
+            -- box it had and the box it has now, without the flash. The
+            -- overlay's live preview refreshes its own bands.
+            local function box()
+                local d = self.movable and self.movable.dimen
+                return d and d.x and Geom:new{ x = d.x, y = d.y, w = d.w, h = d.h } or nil
+            end
+            local before = box()
+            local setDirty = UIManager.setDirty
+            UIManager.setDirty = function(um, widget, mode, region, ...)
+                if widget == "all" and mode == "flashui" and region == nil and before then
+                    return setDirty(um, "all", function()
+                        local after = box()
+                        return "ui", after and before:combine(after) or before
+                    end)
+                end
+                return setDirty(um, widget, mode, region, ...)
+            end
+            local ok, err = pcall(orig_reinit, self, ...)
+            UIManager.setDirty = setDirty
+            if not ok then error(err, 0) end
             if not was_visible then
                 self._input_widget:onCloseKeyboard()
                 real_kb_visible = false
@@ -997,36 +935,19 @@ function LineEditor.attach(Bookends)
         local function moveToRegion(target_key)
             local target = self.positions[target_key]
             target.lines = target.lines or {}
-            target.line_style = target.line_style or {}
-            target.line_font_size = target.line_font_size or {}
-            target.line_font_face = target.line_font_face or {}
-            target.line_v_nudge = target.line_v_nudge or {}
-            target.line_h_nudge = target.line_h_nudge or {}
-            target.line_uppercase = target.line_uppercase or {}
-            target.line_bar_type = target.line_bar_type or {}
-            target.line_bar_height = target.line_bar_height or {}
-            target.line_bar_style = target.line_bar_style or {}
-            target.line_bar_chapter_ticks = target.line_bar_chapter_ticks or {}
-            target.line_bar_direction = target.line_bar_direction or {}
-            target.line_bar_unread_height = target.line_bar_unread_height or {}
-            target.line_bar_colors = target.line_bar_colors or {}
 
-            -- Append to target
+            -- Append to target. Every per-line table goes with the line
+            -- (Config.LINE_FIELDS, the same list Delete and Move up/down
+            -- use), so a table added later cannot be left behind here.
             local ti = #target.lines + 1
             target.lines[ti] = ps.lines[line_idx]
-            target.line_style[ti] = ps.line_style and ps.line_style[line_idx] or nil
-            target.line_font_size[ti] = ps.line_font_size and ps.line_font_size[line_idx] or nil
-            target.line_font_face[ti] = ps.line_font_face and ps.line_font_face[line_idx] or nil
-            target.line_v_nudge[ti] = ps.line_v_nudge and ps.line_v_nudge[line_idx] or nil
-            target.line_h_nudge[ti] = ps.line_h_nudge and ps.line_h_nudge[line_idx] or nil
-            target.line_uppercase[ti] = ps.line_uppercase and ps.line_uppercase[line_idx] or nil
-            target.line_bar_type[ti] = ps.line_bar_type and ps.line_bar_type[line_idx] or nil
-            target.line_bar_height[ti] = ps.line_bar_height and ps.line_bar_height[line_idx] or nil
-            target.line_bar_style[ti] = ps.line_bar_style and ps.line_bar_style[line_idx] or nil
-            target.line_bar_chapter_ticks[ti] = ps.line_bar_chapter_ticks and ps.line_bar_chapter_ticks[line_idx] or nil
-            target.line_bar_direction[ti] = ps.line_bar_direction and ps.line_bar_direction[line_idx] or nil
-            target.line_bar_unread_height[ti] = ps.line_bar_unread_height and ps.line_bar_unread_height[line_idx] or nil
-            target.line_bar_colors[ti] = ps.line_bar_colors and ps.line_bar_colors[line_idx] or nil
+            for _i, field in ipairs(Config.LINE_FIELDS) do
+                local value = ps[field] and ps[field][line_idx]
+                if value ~= nil or target[field] then
+                    target[field] = target[field] or {}
+                    target[field][ti] = value
+                end
+            end
 
             -- Remove from source
             removeLine()
@@ -1039,7 +960,7 @@ function LineEditor.attach(Bookends)
             if p.key ~= pos.key then
                 table.insert(other_buttons, {
                     {
-                        text = _("Move to") .. " " .. p.label,
+                        text = T(_("Move to %1"), p.label),
                         callback = function()
                             moveToRegion(p.key)
                         end,

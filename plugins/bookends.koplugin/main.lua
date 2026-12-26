@@ -32,6 +32,7 @@ local Font = require("ui/font")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local OverlayWidget = require("bookends_overlay_widget")
+local PresetScale = require("bookends_preset_scale")
 local Tokens = require("bookends_tokens")
 local StatusLine = require("status_line")
 local Updater = require("bookends_updater")
@@ -57,10 +58,16 @@ local function bookends_error(context, err)
         UIManager:show(ConfirmBox:new{
             text = msg,
             icon = "notice-warning",
-            ok_text = _("Restart"),
+            -- No restart on Android: exit code 85 shows the launcher's
+            -- crash screen there, so quit cleanly instead (see updater).
+            ok_text = Device:canRestart() and _("Restart") or _("Close"),
             cancel_text = _("Dismiss"),
             ok_callback = function()
-                UIManager:restartKOReader()
+                if Device:canRestart() then
+                    UIManager:restartKOReader()
+                else
+                    UIManager:quit()
+                end
             end,
             cancel_callback = function()
                 _error_dialog_shown = false
@@ -166,6 +173,7 @@ Bookends.DEFAULT_TICK_WIDTH_MULTIPLIER = Config.DEFAULT_TICK_WIDTH_MULTIPLIER
 require("bookends_line_editor").attach(Bookends)
 require("preset_manager").attach(Bookends)
 require("menu.colours_menu")(Bookends)
+require("menu.page_background_menu")(Bookends)
 require("menu.main_menu")(Bookends)
 require("menu.position_menu")(Bookends)
 require("menu.progress_bar_menu")(Bookends)
@@ -175,14 +183,21 @@ require("bookends_textwidget_patch")  -- TextWidget: paint ColorRGB32 fgcolor as
 function Bookends:init()
     self:openSettings()
     self:loadSettings()
+    -- Inactivity auto-hide is transient: every document starts visible.
+    self._auto_hidden = false
+    self:startAutoHideTimer()
     self.ui.menu:registerToMainMenu(self)
     self.ui.view:registerViewModule("bookends", self)
     self:registerFolderShortcut()
+    self.page_background = require("bookends_page_background").attach(self)
     -- The folder listing behind %file_num / %file_count (#89) is memoised for
     -- the folder it was built from. Drop it on every document open so a folder
     -- that has gained or lost files since last time is re-counted; nothing else
     -- would notice, and the rebuild only happens if a preset uses the tokens.
     Tokens.flushFolderCache()
+    -- %published looks once per book open, so a date set in bookshelf since
+    -- shows next time.
+    require("bookends_published").forget()
     self.session_elapsed = 0
     self.session_resume_time = os.time()
     self.session_start_page = nil -- set on first onPageUpdate (stable or raw per setting)
@@ -236,6 +251,18 @@ function Bookends:init()
     -- Register hold-to-skim touch zone
     self:setupTouchZones()
 
+    -- Tag broadcast events, so a popup passing an action on to the reader
+    -- (kit/gesture_zones) never delivers one the reader already had.
+    pcall(function() require("kit/gesture_zones").installBroadcastTag() end)
+
+    -- Watch every input frame so the auto-hide deadline follows real activity.
+    -- registerWidget() also unregisters the hook from onCloseWidget.
+    if not self._auto_hide_input_hook and UIManager.event_hook
+            and UIManager.event_hook.registerWidget then
+        UIManager.event_hook:registerWidget("InputEvent", self)
+        self._auto_hide_input_hook = true
+    end
+
     -- Apply stock bar disable if our setting is active
     if self.stock_bar_disabled then
         local footer = self.ui.view.footer
@@ -264,6 +291,12 @@ function Bookends:init()
 end
 
 function Bookends:onCloseDocument()
+    self:stopAutoHideTimer()
+    self._auto_hidden = false
+    if self.page_background then
+        self.page_background:detach()
+        self.page_background = nil
+    end
     if self._flipping_halo then
         UIManager:close(self._flipping_halo)
         self._flipping_halo = nil
@@ -311,6 +344,15 @@ function Bookends:registerFolderShortcut()
             -- nil rather than a path that isn't there yet: KOReader's
             -- add-shortcut dialog does `enabled = folder ~= nil`.
             if dir and lfs.attributes(dir, "mode") == "directory" then return dir end
+        end,
+    })
+    shortcuts.registerShortcut({
+        provider = "bookends_backgrounds",
+        name = _("Bookends page backgrounds folder"),
+        get = function()
+            local lfs = require("libs/libkoreader-lfs")
+            local dir = require("bookends_page_background").dir()
+            if lfs.attributes(dir, "mode") == "directory" then return dir end
         end,
     })
 end
@@ -538,15 +580,7 @@ function Bookends:setupTouchZones()
                 ratio_w = DTAP_ZONE_MINIBAR.w, ratio_h = DTAP_ZONE_MINIBAR.h,
             },
             handler = function(ges)
-                local action = self.settings:readSetting("bottom_center_tap_action")
-                if action == "toggle" then
-                    self:onToggleBookends()
-                    return true
-                elseif action == "cycle" then
-                    self:onCycleBookendsPreset()
-                    return true
-                elseif action == "library" then
-                    self:onOpenPresetManager()
+                if self:_runBottomCenterAction(self.settings:readSetting("bottom_center_tap_action")) then
                     return true
                 end
                 -- Pass through: let KOReader's other tap zones (page turn etc.) handle this.
@@ -554,6 +588,45 @@ function Bookends:setupTouchZones()
             end,
             overrides = {
                 "readerfooter_tap",
+            },
+        },
+        {
+            -- "Show again on: Tap" only (the handler returns false in the
+            -- other two modes, so taps are untouched there).
+            -- While the overlay is auto-hidden, the first tap anywhere brings
+            -- it back and is used up doing so: no page turn, menu or link.
+            -- The next tap is handled as normal. When the overlay is showing
+            -- the handler returns false and every other zone works as usual.
+            -- It has to run before every zone that takes a tap: the page-turn
+            -- zones cover the whole screen, and as the last zone it never saw
+            -- a tap at all (maintainer, PW5). Swipes and page-turn keys are
+            -- not taps, so they still turn the page and leave it hidden.
+            id = "bookends_auto_hide_tap",
+            ges = "tap",
+            screen_zone = {
+                ratio_x = 0, ratio_y = 0,
+                ratio_w = 1, ratio_h = 1,
+            },
+            handler = function()
+                return self:_onAutoHideTap()
+            end,
+            overrides = {
+                "inertial_scrolling_tap",
+                "tap_link",
+                "readerhighlight_tap_select_mode",
+                "readerhighlight_tap",
+                "tap_top_left_corner",
+                "tap_top_right_corner",
+                "tap_left_bottom_corner",
+                "tap_right_bottom_corner",
+                "bookends_footer_tap",
+                "readerfooter_tap",
+                "readerconfigmenu_ext_tap",
+                "readerconfigmenu_tap",
+                "readermenu_ext_tap",
+                "readermenu_tap",
+                "tap_forward",
+                "tap_backward",
             },
         },
         {
@@ -571,32 +644,131 @@ function Bookends:setupTouchZones()
     })
 end
 
-function Bookends:onHoldBookends(ges)
-    if not self.enabled or not self.skim_on_hold then return end
-    local rects = self._hold_rects
-    if not rects or #rects == 0 then return end
-    local pos = ges.pos
-    local PAD = Screen:scaleBySize(15)
-    for _, r in ipairs(rects) do
-        if pos.x >= r.x - PAD and pos.x < r.x + r.w + PAD
-           and pos.y >= r.y - PAD and pos.y < r.y + r.h + PAD then
-            local Event = require("ui/event")
-            self.ui:handleEvent(Event:new("ShowSkimtoDialog"))
+-- belowText(pos) -> whether pos is in the page's bottom margin, under the
+-- last line of text, where the bottom row is drawn. The long-press gesture works
+-- there like the stock status bar's, even where nothing is drawn (#137). Never
+-- over text: in scroll mode the text runs to the bottom, and a paged document
+-- (PDF, comic) fills the screen, so there only a bar at the bottom counts.
+-- Measured from the screen's bottom edge, so with KOReader's own status bar
+-- showing the strip is smaller than the real gap, never larger.
+function Bookends:_belowText(pos)
+    local ui = self.ui
+    if not (ui and ui.rolling and ui.document) then return false end
+    if ui.view and ui.view.view_mode == "scroll" then return false end
+    local ok, m = pcall(ui.document.getPageMargins, ui.document)
+    local bottom = ok and type(m) == "table" and tonumber(m.bottom) or 0
+    if bottom <= 0 then return false end
+    return pos.y >= Screen:getHeight() - bottom
+end
+
+-- cornerGestureAt(pos) -> whether KOReader's Gesture manager has a long-press
+-- set for the corner pos is in. It wins there, as it does over the stock
+-- status bar's Skim. Our zone covers the screen and is asked before the
+-- Gestures plugin's (registered earlier, and neither overrides the other), so
+-- stepping aside has to happen here.
+local HOLD_CORNERS = { "hold_top_left_corner", "hold_top_right_corner",
+    "hold_bottom_left_corner", "hold_bottom_right_corner" }
+function Bookends:_cornerGestureAt(pos)
+    local g = self.ui.gestures
+    if type(g) ~= "table" or type(g.gestures) ~= "table" or g.ignore_hold_corners then return false end
+    for _i, id in ipairs(HOLD_CORNERS) do
+        local actions = g.gestures[id]
+        local zone = self.ui._zones and self.ui._zones[id]
+        local r = zone and zone.gs_range and zone.gs_range.range
+        if r and type(actions) == "table" and next(actions) ~= nil
+                and pos.x >= r.x and pos.x <= r.x + r.w and pos.y >= r.y and pos.y <= r.y + r.h then
             return true
         end
+    end
+    return false
+end
+
+-- onBottomBar(pos) -> whether pos is on (or a finger's width from) a full-width
+-- progress bar in the lower half of the screen. Bars up the sides don't count.
+function Bookends:_onBottomBar(pos)
+    local PAD, H = Screen:scaleBySize(15), Screen:getHeight()
+    for _i, r in ipairs(self._hold_rects or {}) do
+        if r.h <= H * 0.5 and r.y + r.h * 0.5 >= H * 0.5
+                and pos.x >= r.x - PAD and pos.x < r.x + r.w + PAD
+                and pos.y >= r.y - PAD and pos.y < r.y + r.h + PAD then
+            return true
+        end
+    end
+    return false
+end
+
+-- What a tap or a long-press at the bottom center can do. Returns true when it
+-- did something; anything else ("none", nil, a later version's action) passes
+-- the gesture on.
+function Bookends:_runBottomCenterAction(action)
+    if action == "toggle" then
+        self:onToggleBookends()
+    elseif action == "cycle" then
+        self:onCycleBookendsPreset()
+    elseif action == "library" then
+        self:onOpenPresetManager()
+    elseif action == "skim" then
+        self.ui:handleEvent(require("ui/event"):new("ShowSkimtoDialog"))
+    else
+        return false
+    end
+    return true
+end
+
+-- The long-press action: "skim" (the default), "toggle", "cycle", "library" or
+-- "none". Up to 5.31.0 this was an on/off switch for Skim, skim_on_hold: read
+-- it until an action is picked, and keep it right for anyone going back.
+function Bookends:getHoldAction()
+    return self.settings:readSetting("bottom_center_hold_action")
+        or (self.settings:readSetting("skim_on_hold") == false and "none" or "skim")
+end
+
+function Bookends:setHoldAction(action)
+    self.settings:saveSetting("bottom_center_hold_action", action)
+    self.settings:saveSetting("skim_on_hold", action == "skim")
+end
+
+function Bookends:onHoldBookends(ges)
+    local action = self:getHoldAction()
+    -- Skim stands in for the stock bar's, so it goes when Bookends does. The
+    -- others work hidden or not, as they do on a tap: toggle has to bring it back.
+    if action == "skim" and (not self.enabled or self._format_hidden or self._auto_hidden) then return end
+    local pos = ges.pos
+    if self:_cornerGestureAt(pos) then return end
+    if self:_belowText(pos) or self:_onBottomBar(pos) then
+        return self:_runBottomCenterAction(action) or nil
     end
 end
 
 function Bookends:onToggleBookends()
+    -- If inactivity hid the overlay, the first toggle brings it back rather
+    -- than turning Bookends off (enabled is still true underneath).
+    if self._auto_hidden then
+        self:revealOverlay()
+        return true
+    end
     self.enabled = not self.enabled
     self.settings:saveSetting("enabled", self.enabled)
+    if self.enabled then
+        self:startAutoHideTimer()
+    else
+        self:stopAutoHideTimer()
+    end
     self:markDirty()
     return true
 end
 
 function Bookends:onSetBookends(new_state)
+    -- An explicit visibility request always clears the transient hidden state,
+    -- so "set visibility: on" restores an overlay the timer took away.
+    self._auto_hidden = false
     self.enabled = new_state
     self.settings:saveSetting("enabled", self.enabled)
+    if self.enabled then
+        self:startAutoHideTimer()
+    else
+        self:stopAutoHideTimer()
+    end
     self:markDirty()
     return true
 end
@@ -702,7 +874,10 @@ function Bookends:loadSettings()
         truncation_priority = self.settings:readSetting("truncation_priority", "center"),
     }
 
-    self.skim_on_hold = self.settings:readSetting("skim_on_hold", true)
+    self.auto_hide_seconds = tonumber(self.settings:readSetting("auto_hide_seconds", 0)) or 0
+    -- What brings an auto-hidden overlay back: "page" (a page turn, the
+    -- default), "tap" or "gesture" (only the visibility toggle).
+    self.auto_hide_reveal = Bookends.resolveAutoHideReveal(self.settings)
     self.disable_auto_refresh = self.settings:isTrue("disable_auto_refresh")
     self.check_updates = self.settings:readSetting("check_updates", false)
     self.dev_branch = self.settings:readSetting("dev_branch", "")
@@ -914,10 +1089,18 @@ function Bookends:buildPreset()
         preset[key] = self.settings:readSetting(key)
     end
     preset.schema_version = Config.SCHEMA_VERSION
-    return preset
+    -- The screen the pixel values were laid out for, so they can be rescaled on
+    -- another (see bookends_preset_scale.lua). As it was when they were loaded:
+    -- KOReader applies a new DPI at once, and an autosave after that still
+    -- holds the old pixel values. The next book open rescales them.
+    return PresetScale.stamp(preset, self._px_layout or PresetScale.layoutOf(Device.screen))
 end
 
 function Bookends:loadPreset(preset)
+    -- Made on a screen of another size: lay its pixel values out at this one's
+    -- scale. Returns a copy when it rescales, so the caller's table is untouched.
+    self._px_layout = PresetScale.layoutOf(Device.screen)
+    preset = PresetScale.adapt(preset, self._px_layout.px_scale, self._px_layout.px_screen)
     -- Ignore preset.enabled — it's a global on/off, not a style (kept in
     -- older files but no longer applied on load).
     if preset.defaults then
@@ -1049,7 +1232,12 @@ function Bookends:_scheduleRepaint(dispatcher)
         self._repaint_scheduled = true
         UIManager:nextTick(function()
             self._repaint_scheduled = false
-            if self.dirty then dispatcher() end
+            if not self.dirty then return end
+            if self.page_background and self.page_background:needsWholePage() then
+                UIManager:setDirty(self.ui, "ui")
+            else
+                dispatcher()
+            end
         end)
     end
 
@@ -1068,20 +1256,57 @@ function Bookends:_scheduleRepaint(dispatcher)
     UIManager:scheduleIn(2, self._pending_autosave)
 end
 
+-- _edgeStrips() -> top, bottom: the full-width strips the overlay painted
+-- at the last paint, from the screen's edge to the inner edge of its band
+-- (text, bars and the background fill, which runs edge to edge), as Geoms,
+-- or nil for a side with nothing painted.
+function Bookends:_edgeStrips()
+    if not (self._top_paint_rect or self._bottom_paint_rect
+            or self._top_fill_end or self._bottom_fill_start) then
+        return nil, nil
+    end
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local top_end = 0
+    if self._top_paint_rect then
+        local r = self._top_paint_rect
+        top_end = math.max(top_end, r.y + r.h)
+    end
+    if self._top_fill_end then top_end = math.max(top_end, self._top_fill_end) end
+    local bot_start = sh
+    if self._bottom_paint_rect then bot_start = math.min(bot_start, self._bottom_paint_rect.y) end
+    if self._bottom_fill_start then bot_start = math.min(bot_start, self._bottom_fill_start) end
+    local top = top_end > 0 and Geom:new{ x = 0, y = 0, w = sw, h = math.min(sh, top_end) } or nil
+    local bot = bot_start < sh and Geom:new{ x = 0, y = math.max(0, bot_start), w = sw, h = sh - math.max(0, bot_start) } or nil
+    return top, bot
+end
+
+-- markDirty: repaint the reader with the overlay rebuilt. The refresh covers
+-- the strips at the top and bottom edges where the overlay was painted
+-- before and where it is painted now (read after the repaint), not the
+-- whole screen: a whole-screen "ui" merged with a dialog's closing flashui
+-- into a whole-screen flash (maintainer, PW5). With no band painted on
+-- either side, before or after, the whole screen as before.
 function Bookends:markDirty(refresh_mode)
     local mode = refresh_mode or "ui"
     self:_scheduleRepaint(function()
-        -- Nothing is drawn now and nothing was drawn before (e.g. bookends is off and the top bar is the one
-        -- showing bars): there is nothing to repaint or to erase, and a whole-page refresh would only be an
-        -- extra, visible refresh (typically right after opening a book). If it WAS drawing (just turned off or
-        -- hidden), the refresh is still needed to erase it.
-        if (not self.enabled or self._format_hidden) and not self._has_painted then
-            return
+        local top0, bot0 = self:_edgeStrips()
+        local function side(before, pick)
+            return function()
+                local top1, bot1 = self:_edgeStrips()
+                if not (top0 or bot0 or top1 or bot1) then
+                    -- Nothing known on either side: the whole screen, once.
+                    if pick == 1 then return mode end
+                    return nil
+                end
+                local now = pick == 1 and top1 or bot1
+                if before and now then return mode, before:combine(now) end
+                if before or now then return mode, before or now end
+                return nil
+            end
         end
-        if not self.enabled or self._format_hidden then
-            self._has_painted = false   -- this refresh erases the overlay
-        end
-        UIManager:setDirty(self.ui, mode)
+        UIManager:setDirty(self.ui, side(top0, 1))
+        -- Refresh only: ReaderUI is already flagged for the repaint above.
+        UIManager:setDirty(nil, side(bot0, 2))
     end)
 end
 
@@ -1115,6 +1340,9 @@ function Bookends:_refreshOverlayBands()
 end
 
 function Bookends:markOverlayDirty()
+    -- Nothing to refresh while the inactivity timer has hidden the overlay.
+    -- Revealing marks dirty again, which rebuilds the current clock/battery state.
+    if self._auto_hidden then return end
     -- #114: while a menu or dialog covers the reader the overlay is not
     -- visible, so repainting buys nothing except a full-page write to the
     -- framebuffer underneath the menu - and that write races KOReader's
@@ -1265,10 +1493,12 @@ function Bookends:onPageUpdate()
     -- Calling setDirty here would cause a second e-ink refresh (visible flicker).
     self.dirty = true
     self._tick_cache = nil
+    self:_revealOnPageTurn()
 end
 function Bookends:onPosUpdate()
     self.dirty = true
     self._tick_cache = nil
+    self:_revealOnPageTurn()
 end
 function Bookends:onReaderFooterVisibilityChange()
     -- Just set dirty; KOReader's own paint cycle for the visibility change
@@ -1481,6 +1711,7 @@ function Bookends:buildBarMarkers(mk_cfg, src)
 end
 function Bookends:onSuspend()
     self:stopRefreshTimer()
+    self:stopAutoHideTimer()
     -- Drop any pending resume repaint; the next onResume re-arms it if needed.
     self._resume_repaint_pending = nil
 end
@@ -1494,6 +1725,9 @@ function Bookends:onResume()
     self._marker_session_anchor = Tokens.captureMarkerAnchor(self.ui, Tokens.getCurrentPageNumber(self.ui))
         or self._marker_session_anchor
     self:backgroundUpdateCheck()
+    -- Re-arm the inactivity timer after suspend, unless the overlay was hidden
+    -- before sleeping (startAutoHideTimer no-ops while _auto_hidden is set).
+    self:startAutoHideTimer()
 
     -- A repaint here would blit our overlay onto a screensaver that's still
     -- showing (some devices, e.g. Kobo Clara Color, keep the screensaver up with
@@ -1555,15 +1789,18 @@ end
 Bookends._is_subprocess = false
 
 function Bookends:paintTo(bb, x, y)
-    if not self.enabled or self._format_hidden then return end
+    if not self.enabled or self._format_hidden or self._auto_hidden then
+        -- Clear the flag even when nothing is drawn: the auto-hide repaint is
+        -- a normal dirty request whose paintTo call happens to be a no-op.
+        self.dirty = false
+        return
+    end
     -- Skip overlay painting in thumbnail subprocesses. Mirrors the stock
     -- footer's footer_visible=false in readerthumbnail.lua: a 200px-tall
     -- thumbnail can't legibly carry overlay text, and on Kindle several token
     -- code paths (notably %batt_icon → powerd:isCharging via lipc) block for
     -- ~10s after fork because the parent shares a stateful FD with the child.
     if Bookends._is_subprocess then return end
-    -- The overlay has drawn something that is on screen (see markDirty)
-    self._has_painted = true
 
     -- #114: a value-tick repaint was deferred while something covered the
     -- reader. We are being painted now, so the framebuffer is current again,
@@ -1865,10 +2102,11 @@ end
 --- @param active_line_indices table|nil  per-key array of line indices that
 ---   actually paint (from Phase 1). When supplied, only those lines contribute
 ---   to height_px so the fill matches the rendered band — empty conditional
----   lines and parity-filtered lines drop out. Falls back to walking all
----   #lines when omitted, which preserves the original "fill is invariant
----   under enabled-toggle" property for disabled positions (Phase 1 skips
----   them, so they have no entry in active_line_indices).
+---   lines and parity-filtered lines drop out, and a position with no entry
+---   painted nothing at all, so it counts for nothing. Disabled positions are
+---   the exception: Phase 1 skips them, so they never have an entry, and they
+---   are measured by all their #lines to keep the fill the same height when a
+---   position is switched off. Omitted, every position is measured that way.
 function Bookends:_assembleFillPositionsData(active_line_indices)
     local Screen_local = Device.screen
     local font_scale = self.defaults.font_scale or 100
@@ -1888,7 +2126,10 @@ function Bookends:_assembleFillPositionsData(active_line_indices)
         end
         local total_height = 0
         local first_line_h, last_line_h = 0, 0
-        local indices = active_line_indices and active_line_indices[pos.key]
+        local indices
+        if active_line_indices and not p.disabled then
+            indices = active_line_indices[pos.key] or {}
+        end
         if indices then
             for n, i in ipairs(indices) do
                 local h = line_h_at(i)
@@ -1916,6 +2157,27 @@ function Bookends:_assembleFillPositionsData(active_line_indices)
         }
     end
     return data
+end
+
+--- The edges of the text band, for this paint.
+--- @return fill  extents of the lines that painted: what the background fill
+---   covers. A row with nothing showing has no fill.
+--- @return band  the same, for bars placed relative to the line text
+---   (OverlayWidget.bandBarY), except that a row with nothing showing keeps the
+---   edge its lines would have. Without that, a bar beside a line shown only on
+---   odd pages would jump to a different place on every even one.
+function Bookends:_computeBandExtents(active_line_indices, screen_h)
+    local fill = OverlayWidget.computeEndFillExtents(
+        self:_assembleFillPositionsData(active_line_indices), screen_h)
+    if fill.top_any_enabled and fill.bottom_any_enabled then return fill, fill end
+    local all = OverlayWidget.computeEndFillExtents(
+        self:_assembleFillPositionsData(), screen_h)
+    local top = fill.top_any_enabled and fill or all
+    local bottom = fill.bottom_any_enabled and fill or all
+    return fill, {
+        top_y = top.top_y, top_any_enabled = top.top_any_enabled,
+        bottom_y = bottom.bottom_y, bottom_any_enabled = bottom.bottom_any_enabled,
+    }
 end
 
 --- How much room bookshelf's in-reader status line needs at the top, or 0.
@@ -2094,9 +2356,8 @@ function Bookends:_paintToInner(bb, x, y)
     -- (OverlayWidget.bandBarY). Computed every paint, not only when a fill or a
     -- relative bar needs it: it is arithmetic over six positions, and the bar
     -- menu reads the last value to convert a bar's position without it jumping.
-    local band_extents = OverlayWidget.computeEndFillExtents(
-        self:_assembleFillPositionsData(active_line_indices), screen_h)
-    self._band_extents = band_extents
+    local fill_extents
+    fill_extents, self._band_extents = self:_computeBandExtents(active_line_indices, screen_h)
 
     -- Each section has its own colour (#102). Colour.backgroundFor resolves
     -- one: its own key, else the original shared background_color, so an older
@@ -2108,8 +2369,10 @@ function Bookends:_paintToInner(bb, x, y)
         local bottom_bg = Colour.backgroundFor(read, "bottom")
         local top_color = top_bg and Colour.parseColorValue(top_bg, is_colour)
         local bottom_color = bottom_bg and Colour.parseColorValue(bottom_bg, is_colour)
+        -- Where the fills reach, for markDirty's edge strips (_edgeStrips).
+        self._top_fill_end, self._bottom_fill_start = nil, nil
         if top_color or bottom_color then
-            local extents = band_extents
+            local extents = fill_extents
             if top_color and extents.top_any_enabled and extents.top_y > 0 then
                 -- Start BELOW bookshelf's strip and extend by however far
                 -- the top row moved down for it. Two reasons, both real:
@@ -2127,11 +2390,13 @@ function Bookends:_paintToInner(bb, x, y)
                 local fill_h = extents.top_y
                 if fill_h > 0 then
                     OverlayWidget.bbPaintRect(bb, x, y + strip_h, screen_w, fill_h, top_color)
+                    self._top_fill_end = strip_h + fill_h
                 end
             end
             if bottom_color and extents.bottom_any_enabled and extents.bottom_y < screen_h then
                 local h = screen_h - extents.bottom_y
                 OverlayWidget.bbPaintRect(bb, x, y + extents.bottom_y, screen_w, h, bottom_color)
+                self._bottom_fill_start = extents.bottom_y
             end
         end
     end
@@ -2535,12 +2800,17 @@ end
 
 function Bookends:onCloseWidget()
     self:stopRefreshTimer()
+    self:stopAutoHideTimer()
+    -- registerWidget() unregisters the InputEvent hook after this returns;
+    -- clearing the guard lets the same instance re-register if it is re-inited.
+    self._auto_hide_input_hook = false
     if self.widget_cache then
         OverlayWidget.freeWidgets(self.widget_cache)
         self.widget_cache = nil
     end
     self._top_paint_rect = nil
     self._bottom_paint_rect = nil
+    self._top_fill_end, self._bottom_fill_start = nil, nil
     if self.settings then
         self.settings:flush()
     end
@@ -2560,6 +2830,7 @@ end
 -- the koplugin folder is already purged; what remains is everything we wrote
 -- into koreader/settings/, which we own and clear here.
 function Bookends:deletePluginSettings()
+    self:stopAutoHideTimer()
     -- Cancel before clearing self.settings: the 2 s autosave debounce can
     -- otherwise fire between our delete and the user accepting the restart
     -- prompt, recreating the file we just removed.
@@ -2567,6 +2838,7 @@ function Bookends:deletePluginSettings()
         UIManager:unschedule(self._pending_autosave)
         self._pending_autosave = nil
     end
+    pcall(require("bookends_page_background").removeStarters, self.settings)
     self.settings = nil
     self.today_marker_settings = nil
 
@@ -2627,130 +2899,363 @@ function Bookends:stopRefreshTimer()
     self.refresh_timer_func = nil
 end
 
+-- ─── Inactivity auto-hide ────────────────────────────────
+
+-- While a menu/dialog is open, poll at this interval for it closing. Menu
+-- close happens inside the input frame that opened the item, so there is no
+-- later InputEvent guaranteed to arm the timer.
+local AUTO_HIDE_RECHECK_SECONDS = 1
+
+--- Arm (or re-arm) the auto-hide deadline. Called on every input event while
+--- the overlay is visible, so each interaction pushes the deadline out.
+--- No-op when the feature is off, Bookends is disabled/format-hidden, or the
+--- overlay is already hidden by the timer.
+function Bookends:startAutoHideTimer()
+    self:stopAutoHideTimer()
+    local seconds = tonumber(self.auto_hide_seconds) or 0
+    if seconds <= 0 or not self.enabled or self._format_hidden or self._auto_hidden then
+        return
+    end
+    -- Never arm the countdown while a menu or dialog covers the reader. A
+    -- timer firing underneath one is the repaint-under-a-dialog case that
+    -- caused the settings dialog to lock up on device.
+    local top = UIManager:getTopmostVisibleWidget()
+    if top and top ~= self.ui then
+        -- Closing a menu is handled inside the same input frame as the menu
+        -- item tap, so no later InputEvent will re-arm us. Poll briefly so
+        -- the countdown starts as soon as the reader is uncovered again.
+        self._auto_hide_timer = function()
+            self._auto_hide_timer = nil
+            self:startAutoHideTimer()
+        end
+        UIManager:scheduleIn(AUTO_HIDE_RECHECK_SECONDS, self._auto_hide_timer)
+        return
+    end
+    self._auto_hide_timer = function()
+        self._auto_hide_timer = nil
+        self:_onAutoHideTimeout()
+    end
+    UIManager:scheduleIn(seconds, self._auto_hide_timer)
+end
+
+function Bookends:stopAutoHideTimer()
+    if self._auto_hide_timer then
+        UIManager:unschedule(self._auto_hide_timer)
+        self._auto_hide_timer = nil
+    end
+end
+
+function Bookends:_onAutoHideTimeout()
+    if not self.enabled or self._format_hidden or self._auto_hidden then return end
+    -- If a menu/dialog or the screensaver appeared after the timer was armed,
+    -- do nothing. Hiding here would repaint underneath it (#114 / #73). The
+    -- next interaction with the reading screen re-arms the countdown.
+    local top = UIManager:getTopmostVisibleWidget()
+    if Device.screen_saver_mode or (top and top ~= self.ui) then return end
+    self._auto_hidden = true
+    self._tick_cache = nil
+    self.dirty = true
+    self._deferred_overlay_repaint = nil
+    self:markDirty()
+end
+
+--- What brings an auto-hidden overlay back ("Show again on"):
+---   "page"     any page turn shows it and restarts the countdown, so it is
+---              there briefly on each new page; no tap is taken. The default.
+---   "tap"      the first tap shows it and is used up (no page turn).
+---   "gesture"  only the visibility toggle gesture.
+--- The toggle gesture works in all three.
+local AUTO_HIDE_REVEAL_MODES = { page = true, tap = true, gesture = true }
+local AUTO_HIDE_REVEAL_DEFAULT = "page"
+
+--- The stored mode. Before this choice there was an On | Off switch, "Tap
+--- shows it again" (auto_hide_tap_reveal, on unless stored false). With no
+--- mode stored, that switch decides if it was ever stored: off is "gesture",
+--- on is "tap". Never stored: the default. A value this version doesn't know
+--- (a later version's, or a hand edit) counts as not stored.
+function Bookends.resolveAutoHideReveal(settings)
+    local mode = settings:readSetting("auto_hide_reveal")
+    if AUTO_HIDE_REVEAL_MODES[mode] then return mode end
+    local old = settings:readSetting("auto_hide_tap_reveal")
+    if old == false then return "gesture" end
+    if old == true then return "tap" end
+    return AUTO_HIDE_REVEAL_DEFAULT
+end
+
+--- The live mode, never anything but one of the three.
+function Bookends:_autoHideReveal()
+    local mode = self.auto_hide_reveal
+    -- No tap to wait for without a touch screen: the next page turn, then.
+    if mode == "tap" and not Device:isTouchDevice() then return "page" end
+    if AUTO_HIDE_REVEAL_MODES[mode] then return mode end
+    return AUTO_HIDE_REVEAL_DEFAULT
+end
+
+--- The auto-hide panel's second setting, under the delay: the three-way
+--- choice and a line saying what the picked one does. Saved as it is picked.
+function Bookends:autoHideRevealBlocks(refresh)
+    local mode = self:_autoHideReveal()
+    local hint
+    if mode == "tap" then
+        hint = _("The first tap brings Bookends back; it doesn't turn the page. The visibility toggle gesture works too.")
+    elseif mode == "gesture" then
+        hint = _("Taps turn the page as usual. Only the visibility toggle gesture brings Bookends back.")
+    else
+        hint = _("Bookends shows on each new page, then hides again. The visibility toggle gesture works too.")
+    end
+    local items = { { key = "page", label = _("Page turn") } }
+    if Device:isTouchDevice() then items[2] = { key = "tap", label = _("Tap") } end
+    items[#items + 1] = { key = "gesture", label = _("Gesture only") }
+    return {
+        { type = "segmented", label = _("Show again on"),
+          items = items,
+          active = mode,
+          on_pick = function(key)
+              if not AUTO_HIDE_REVEAL_MODES[key] then return end
+              self.auto_hide_reveal = key
+              self.settings:saveSetting("auto_hide_reveal", key)
+              refresh()
+          end },
+        { type = "hint", text = hint },
+    }
+end
+
+--- For the panel's Cancel, X and Back: a function putting the stored mode
+--- back as it is now. If none is stored it is removed again, not written,
+--- so backing out never pins today's default into the settings.
+function Bookends:autoHideRevealRevert()
+    local stored = self.settings:readSetting("auto_hide_reveal")
+    return function()
+        if stored == nil then
+            self.settings:delSetting("auto_hide_reveal")
+        else
+            self.settings:saveSetting("auto_hide_reveal", stored)
+        end
+        self.auto_hide_reveal = Bookends.resolveAutoHideReveal(self.settings)
+    end
+end
+
+--- "Show again on: Page turn". A page turn while auto-hidden (tap, swipe or
+--- key; PageUpdate in paged view, PosUpdate in scroll view) shows the overlay
+--- and restarts the countdown. It asks for no repaint of its own: the handlers
+--- have just set self.dirty, and the page turn's paint calls our paintTo,
+--- which now draws, so the overlay arrives in the page's own refresh (a
+--- setDirty here would be a second one). Both events also follow a re-render
+--- or a jump made from a menu; showing then is the same as an overlay that
+--- was never hidden, and startAutoHideTimer keeps the countdown waiting until
+--- the reader is uncovered.
+function Bookends:_revealOnPageTurn()
+    if not self._auto_hidden or not self.enabled or self._format_hidden then return end
+    if self:_autoHideReveal() ~= "page" then return end
+    self._auto_hidden = false
+    self:startAutoHideTimer()
+end
+
+--- Clear the transient hidden state and bring the overlay back. Used by the
+--- toggle gesture, "set visibility: on", and a tap in "tap" mode.
+function Bookends:revealOverlay()
+    local was_hidden = self._auto_hidden
+    self._auto_hidden = false
+    if not self.enabled or self._format_hidden then
+        self:stopAutoHideTimer()
+        return
+    end
+    self:startAutoHideTimer()
+    if was_hidden then self:markDirty() end
+end
+
+--- Any input frame restarts the idle clock, but does not reveal a hidden
+--- overlay by itself. Taps have their own observer below, page turns
+--- _revealOnPageTurn above.
+function Bookends:onInputEvent()
+    if not self.enabled or self._format_hidden or self._auto_hidden then return end
+    self:startAutoHideTimer()
+end
+
+--- A tap while auto-hidden, in "tap" mode: bring the overlay back and take
+--- the tap (true), so it doesn't also turn the page. Otherwise false: the tap
+--- goes on to the page-turn, menu and link zones as usual.
+function Bookends:_onAutoHideTap()
+    if not self.enabled or self._format_hidden or not self._auto_hidden then return false end
+    -- "page" and "gesture": the tap is a normal tap. In "page" the page turn
+    -- it causes brings the overlay back; in "gesture" only the toggle does.
+    if self:_autoHideReveal() ~= "tap" then return false end
+    self:revealOverlay()
+    return true
+end
+
 -- ─── Menu ────────────────────────────────────────────────
 
 function Bookends:hideMenu(touchmenu_instance)
     return DialogHelpers.hideParentMenu(touchmenu_instance)
 end
 
---- @param extra_button table|nil  Optional shortcut button rendered between
----   Default and Apply, shape `{ text = string, value = number }`. When tapped,
----   the dialog sets `value` to the supplied number, fires on_change, then
----   closes — matching the one-tap-commit feel of the colour picker's White
----   shortcut on the greyscale nudge for background_color.
-function Bookends:showNudgeDialog(title, value, min_val, max_val, default_val, unit, on_change, on_close, small_step, large_step, touchmenu_instance, on_default, default_label, extra_button)
-    local ButtonDialog = require("ui/widget/buttondialog")
+--- showNudgeDialog: a value over a range, as bookshelf's size pages (STYLE.md):
+--- a slim panel (centred, clear of the overlay at the screen's edges), a
+--- slider (tap or drag the track; grey cards step by small_step beside it and
+--- by large_step outside it; the range's ends and Default ticked under it),
+--- or for a wide range a stepper with the same two steps,
+--- the value in the title, and Cancel | Default | Done.
+---
+--- Each step shows at once in the panel; on_change (the caller's preview
+--- and save) runs once the taps pause, so rapid taps never queue behind
+--- whole-screen repaints. Cancel, the X and Back put the opening value back;
+--- a tap outside is Done (the reader can be looked at behind it). on_close
+--- runs on every way out, after the menu behind is back.
+---
+--- @param large_step number|false|nil  the big step (nil: 10; false: none)
+--- @param on_default function|nil  Default's own action (the caller resets
+---   to "no value", e.g. a per-style default); the panel closes after it.
+---   Without it Default sets default_val, and is greyed at it.
+--- @param default_label string|nil  Default's label, with on_default
+--- @param extra_button table|nil  `{ text, value | callback }`: a footer
+---   button between Default and Done that sets value (or runs callback,
+---   for a non-numeric choice such as transparent) and closes.
+--- @param medium_step number|nil  Kept for callers; the slider has a fine and
+---   a big step, and a tap on the track covers the rest.
+--- @param opts table|nil  opts.blocks(refresh) -> more page blocks under the
+---   value (a related setting on the same panel: auto-hide's "Show again
+---   on"); refresh() redraws the panel. opts.on_revert(): Cancel, the X
+---   and Back undo those too. opts.label: the stepper's label, when the
+---   title names the whole panel rather than the number. opts.format(v):
+---   the value as shown (0 as "Never"). opts.no_default_tick: no "Default"
+---   tick under the slider (when Default has a name of its own).
+function Bookends:showNudgeDialog(title, value, min_val, max_val, default_val, unit, on_change, on_close, small_step, large_step, touchmenu_instance, on_default, default_label, extra_button, medium_step, opts) -- luacheck: ignore medium_step
+    opts = opts or {}
     local restoreMenu = self:hideMenu(touchmenu_instance)
-    local orig_on_close = on_close
-    on_close = function()
-        restoreMenu()
-        if orig_on_close then orig_on_close() end
-    end
-    local dialog
-    local original_value = value
     small_step = small_step or 1
     if large_step == nil then large_step = 10 end
+    unit = unit or ""
+    local original = value
+    local current = value     -- what the panel shows
+    local applied = value     -- what on_change last saw
+    local dialog
+    local closed = false
 
-    -- ButtonDialog:reinit() keeps a stale self.layout (buttondialog.lua:267),
-    -- stranding the d-pad cursor on freed widgets after a nudge. Discard it so
-    -- init() rebuilds, then re-anchor focus next tick. No-op on touch.
-    local function rebuild()
-        dialog.layout = nil
-        dialog:reinit()
-        dialog:refocusWidget(true)
+    local function apply()
+        if current ~= applied then
+            applied = current
+            on_change(current)
+        end
     end
+    local function flush()
+        UIManager:unschedule(apply)
+        apply()
+    end
+    local function setValue(v)
+        v = math.max(min_val, math.min(max_val, v))
+        if v == current then return end
+        current = v
+        UIManager:unschedule(apply)
+        UIManager:scheduleIn(0.35, apply)
+        if dialog then dialog:refresh() end
+    end
+    local function finish()
+        if closed then return end
+        closed = true
+        restoreMenu()
+        if on_close then on_close() end
+    end
+    local function revert()
+        UIManager:unschedule(apply)
+        if opts.on_revert then opts.on_revert() end
+        current = original
+        if applied ~= original then
+            applied = original
+            on_change(original)
+        end
+    end
+    local function show(v)
+        if opts.format then return opts.format(v) end
+        return tostring(v) .. unit
+    end
+    -- STYLE.md: an amount over a range is a slider, a number a stepper. A
+    -- range of more than 50 big steps (an offset up to 999 px, a delay up to
+    -- an hour) is a number: a slider across it is too coarse to aim.
+    local span_steps = (max_val - min_val) / ((large_step or small_step) > 0 and (large_step or small_step) or 1)
+    local use_stepper = span_steps > 50
 
-    local function update(delta)
-        value = math.max(min_val, math.min(max_val, value + delta))
-        on_change(value)
-        rebuild()
-    end
-
-    local nudge_buttons = {}
-    if large_step then
-        table.insert(nudge_buttons, { text = "-" .. large_step, callback = function() update(-large_step) end })
-    end
-    table.insert(nudge_buttons, { text = "-" .. small_step, callback = function() update(-small_step) end })
-    table.insert(nudge_buttons, { text_func = function() return tostring(value) .. unit end, enabled = false })
-    table.insert(nudge_buttons, { text = "+" .. small_step, callback = function() update(small_step) end })
-    if large_step then
-        table.insert(nudge_buttons, { text = "+" .. large_step, callback = function() update(large_step) end })
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,
-        title = title .. ": " .. value .. unit,
-        tap_close_callback = function()
-            -- Revert to original value on tap-outside
-            if value ~= original_value then
-                value = original_value
-                on_change(value)
-            end
-            if on_close then on_close() end
-        end,
-        buttons = (function()
-            local footer = {
-                {
-                    text = _("Cancel"),
-                    callback = function()
-                        if value ~= original_value then
-                            value = original_value
-                            on_change(value)
-                        end
-                        UIManager:close(dialog)
-                        if on_close then on_close() end
-                    end,
-                },
-                { text = default_label or (_("Default") .. " " .. default_val .. unit), callback = function()
-                    if on_default then
-                        on_default()
-                        UIManager:close(dialog)
-                        if on_close then on_close() end
-                    else
-                        value = default_val; on_change(value); rebuild()
-                    end
-                end },
-            }
-            if extra_button then
-                table.insert(footer, {
-                    text = extra_button.text,
-                    callback = function()
-                        -- callback wins over value so non-numeric sentinels
-                        -- (e.g. `false` for explicit-transparent colour) can
-                        -- bypass the on_change(value) numeric pipeline.
-                        if extra_button.callback then
-                            extra_button.callback()
-                        else
-                            value = extra_button.value
-                            on_change(value)
-                        end
-                        UIManager:close(dialog)
-                        if on_close then on_close() end
-                    end,
-                })
-            end
-            table.insert(footer, {
-                text = _("Apply"),
-                is_enter_default = true,
-                callback = function()
-                    UIManager:close(dialog)
-                    if on_close then on_close() end
-                end,
-            })
-            return { nudge_buttons, footer }
-        end)(),
+    local footer = {
+        { text = _("Cancel"), callback = function()
+            revert(); UIManager:close(dialog); finish()
+        end },
     }
-    -- dismissable=false makes ButtonDialog skip its own Back binding
-    -- (buttondialog.lua:98), trapping keyed/d-pad users. Re-add only the Back
-    -- key (taps outside stay ignored). Back → ButtonDialog:onClose → our
-    -- tap_close_callback (revert) then close, i.e. Back == Cancel.
-    if Device:hasKeys() then
-        local back_group = util.tableDeepCopy(Device.input.group.Back)
-        table.insert(back_group, Device:hasFewKeys() and "Left" or "Menu")
-        dialog.key_events.Close = { { back_group } }
+    if on_default then
+        footer[#footer + 1] = { text = default_label or _("Default"), callback = function()
+            UIManager:unschedule(apply)
+            on_default()
+            UIManager:close(dialog); finish()
+        end }
+    else
+        footer[#footer + 1] = { text = default_label or _("Default"),
+            enabled_func = function() return current ~= default_val end,
+            callback = function() setValue(default_val) end }
     end
-    UIManager:show(dialog)
+    if extra_button then
+        footer[#footer + 1] = { text = extra_button.text, callback = function()
+            UIManager:unschedule(apply)
+            -- callback wins over value, so a non-numeric choice (false for an
+            -- explicit transparent colour) bypasses on_change's numbers.
+            if extra_button.callback then
+                extra_button.callback()
+            else
+                current = extra_button.value
+                applied = current
+                on_change(current)
+            end
+            UIManager:close(dialog); finish()
+        end }
+    end
+    footer[#footer + 1] = { text = _("Done"), primary = true, callback = function()
+        flush(); UIManager:close(dialog); finish()
+    end }
+
+    dialog = require("kit/page_dialog").show{
+        -- The stepper shows the value itself; the slider's is in the title.
+        title = function()
+            if use_stepper then return title end
+            return T(_("%1: %2"), title, show(current))
+        end,
+        page = function()
+            local blocks
+            if use_stepper then
+                blocks = {
+                    { type = "stepper", label = opts.label or title, value = show(current),
+                      on_dec = function() setValue(current - small_step) end,
+                      on_inc = function() setValue(current + small_step) end,
+                      big = large_step or nil,
+                      on_big_dec = large_step and function() setValue(current - large_step) end or nil,
+                      on_big_inc = large_step and function() setValue(current + large_step) end or nil },
+                }
+            else
+                blocks = {
+                    { type = "slider", value = current, min = min_val, max = max_val,
+                      step = small_step, big = large_step or nil,
+                      default = (not opts.no_default_tick and default_val
+                          and default_val >= min_val and default_val <= max_val) and default_val or nil,
+                      format = show, on_change = setValue, no_value = true },
+                }
+            end
+            if opts.blocks then
+                for _i, bl in ipairs(opts.blocks(function() if dialog then dialog:refresh() end end)) do
+                    blocks[#blocks + 1] = bl
+                end
+            end
+            return { blocks = blocks }
+        end,
+        -- Centred, not low on the screen as bookshelf's are: bookends' preview
+        -- is at the top and bottom edges, where a low panel would cover the
+        -- very line being adjusted.
+        footer = footer,
+        on_tap_outside = function()
+            flush(); UIManager:close(dialog); finish()
+        end,
+        -- The X and Back (closed already): put the value back.
+        on_close = function() revert(); finish() end,
+    }
+    return dialog
 end
+
 
 -- showFontPicker(current_face, on_select, default_face, opts)
 -- opts (optional table):
@@ -2775,6 +3280,8 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
     local HorizontalGroup = require("ui/widget/horizontalgroup")
     local HorizontalSpan = require("ui/widget/horizontalspan")
     local InputContainer = require("ui/widget/container/inputcontainer")
+    local Kit = require("kit/popup_kit")
+    local key_state = {}   -- the keys' cursor, kept over a rebuild
     local LeftContainer = require("ui/widget/container/leftcontainer")
     local LineWidget = require("ui/widget/linewidget")
     local Size = require("ui/size")
@@ -2983,19 +3490,41 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
         }
 
         local list_group = VerticalGroup:new{ align = "left" }
+        -- What the keys can land on, row by row, and the row they start on:
+        -- the font in use, when it is on this page.
+        local layout, seed_y = {}, nil
+        local function row(widget, font_file, on_tap)
+            -- (its own cell: a tap outside the row's box is not for it)
+            local aligned = LeftContainer:new{ dimen = Geom:new{ w = width, h = row_height }, widget }
+            local cell = Kit.tapCell(aligned, width, row_height, on_tap, true, nil, true)
+            layout[#layout + 1] = { cell }
+            if font_file == selected then seed_y = #layout end
+            table.insert(list_group, cell)
+        end
+
+        -- Section headings (bookshelf STYLE.md): grey, bold, upper case, a
+        -- step smaller than the rows, no rule. Upper-cased per codepoint:
+        -- string.upper leaves accented letters alone ("FONTS DE FAMILLé").
+        local function sectionHeading(text)
+            local ok, up = pcall(function()
+                return require("ffi/utf8proc").uppercase_dumb(require("util").fixUtf8(text, "?"))
+            end)
+            return TextWidget:new{
+                text = ok and up or text,
+                face = Font:getFace("cfont", math.max(10, font_size - 4)),
+                bold = true,
+                forced_height = row_height,
+                forced_baseline = math.floor(row_height * 0.65),
+                fgcolor = require("kit/popup_kit").DIM,
+            }
+        end
 
         -- Page 1: prepend "Font-family fonts" header + family rows + "Fonts" header
         if page == 1 and #family_entries > 0 then
             local baseline = math.floor(row_height * 0.65)
             -- Family section header (rendered in dark-grey so it reads as a
             -- passive label rather than a tappable row).
-            local family_header = TextWidget:new{
-                text = "\xE2\x94\x80\xE2\x94\x80 " .. _("Font-family fonts") .. " \xE2\x94\x80\xE2\x94\x80",
-                face = Font:getFace("cfont", font_size),
-                forced_height = row_height,
-                forced_baseline = baseline,
-                fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-            }
+            local family_header = sectionHeading(_("Font-family fonts"))
             table.insert(list_group, LeftContainer:new{
                 dimen = Geom:new{ w = width, h = row_height },
                 HorizontalGroup:new{
@@ -3035,32 +3564,18 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
                     },
                     text_w,
                 }
-                local item_container = InputContainer:new{
-                    dimen = Geom:new{ w = width, h = row_height },
-                    row_group,
-                }
-                item_container.ges_events = {
-                    TapSelect = { GestureRange:new{ ges = "tap", range = item_container.dimen } },
-                }
                 local sentinel = f.file
-                item_container.onTapSelect = safe("fontPicker:selectFamily", function()
+                row(row_group, sentinel, safe("fontPicker:selectFamily", function()
                     selected = sentinel
                     on_select(sentinel)
                     picker:rebuild()
                     return true
-                end)
-                table.insert(list_group, item_container)
+                end))
             end
 
             -- "Fonts" section header (separates family block from specific fonts).
             -- Dark-grey to match the family header and read as a passive label.
-            local fonts_header = TextWidget:new{
-                text = "\xE2\x94\x80\xE2\x94\x80 " .. _("Fonts") .. " \xE2\x94\x80\xE2\x94\x80",
-                face = Font:getFace("cfont", font_size),
-                forced_height = row_height,
-                forced_baseline = baseline,
-                fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-            }
+            local fonts_header = sectionHeading(_("Fonts"))
             table.insert(list_group, LeftContainer:new{
                 dimen = Geom:new{ w = width, h = row_height },
                 HorizontalGroup:new{
@@ -3127,22 +3642,13 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
                 text_w,
             }
 
-            local item_container = InputContainer:new{
-                dimen = Geom:new{ w = width, h = row_height },
-                row_group,
-            }
-            item_container.ges_events = {
-                TapSelect = { GestureRange:new{ ges = "tap", range = item_container.dimen } },
-            }
             local font_file = f.file
-            item_container.onTapSelect = safe("fontPicker:select", function()
+            row(row_group, font_file, safe("fontPicker:select", function()
                 selected = font_file
                 on_select(font_file)
                 picker:rebuild()
                 return true
-            end)
-
-            table.insert(list_group, item_container)
+            end))
         end
 
         -- Page navigation: compact chevrons + label, matching the preset
@@ -3215,20 +3721,20 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
             page_last,
         }
 
-        local hairline = CenterContainer:new{
+        -- The footer runs edge to edge under a full-width line and closes the
+        -- frame; the only line inside is that one (bookshelf STYLE.md). Its
+        -- labels are the guide's font picker footer: Cancel | Default | Done.
+        local footer_line = LineWidget:new{
+            background = Blitbuffer.COLOR_GRAY,
             dimen = Geom:new{ w = width, h = Size.line.thin },
-            LineWidget:new{
-                background = Blitbuffer.COLOR_DARK_GRAY,
-                dimen = Geom:new{ w = width - 2 * Size.padding.default, h = Size.line.thin },
-            },
         }
 
         -- Bottom action buttons
         local action_buttons = ButtonTable:new{
-            width = width - 2 * Size.padding.default,
+            width = width,
             buttons = {{
                 {
-                    text = _("Close"),
+                    text = _("Cancel"),
                     callback = function()
                         -- Revert to original font
                         if selected ~= original_face then
@@ -3238,7 +3744,7 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
                     end,
                 },
                 {
-                    text = _("Reset"),
+                    text = _("Default"),
                     enabled = selected ~= default_face,
                     callback = function()
                         selected = default_face
@@ -3247,7 +3753,7 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
                     end,
                 },
                 {
-                    text = _("Set font"),
+                    text = _("Done"),
                     is_enter_default = true,
                     callback = function()
                         UIManager:close(picker)
@@ -3258,6 +3764,16 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
             show_parent = picker,
         }
 
+        layout[#layout + 1] = { page_first, page_info_left, page_info_right, page_last }
+        for _i, btn_row in ipairs(action_buttons.buttons_layout) do layout[#layout + 1] = btn_row end
+        -- The table's own focus stands down: the picker's covers it.
+        -- (without a touch screen it had already lit its first button)
+        Kit.quietFocus(action_buttons)
+        for _i, btn_row in ipairs(action_buttons.buttons_layout) do
+            for _j, b in ipairs(btn_row) do b:onUnfocus() end
+        end
+        Kit.ringFocusTable(action_buttons, { Screen:scaleBySize(6), Screen:scaleBySize(4) })
+
         local list_height = per_page * row_height
         local content = VerticalGroup:new{
             align = "center",
@@ -3267,20 +3783,17 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
                 dimen = Geom:new{ w = width, h = list_height },
                 list_group,
             },
-            hairline,
             VerticalSpan:new{ width = Size.span.vertical_default },
             CenterContainer:new{
                 dimen = Geom:new{ w = width, h = page_nav:getSize().h },
                 page_nav,
             },
             VerticalSpan:new{ width = Size.span.vertical_default },
-            CenterContainer:new{
-                dimen = Geom:new{ w = width, h = action_buttons:getSize().h },
-                action_buttons,
-            },
+            footer_line,
+            action_buttons,
         }
 
-        return FrameContainer:new{
+        local frame = FrameContainer:new{
             radius = Size.radius.window,
             bordersize = Size.border.window,
             padding = 0,
@@ -3288,6 +3801,9 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
             background = Blitbuffer.COLOR_WHITE,
             content,
         }
+        local fm = require("ui/widget/focusmanager"):new{ layout = layout, show_parent = picker, frame }
+        Kit.keyFocus(fm, key_state, seed_y or 1, page)
+        return frame, fm
     end
 
     picker = InputContainer:new{
@@ -3308,7 +3824,7 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
     }
 
     function picker:rebuild()
-        local ok, frame = xpcall(buildPage, debug.traceback)
+        local ok, frame, fm = xpcall(buildPage, debug.traceback)
         if not ok then
             bookends_error("fontPicker:buildPage", frame)
             UIManager:close(self)
@@ -3316,10 +3832,50 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
         end
         self[1] = CenterContainer:new{
             dimen = Geom:new{ w = screen_w, h = screen_h },
-            frame,
+            fm,
         }
         self.frame = frame
-        UIManager:setDirty(self, "ui")
+        self:_dirty()
+    end
+
+    -- Repaint and refresh the picker's own box. It spans the screen to catch
+    -- taps outside, so a bare setDirty(self, "ui") refreshed the whole screen
+    -- on every page and pick. Refresh functions run after the repaint, so the
+    -- frame's dimen is the one just painted.
+    function picker:_dirty()
+        UIManager:setDirty(self, function()
+            local d = self.frame and self.frame.dimen
+            if d and d.w and d.w > 0 then
+                self._shown = Geom:new{ x = d.x, y = d.y, w = d.w, h = d.h }
+                return "ui", self._shown
+            end
+            return "ui"
+        end)
+    end
+
+    -- Keys: Back cancels (reverting, as a tap outside does), the page keys
+    -- turn pages. It had none, and a keys-only device could not leave it.
+    if Device:hasKeys() then
+        picker.key_events = {
+            Close = { { Device.input.group.Back } },
+            NextPage = { { Device.input.group.PgFwd } },
+            PrevPage = { { Device.input.group.PgBack } },
+        }
+    end
+    function picker:onClose()
+        if selected ~= original_face then
+            on_select(original_face)
+        end
+        UIManager:close(self)
+        return true
+    end
+    function picker:onNextPage()
+        if page < total_pages then page = page + 1; self:rebuild() end
+        return true
+    end
+    function picker:onPrevPage()
+        if page > 1 then page = page - 1; self:rebuild() end
+        return true
     end
 
     function picker:onSwipe(_, ges_ev)
@@ -3351,12 +3907,23 @@ function Bookends:showFontPicker(current_face, on_select, default_face, opts)
     end
 
     function picker:onShow()
-        UIManager:setDirty(self, "ui")
+        self:_dirty()
         return true
     end
 
+    -- KOReader's own gestures (the menu, brightness edge swipes) keep
+    -- working around it, as around bookshelf's popups (kit/gesture_zones).
+    function picker:handleEvent(event)
+        local GZ = require("kit/gesture_zones")
+        return GZ.overlayEvent(self, event, InputContainer, GZ.onWindow(event, function(pos)
+            local d = self.frame and self.frame.dimen
+            return not (d and d.x) or not pos:notIntersectWith(d)
+        end))
+    end
+
+    -- Repaint what was under it, there only.
     function picker:onCloseWidget()
-        UIManager:setDirty(nil, "ui")
+        UIManager:setDirty("all", "ui", self._shown)
     end
 
     picker:rebuild()
@@ -3430,7 +3997,7 @@ function Bookends:backgroundUpdateCheck()
     if not self.check_updates then return end
     Updater.checkBackground(function(ver)
         local Notification = require("ui/widget/notification")
-        Notification:notify(_("Bookends update available: v") .. ver,
+        Notification:notify(T(_("Bookends update available: v%1"), ver),
             Notification.SOURCE_ALWAYS_SHOW)
     end)
 end

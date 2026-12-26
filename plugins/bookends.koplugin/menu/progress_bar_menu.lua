@@ -96,17 +96,11 @@ function Bookends:buildProgressBarMenu()
                     }})
                 end
                 if #buttons == 0 then return end
-                table.insert(buttons, {{
-                    text = _("Cancel"),
-                    callback = function()
-                        UIManager:close(self._bar_manage_dialog)
-                    end,
-                }})
                 local ButtonDialog = require("ui/widget/buttondialog")
-                self._bar_manage_dialog = ButtonDialog:new{
+                self._bar_manage_dialog = ButtonDialog:new(DialogHelpers.withClose({
                     title = T(_("Bar %1"), idx),
                     buttons = buttons,
-                }
+                }))
                 UIManager:show(self._bar_manage_dialog)
             end,
             sub_item_table_func = function()
@@ -305,7 +299,7 @@ function Bookends:buildSingleBarMenu(bar_idx, bar_cfg)
                         bar_cfg.unread_height = nil
                         saveBar()
                     end,
-                    default_text = _("Default") .. " " .. default .. "px",
+                    default_text = T(_("Default %1"), default .. "px"),
                     parent_menu = touchmenu_instance,
                 }
             end,
@@ -544,22 +538,16 @@ function Bookends:buildBarMarkerMenu(bar_cfg, saveBar)
                 enabled_func = enabledSlot,
                 keep_menu_open = true,
                 callback = function(tmi)
-                    if Screen:isColorEnabled() then
-                        self:showColourPicker(_("Marker colour"),
-                            markerHex(getS(slot) and getS(slot).color), "#000000",
-                            function(new_hex) if getS(slot) then getS(slot).color = Colour.toStorageShape(new_hex); saveBar() end end,
-                            function() if getS(slot) then getS(slot).color = nil; saveBar() end end,
-                            nil, tmi)
-                    else
-                        local v = getS(slot) and getS(slot).color
-                        local byte = (type(v) == "table" and v.grey) or nil
-                        local current = byte and math.floor((0xFF - byte) * 100 / 0xFF + 0.5) or 100
-                        self:showNudgeDialog(_("Marker colour"), current, 0, 100, 100, "%",
-                            function(val) if getS(slot) then getS(slot).color = { grey = 0xFF - math.floor(val * 0xFF / 100 + 0.5) }; saveBar() end end,
-                            nil, nil, nil, tmi,
-                            function() if getS(slot) then getS(slot).color = nil; saveBar() end end,
-                            _("Default") .. " (" .. _("tick colour") .. ")")
-                    end
+                    -- The picker on every screen (grey chips on a greyscale one).
+                    -- Cancel, the X and Back put back the colour it had: each
+                    -- swatch tap is saved as a preview.
+                    local original = getS(slot) and getS(slot).color
+                    self:showColourPicker(_("Marker colour"),
+                        markerHex(original), "#000000",
+                        function(new_hex) if getS(slot) then getS(slot).color = Colour.toStorageShape(new_hex); saveBar() end end,
+                        function() if getS(slot) then getS(slot).color = nil; saveBar() end end,
+                        function() if getS(slot) then getS(slot).color = original; saveBar() end end,
+                        tmi)
                 end,
             },
         }

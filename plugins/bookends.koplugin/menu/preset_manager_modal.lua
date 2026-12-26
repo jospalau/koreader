@@ -99,6 +99,8 @@ function DashedBorder:getSize()
 end
 
 function DashedBorder:paintTo(bb, x, y)
+    -- The keys on it: the card draws its whole border itself (_attachFocus).
+    if self.over and self.over._focus_ring then return end
     local color = self.color or Blitbuffer.COLOR_DARK_GRAY
     local dash  = self.dash_len or Device.screen:scaleBySize(6)
     local gap   = self.gap_len  or Device.screen:scaleBySize(4)
@@ -452,6 +454,7 @@ local function renderPresetCard(self, item, slot_dimen)
             on_preview  = withKeyboardDismiss(function() PresetManagerModal._previewGallery(self, captured) end),
             is_selected = is_selected,
             installed   = item._installed == true,
+            gallery     = true,
         })
     end
 
@@ -651,29 +654,38 @@ local function buildPresetLibraryConfig(self)
             end
             return nil
         end,
+        -- Manage acts on the picked preset of My presets: a screen action,
+        -- so a header button (STYLE.md), not a footer one.
+        header_actions = function(tab)
+            if tab ~= "local" then return nil end
+            -- The picked card: the previewed preset, else the active one (with
+            -- nothing previewed the active preset's card is the black one).
+            local function target()
+                if self.previewing then
+                    return self.previewing.kind == "local" and self.previewing.filename or nil
+                end
+                return self.bookends:getActivePresetFilename()
+            end
+            return { {
+                text = _("Manage…"),
+                on_tap = function()
+                    local filename = target()
+                    if not filename then return end
+                    for _i, p in ipairs(self.bookends:readPresetFiles()) do
+                        if p.filename == filename then
+                            PresetManagerModal._openOverflow(self, p)
+                            return
+                        end
+                    end
+                end,
+                enabled_when = function() return target() ~= nil end,
+            } }
+        end,
         footer_actions = {
             {
                 key   = "close",
                 label = _("Close"),
                 on_tap = function() self.close(true) end,
-            },
-            {
-                key   = "manage",
-                label = _("Manage…"),
-                on_tap = function()
-                    if not self.previewing then return end
-                    -- Convert self.previewing to the preset_entry shape _openOverflow expects.
-                    if self.previewing.kind == "local" then
-                        local presets = self.bookends:readPresetFiles()
-                        for _i, p in ipairs(presets) do
-                            if p.filename == self.previewing.filename then
-                                PresetManagerModal._openOverflow(self, p)
-                                return
-                            end
-                        end
-                    end
-                end,
-                enabled_when = function() return self.previewing ~= nil and self.previewing.kind == "local" end,
             },
             {
                 key      = "install",
@@ -923,7 +935,9 @@ function PresetManagerModal.show(bookends)
     lm.page = activePresetPage(bookends, "latest")
     self.modal_widget = lm
     UIManager:show(lm)
-    UIManager:setDirty("all", "flashui")
+    -- Its own box, no flash: what was under it (the menu that closed) is
+    -- refreshed by its own close (bookshelf STYLE.md, Refresh).
+    lm:_dirty()
 end
 
 --- Open the format-rule preset picker for file extension `ext` (uppercase).
@@ -960,7 +974,9 @@ function PresetManagerModal.showFormatRulePicker(bookends, ext, on_done)
     -- where applying/choosing a preset happens over the page, not the menu.
     local reader_menu = bookends.ui and bookends.ui.menu
     self._hidden_menu_container = reader_menu and reader_menu.menu_container or nil
+    local menuStillOurs
     if self._hidden_menu_container then
+        menuStillOurs = require("bookends_dialog_helpers").watchMenu(self._hidden_menu_container)
         UIManager:close(self._hidden_menu_container)
     end
 
@@ -1052,14 +1068,18 @@ function PresetManagerModal.showFormatRulePicker(bookends, ext, on_done)
     local lm_onCloseWidget = lm.onCloseWidget
     lm.onCloseWidget = function(widget, ...)
         if self._hidden_menu_container then
-            UIManager:show(self._hidden_menu_container)
-            UIManager:setDirty(self._hidden_menu_container, "flashui")
+            if menuStillOurs() then
+                UIManager:show(self._hidden_menu_container)
+                UIManager:setDirty(self._hidden_menu_container, "ui")
+            end
             self._hidden_menu_container = nil
         end
         if lm_onCloseWidget then return lm_onCloseWidget(widget, ...) end
     end
     UIManager:show(lm)
-    UIManager:setDirty("all", "flashui")
+    -- Its own box, no flash: what was under it (the menu that closed) is
+    -- refreshed by its own close (bookshelf STYLE.md, Refresh).
+    lm:_dirty()
 end
 
 function PresetManagerModal._close(self, restore)
@@ -1101,6 +1121,9 @@ function PresetManagerModal._previewLocal(self, entry)
     end
     self.previewing = { kind = "local", name = entry.name, filename = entry.filename, data = entry.preset }
     self.bookends:markDirty()
+    -- "ui", not "partial": partial is REAGL on the PW5, and REAGL updates
+    -- are full updates there, so the whole library flashed on every pick
+    -- (maintainer, PW5).
     self.rebuild()
 end
 
@@ -1171,7 +1194,7 @@ end
 function PresetManagerModal._addRow(self, vg, width, row_height, font_size, baseline, left_pad, opts)
     -- Row layout:  [ card (title + description/author) ]  [ gap ]  [ star ]
     -- Tap card → preview. Tap star → toggle cycle membership (no preview).
-    -- Selected row gets a light-gray background fill instead of a thick border.
+    -- The selected row gets a heavy outline.
     -- `opts` fields: display (title), star_key, on_preview, on_hold, is_selected,
     --                 description (optional), author (optional), is_virtual (optional)
     local starred = isStarred(self.bookends, opts.star_key)
@@ -1182,15 +1205,30 @@ function PresetManagerModal._addRow(self, vg, width, row_height, font_size, base
     -- Row fills the full slot width: [card][gap][star_column]. The card's
     -- left edge sits flush with the slot's left edge so it lines up with
     -- the search box / chip strip / pagination divider above and below.
-    local card_outer_w = width - star_gap - star_width
-    local content_w = card_outer_w - 2 * inner_pad - 2 * Size.border.thin
+    -- Gallery rows have no star, so the card takes the whole row and an
+    -- installed tick sits inside it, at the right. A column kept beside the
+    -- card for the tick read as unexplained space on a page with none
+    -- installed (maintainer, PW5). Text stops short of the tick's slot on
+    -- every gallery card, installed or not, so the two look alike.
+    local gallery = opts.gallery == true
+    local card_outer_w = gallery and width or (width - star_gap - star_width)
+    local content_w = card_outer_w - 2 * inner_pad
+    local tick_w = gallery and Screen:scaleBySize(32) or 0
+    local text_w = content_w - tick_w
 
     -- Secondary text colour: GRAY_5 (0x55) on WHITE — read as too faded
     -- at the older DARK_GRAY (0x88), matched the tokens picker bump.
     -- On LIGHT_GRAY (selected state) we darken to pure black for
     -- readable contrast.
-    local secondary_fg = opts.is_selected and Blitbuffer.COLOR_BLACK
-        or Blitbuffer.COLOR_GRAY_5
+    -- A tap previews the preset in place and opens nothing, so the card is
+    -- plain and outlined, not grey (bookshelf STYLE.md, "Which look a button
+    -- takes"; Kit.card's plain). The selected one takes the heavy outline
+    -- rather than turning black: a whole card inverting on each tap flashed
+    -- on e-ink, an outline changes far fewer pixels (maintainer).
+    -- Secondary text is Kit.headInk's grey, which reads on white too.
+    local Kit = require("kit/popup_kit")
+    local ink = Blitbuffer.COLOR_BLACK
+    local secondary_fg = Kit.headInk(ink)
 
     -- Title line: "Title" + optional " by Author" in smaller lighter type.
     -- Both widgets get the same forced_height + forced_baseline so the 18pt
@@ -1200,21 +1238,25 @@ function PresetManagerModal._addRow(self, vg, width, row_height, font_size, base
     local title_widget = TextWidget:new{
         text = opts.display,
         face = Font:getFace("cfont", 18),
-        bold = opts.is_selected or opts.is_virtual or false,
+        -- Not bold when selected: the outline marks it. A bold title redrew
+        -- the whole line (and shifted "by Author") on both the old and the
+        -- new card, so changing selection flickered more of the old card
+        -- than the outline does (maintainer, PW5).
+        bold = opts.is_virtual or false,
         forced_height = title_h,
         forced_baseline = title_bl,
-        max_width = content_w,
-        fgcolor = opts.is_virtual and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_BLACK,
+        max_width = text_w,
+        fgcolor = opts.is_virtual and Kit.DIM or ink,
     }
     local title_line = HorizontalGroup:new{ title_widget }
     if not opts.is_virtual and opts.author and opts.author ~= "" then
         table.insert(title_line, HorizontalSpan:new{ width = Screen:scaleBySize(6) })
         table.insert(title_line, TextWidget:new{
-            text = _("by") .. " " .. opts.author,
+            text = T(_("by %1"), opts.author),
             face = Font:getFace("cfont", 12),
             forced_height = title_h,
             forced_baseline = title_bl,
-            max_width = content_w - title_widget:getWidth(),
+            max_width = text_w - title_widget:getWidth(),
             fgcolor = secondary_fg,
         })
     end
@@ -1231,7 +1273,7 @@ function PresetManagerModal._addRow(self, vg, width, row_height, font_size, base
         description_widget = TextWidget:new{
             text = opts.description,
             face = Font:getFace("cfont", 12),
-            max_width = content_w,
+            max_width = text_w,
             fgcolor = secondary_fg,
         }
     end
@@ -1244,36 +1286,65 @@ function PresetManagerModal._addRow(self, vg, width, row_height, font_size, base
         table.insert(content_group, description_widget)
     end
 
+    -- The card has no border (Kit.cardify, or the virtual tile's dashed
+    -- overlay), so its content is the slot's full height: sized for a border
+    -- it was 2 px short of the accent column (64 px), and a gallery row with
+    -- an installed tick was taller than one without, so switching Latest /
+    -- Popular moved the rows (maintainer, PW5).
     local content_row
     if opts.is_virtual then
         content_row = CenterContainer:new{
-            dimen = Geom:new{ w = content_w, h = card_height - 2 * Size.border.thin },
+            dimen = Geom:new{ w = content_w, h = card_height },
             content_group,
         }
     else
         content_row = LeftContainer:new{
-            dimen = Geom:new{ w = content_w, h = card_height - 2 * Size.border.thin },
+            dimen = Geom:new{ w = content_w, h = card_height },
             content_group,
         }
+        if gallery and opts.installed then
+            -- The symbols font's bold check (U+F42E, "check.2" in the icons
+            -- library), in black: KOReader's check.svg
+            -- was faint and brought a white box with it (maintainer, PW5).
+            local tick = TextWidget:new{
+                text = "\xEF\x90\xAE",
+                face = Font:getFace("symbols", 22),
+                fgcolor = ink,
+            }
+            -- Below the colour flag's corner (top 14 px) when both show.
+            tick.overlap_offset = {
+                content_w - tick:getSize().w,
+                math.floor((card_height - tick:getSize().h) / 2),
+            }
+            content_row = OverlapGroup:new{
+                dimen = Geom:new{ w = content_w, h = card_height },
+                allow_mirroring = false,
+                content_row,
+                tick,
+            }
+        end
     end
 
-    -- Card frame: solid thin border for real cards; bordersize 0 for virtual
-    -- placeholders so the dashed-border overlay below is the only outline.
-    local card_bg = opts.is_selected
-        and (Blitbuffer.COLOR_LIGHT_GRAY or Blitbuffer.gray(0.92))
-        or Blitbuffer.COLOR_WHITE
-    local card_frame = FrameContainer:new{
-        bordersize = opts.is_virtual and 0 or Size.border.thin,
-        radius = Size.radius.default,
-        padding = 0,
-        padding_left = inner_pad,
-        padding_right = inner_pad,
-        padding_top = 0,
-        padding_bottom = 0,
-        margin = 0,
-        background = card_bg,
-        content_row,
-    }
+    -- Real cards are the kit's plain card; the heavy outline marks the
+    -- selected one (the one previewed, else the one in use). The virtual
+    -- placeholder has no border, so the dashed overlay below is its outline.
+    local card_frame
+    if opts.is_virtual then
+        card_frame = FrameContainer:new{
+            bordersize = 0,
+            radius = Size.radius.default,
+            padding = 0,
+            padding_left = inner_pad,
+            padding_right = inner_pad,
+            margin = 0,
+            background = Blitbuffer.COLOR_WHITE,
+            content_row,
+        }
+    else
+        card_frame = Kit.card{ plain = true, outline = opts.is_selected,
+            padding_left = inner_pad, padding_right = inner_pad,
+            content_row }
+    end
 
     -- Overlay the ColourFlag in the top-right corner of the card, flush
     -- inside the rounded border. OverlapGroup supports an overlap_offset
@@ -1291,7 +1362,7 @@ function PresetManagerModal._addRow(self, vg, width, row_height, font_size, base
             allow_mirroring = false,
             card_frame,
             DashedBorder:new{ w_actual = card_w, h_actual = card_h,
-                              color = Blitbuffer.COLOR_DARK_GRAY },
+                              color = Blitbuffer.COLOR_DARK_GRAY, over = card_frame },
         }
     elseif opts.has_colour then
         local flag_inset = Screen:scaleBySize(6)
@@ -1321,7 +1392,7 @@ function PresetManagerModal._addRow(self, vg, width, row_height, font_size, base
         card.onHoldSelect = function() opts.on_hold(); return true end
     end
     local LibraryModal = require("menu.library_modal")
-    LibraryModal._attachFocus(card, card_frame)
+    LibraryModal._attachFocus(card, card_frame, "white")
 
     -- Right-hand accent column. Local rows show a tappable ★/☆ that toggles
     -- cycle membership. Gallery rows show a ✓ if the preset is already
@@ -1390,6 +1461,8 @@ function PresetManagerModal._addRow(self, vg, width, row_height, font_size, base
         local key = opts.star_key
         accent_ic.onTapSelect = function() self.toggleStar(key); return true end
         LibraryModal._attachFocus(accent_ic, star_frame)
+    elseif gallery then
+        accent_ic = nil
     elseif opts.installed then
         local check_widget = TextWidget:new{
             text = "\xE2\x9C\x93",  -- ✓
@@ -1405,12 +1478,11 @@ function PresetManagerModal._addRow(self, vg, width, row_height, font_size, base
         accent_ic = HorizontalSpan:new{ width = star_width }
     end
 
-    local row_hgroup = HorizontalGroup:new{
-        align = "center",
-        card,
-        HorizontalSpan:new{ width = star_gap },
-        accent_ic,
-    }
+    local row_hgroup = HorizontalGroup:new{ align = "center", card }
+    if accent_ic then
+        table.insert(row_hgroup, HorizontalSpan:new{ width = star_gap })
+        table.insert(row_hgroup, accent_ic)
+    end
     -- Tell LibraryModal._renderListArea which inner widget(s) are focusable
     -- (the wrapper HorizontalGroup itself is not). Local rows expose two cells
     -- — the card body (preview) and the star toggle (favourite) — so d-pad
@@ -1513,10 +1585,10 @@ function PresetManagerModal._openOverflow(self, preset_entry)
     -- preset_entry is a row from readPresetFiles: { name, filename, preset }.
     -- Invoked by long-press on a Personal preset row.
     if not preset_entry then return end
-    local ButtonDialogTitle = require("ui/widget/buttondialogtitle")
+    local ButtonDialog = require("ui/widget/buttondialog")
     local entry = { name = preset_entry.name, filename = preset_entry.filename, preset = preset_entry.preset }
     local dlg
-    dlg = ButtonDialogTitle:new{
+    dlg = ButtonDialog:new(require("bookends_dialog_helpers").withClose{
         title = entry.name,
         title_align = "center",
         buttons = {
@@ -1545,7 +1617,7 @@ function PresetManagerModal._openOverflow(self, preset_entry)
                 PresetManagerModal._delete(self, entry)
             end }},
         },
-    }
+    })
     UIManager:show(dlg)
 end
 
@@ -1691,7 +1763,7 @@ function PresetManagerModal._editAuthor(self, entry)
 end
 
 function PresetManagerModal._duplicate(self, entry)
-    local suggested = entry.name .. " (" .. _("copy") .. ")"
+    local suggested = T(_("%1 (copy)"), entry.name)
     local dlg
     dlg = InputDialog:new{
         title = _("Duplicate preset"),
@@ -1849,6 +1921,13 @@ local function submitToGalleryImpl(self, entry)
     local non_portable = findNonPortableFonts(data, self.bookends.POSITIONS)
     local function showConfirmAndSubmit()
         local clean_data = stripNonPortableFonts(data)
+        -- A preset saved before presets recorded their scale was, in all
+        -- likelihood, made on the device submitting it: stamp this screen's
+        -- scale so the gallery can lay it out right on other screens.
+        local PresetScale = require("bookends_preset_scale")
+        if not PresetScale.valid(clean_data.px_scale) then
+            PresetScale.stamp(clean_data, PresetScale.layoutOf(Device.screen))
+        end
         local slug = slugify(clean_data.name or entry.name)
         local preset_lua = serializePresetForSubmission({
             name = entry.name, filename = entry.filename, preset = clean_data,
@@ -2021,15 +2100,12 @@ function PresetManagerModal._previewGallery(self, entry)
 end
 
 function PresetManagerModal._promptInstallCollision(self, existing, data, entry)
-    local ButtonDialogTitle = require("ui/widget/buttondialogtitle")
+    local ButtonDialog = require("ui/widget/buttondialog")
     local dlg
-    dlg = ButtonDialogTitle:new{
+    dlg = ButtonDialog:new{
         title = T(_("'%1' already exists in your library.\n\nReplacing it will overwrite your local copy with the current gallery version. Any local edits will be lost.\n\nInstall under a new name to keep both."), entry.name),
         title_align = "left",
         buttons = {
-            {{ text = _("Cancel"), callback = function()
-                UIManager:close(dlg)
-            end }},
             {{ text = _("Replace"), callback = function()
                 UIManager:close(dlg)
                 self.bookends:deletePresetFile(existing.filename)

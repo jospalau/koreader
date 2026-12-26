@@ -5,6 +5,7 @@ local BAR_PLACEHOLDER = require("bookends_overlay_widget").BAR_PLACEHOLDER
 local SPACER_PLACEHOLDER = require("bookends_overlay_widget").SPACER_PLACEHOLDER
 local Semantics = require("token_semantics")
 local CalibreMeta = require("calibre_metadata")
+local Published = require("bookends_published")
 -- gettext, bound to T rather than the conventional `_`: this file uses `_` as
 -- a throwaway elsewhere, and one careless rebinding would silently turn every
 -- translated string back into its msgid.
@@ -1088,6 +1089,23 @@ end
 -- KOReader drops the TOC.
 local _strip_cache = setmetatable({}, { __mode = "k" })
 
+-- Entries per TOC depth, cached the same way: this needs the whole TOC, while
+-- the walk below stops at the current page.
+local _depth_count_cache = setmetatable({}, { __mode = "k" })
+
+local function countEntriesByDepth(full_toc)
+    local counts = _depth_count_cache[full_toc]
+    if not counts then
+        counts = {}
+        for _i, entry in ipairs(full_toc) do
+            local d = entry.depth
+            if d then counts[d] = (counts[d] or 0) + 1 end
+        end
+        _depth_count_cache[full_toc] = counts
+    end
+    return counts
+end
+
 --- Walk the TOC once and return a table of chapter-title data derived from it.
 -- Chapter titles are returned as-is from the TOC. The helper additionally
 -- exposes split parts (chapter_title_num / chapter_title_name) when the
@@ -1100,6 +1118,10 @@ local _strip_cache = setmetatable({}, { __mode = "k" })
 --   chapter_titles_by_depth — { [1]="Part II", [2]="Ch 3", ... } (raw)
 --   chapter_num         — 1-indexed flat position of the current entry
 --   chapter_count       — total TOC entries across all depths
+--   chapter_nums_by_depth   — { [d] = position of the depth-d entry covering the
+--                         page among ALL depth-d entries in the book }; nil where
+--                         no depth-d entry is open (e.g. a part's title page)
+--   chapter_counts_by_depth — { [d] = depth-d entries in the book }
 --   chapter_title_num   — leading number parsed from chapter_title when the
 --                         deepest depth has a strip-safe 1..N sequence; "" otherwise
 --   chapter_title_name  — chapter_title with the parsed leading number removed
@@ -1111,6 +1133,8 @@ function Tokens.getChapterTitlesByDepth(ui, pageno)
         chapter_titles_by_depth = {},
         chapter_num = 0,
         chapter_count = 0,
+        chapter_nums_by_depth = {},
+        chapter_counts_by_depth = {},
         chapter_title_num = "",
         chapter_title_name = "",
     }
@@ -1127,6 +1151,8 @@ function Tokens.getChapterTitlesByDepth(ui, pageno)
     end
 
     out.chapter_count = #full_toc
+    out.chapter_counts_by_depth = countEntriesByDepth(full_toc)
+    local seen_by_depth = {}
     local idx = 0
     local max_depth_seen = 0
     for i, entry in ipairs(full_toc) do
@@ -1138,7 +1164,10 @@ function Tokens.getChapterTitlesByDepth(ui, pageno)
                 -- at depth >= d, so clear them before pushing this one.
                 for dd = d, max_depth_seen do
                     out.chapter_titles_by_depth[dd] = nil
+                    out.chapter_nums_by_depth[dd] = nil
                 end
+                seen_by_depth[d] = (seen_by_depth[d] or 0) + 1
+                out.chapter_nums_by_depth[d] = seen_by_depth[d]
                 out.chapter_titles_by_depth[d] = entry.title or ""
                 if d > max_depth_seen then max_depth_seen = d end
             end
@@ -1218,9 +1247,43 @@ function Tokens.getChapterRangeByDepth(ui, pageno, depth)
     return { start = start_page, stop = stop_page }
 end
 
+--- read / pages / pages_left of a depth range in stable page numbers, or nil
+-- when the book has none or an index cannot be resolved.
+-- Mirrors ReaderToc:getChapterPagesDone / getChapterPageCount /
+-- getChapterPagesLeft, which is what the flat %chap_read / %chap_pages /
+-- %chap_pages_left tokens use, with the depth range's boundaries in place of
+-- the deepest chapter's. At the book's deepest level the two agree exactly.
+local function stableDepthProgress(ui, pageno, range)
+    local toc, pagemap = ui.toc, ui.pagemap
+    if not (pagemap and pagemap.wantsPageLabels and pagemap:wantsPageLabels()
+            and toc.getPagePagemapIndex) then
+        return nil
+    end
+    local cur_idx = toc:getPagePagemapIndex(pageno)
+    local start_idx = toc:getPagePagemapIndex(range.start) or 1
+    local next_idx, starts_new
+    local total = ui.document and ui.document:getPageCount()
+    if total and range.stop <= total then
+        next_idx, starts_new = toc:getPagePagemapIndex(range.stop)
+    else
+        -- Last chapter: KOReader uses the last label's props here (and its
+        -- second value, a page number, is always truthy).
+        next_idx, starts_new = pagemap:getPageLabelProps()
+    end
+    if not (cur_idx and next_idx) then return nil end
+    local done = (pageno == range.start) and 0 or (cur_idx - start_idx)
+    return {
+        read       = math.max(0, done) + 1,
+        pages      = next_idx - start_idx + (starts_new and 0 or 1),
+        pages_left = math.max(0, next_idx - cur_idx - (starts_new and 1 or 0)),
+    }
+end
+
 --- Chapter progress at a given TOC depth, derived from getChapterRangeByDepth.
 -- Formulas mirror the flat chapter tokens (see expand()): the current page is
--- counted in `read`, so read + pages_left == pages.
+-- counted in `read`, page counts follow stable page numbers when the book has
+-- them, pages_left honours pages_left_includes_current, and pct stays on
+-- screen pages for per-flip accuracy, as %chap_pct does.
 -- @return { read, pages, pages_left, pct, pct_left } (numbers), or nil when no
 --         range is available.
 function Tokens.getChapterProgressByDepth(ui, pageno, depth)
@@ -1230,6 +1293,9 @@ function Tokens.getChapterProgressByDepth(ui, pageno, depth)
     if pages < 1 then return nil end
     local read = pageno - range.start + 1
     local pages_left = math.max(0, range.stop - 1 - pageno)
+    -- Kept apart for the time-left tokens: avg_time is per SCREEN page, so
+    -- time must never be computed from the stable count below (#134).
+    local screen_pages_left = pages_left
     local pct
     if pages > 1 then
         pct = math.floor((pageno - range.start) / (pages - 1) * 100)
@@ -1237,10 +1303,17 @@ function Tokens.getChapterProgressByDepth(ui, pageno, depth)
         pct = 100
     end
     pct = math.max(0, math.min(100, pct))
+    -- Counts switch to stable pages only after pct has used screen pages.
+    local stable = stableDepthProgress(ui, pageno, range)
+    if stable then
+        read, pages, pages_left = stable.read, stable.pages, stable.pages_left
+    end
+    if Tokens.pages_left_includes_current then pages_left = pages_left + 1 end
     return {
         read       = read,
         pages      = pages,
         pages_left = pages_left,
+        screen_pages_left = screen_pages_left,
         pct        = pct,
         pct_left   = math.max(0, math.min(100, 100 - pct)),
     }
@@ -1688,8 +1761,8 @@ function Tokens.buildConditionState(ui, session_elapsed, session_pages_read, pai
     local doc = ui.document
     if pageno and doc then
         -- Page number / count / remaining — exposed as conditional state so
-        -- users can write [if:page_num=page_count]last page![/if] or compare
-        -- via @-ref (e.g. [if:page_num!=@page_count]). Mirrors the tokens of
+        -- users can write [if:page_num=@page_count]last page![/if] (the @
+        -- makes the right-hand side a key; bare page_count is literal text). Mirrors the tokens of
         -- the same name that render in overlay output. Uses flow-aware totals
         -- when available so hidden-flow books report the reading sequence.
         local page_count_val
@@ -1715,13 +1788,35 @@ function Tokens.buildConditionState(ui, session_elapsed, session_pages_read, pai
         if state.book_pct ~= nil then
             state.book_pct_left = math.max(0, math.min(100, 100 - state.book_pct))
         end
+        -- Stable page numbers: page_num / page_count / pages_left follow the
+        -- pagemap index exactly as the %page_num / %page_count / %pages_left
+        -- tokens do, so [if:pages_left<10] agrees with the number on screen.
+        -- The index (not the label) keeps the value numeric: a label can be
+        -- "xii". Several screens share one printed page, so the last-page test
+        -- [if:page_num=@page_count] holds on every screen of the final printed
+        -- page - the same span over which %page_num shows the last number.
+        -- book_pct stays on screen pages above, like the %book_pct token.
+        if ui.pagemap and ui.pagemap:wantsPageLabels() then
+            local _label, idx, count = ui.pagemap:getCurrentPageLabel(true)
+            if idx and count and count > 0 then
+                state.page_num = idx
+                state.page_count = count
+                page_count_val = count
+            end
+        end
         if page_count_val and state.page_num then
             local left = page_count_val - state.page_num
             if Tokens.pages_left_includes_current then left = left + 1 end
             state.pages_left = math.max(0, left)
             -- Time-left in book, in minutes (numeric so [if:book_time_left>30] works).
             if ui.statistics and ui.statistics.avg_time and ui.statistics.avg_time > 0 then
-                state.book_time_left = math.floor(state.pages_left * ui.statistics.avg_time / 60)
+                -- Count screen pages exactly as the %book_time_left token does
+                -- (doc:getTotalPagesLeft, no current-page offset). avg_time is
+                -- seconds per SCREEN page; see the chap_time_left note below
+                -- (#134) for what goes wrong when the two counts differ.
+                local time_pages = doc.getTotalPagesLeft and doc:getTotalPagesLeft(pageno)
+                time_pages = math.max(0, time_pages or state.pages_left)
+                state.book_time_left = math.floor(time_pages * ui.statistics.avg_time / 60)
                 -- Split hours/minutes, matching the %book_time_left_h / _m
                 -- tokens (#104). Without these, the natural way to hide an
                 -- empty hour segment - [if:book_time_left_h>0] - is an unknown
@@ -1780,9 +1875,24 @@ function Tokens.buildConditionState(ui, session_elapsed, session_pages_read, pai
             -- avg_time directly to keep this a pure numeric, vs the token
             -- form which renders a formatted duration string. Falls back to
             -- whole-book time-left when chapter pages-left isn't available.
-            if state.chap_pages_left and ui.statistics and ui.statistics.avg_time
+            --
+            -- The page count is NOT state.chap_pages_left (#134). That one
+            -- follows %chap_pages_left, which honours KOReader's stable page
+            -- numbers (pagemap) and so counts publisher pages when they are
+            -- on. avg_time is seconds per screen page, so multiplying the two
+            -- gave a figure that could be far below what %chap_time_left
+            -- displays: the token said "1:30" while [if:chap_time_left_h>0]
+            -- saw 0 hours. Count screen pages the way the time tokens do
+            -- (getChapterPagesLeft(pageno, true), whole-book fallback, no
+            -- current-page offset) so the condition always matches the text.
+            local time_pages = ui.toc:getChapterPagesLeft(pageno, true)
+            if not time_pages and doc.getTotalPagesLeft then
+                time_pages = doc:getTotalPagesLeft(pageno)
+            end
+            if time_pages and ui.statistics and ui.statistics.avg_time
                 and ui.statistics.avg_time > 0 then
-                state.chap_time_left = math.floor(state.chap_pages_left * ui.statistics.avg_time / 60)
+                time_pages = math.max(0, time_pages)
+                state.chap_time_left = math.floor(time_pages * ui.statistics.avg_time / 60)
                 -- Split hours/minutes to match the %chap_time_left_h / _m
                 -- tokens — see the book_time_left_h note above (#104).
                 state.chap_time_left_h = math.floor(state.chap_time_left / 60)
@@ -1797,6 +1907,10 @@ function Tokens.buildConditionState(ui, session_elapsed, session_pages_read, pai
         local titles = Tokens.getChapterTitlesByDepth(ui, pageno)
         state.chap_num   = titles.chapter_num
         state.chap_count = titles.chapter_count
+        for d = 1, 3 do
+            state["chap_num_" .. d]   = titles.chapter_nums_by_depth[d] or 0
+            state["chap_count_" .. d] = titles.chapter_counts_by_depth[d] or 0
+        end
 
         -- Odd/even page
         state.page = (pageno % 2 == 1) and "odd" or "even"
@@ -1811,10 +1925,9 @@ function Tokens.buildConditionState(ui, session_elapsed, session_pages_read, pai
         -- document, matching how %chap_read itself behaves there. Unset only
         -- when chap_read is, i.e. no TOC at all, so [if:chap_page=odd] reads
         -- false rather than inventing a parity from nothing.
-        -- Caveat inherited from that fallback: the condition state falls back
-        -- to state.page_num while the %chap_read TOKEN falls back to page_idx,
-        -- which honours an EPUB's pagemap labels. On a chapterless pagemap
-        -- book the two can differ, and so can this parity.
+        -- On a chapterless book with stable page numbers, page_num is the
+        -- pagemap index (see above), the same fallback the %chap_read token
+        -- uses, so the two agree there too.
         if state.chap_read then
             state.chap_page = (state.chap_read % 2 == 1) and "odd" or "even"
         end
@@ -1864,15 +1977,22 @@ function Tokens.buildConditionState(ui, session_elapsed, session_pages_read, pai
             state.genre  = genre_list[1] or ""
             state.genres = table.concat(genre_list, ", ")
         end
+        -- [if:published] / [if:published<1900]: may read the file the first
+        -- time, so only for a template that asks.
+        if refs("published") then
+            state.published = Published.forDocument(doc)
+        end
     end
 
     -- Chapter titles (reuses the helper already called for state.chap_num/chap_count)
     if pageno and ui.toc then
         local titles = Tokens.getChapterTitlesByDepth(ui, pageno)
         state.chap_title      = titles.chapter_title or ""
-        state.chap_title_1    = titles.chapter_titles_by_depth[1] or ""
-        state.chap_title_2    = titles.chapter_titles_by_depth[2] or ""
-        state.chap_title_3    = titles.chapter_titles_by_depth[3] or ""
+        -- Depths 1 to 9, matching the single digit %chap_title_N accepts.
+        -- The titles are already in hand, so the deeper keys cost nothing.
+        for d = 1, 9 do
+            state["chap_title_" .. d] = titles.chapter_titles_by_depth[d] or ""
+        end
         state.chap_title_num  = titles.chapter_title_num or ""
         state.chap_title_name = titles.chapter_title_name or ""
     end
@@ -2314,6 +2434,7 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
             favourite = "[favourite]",
             quote = "[quote]", quote_source = "[quote.source]",
             added = "[added]", opened = "[opened]",
+            published = "[year]",
             size = "[size]",
             file_num = "[file.num]", file_count = "[file.count]",
             book_pct_read = "[read%]",
@@ -2377,9 +2498,13 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
         r = r:gsub("%%chap_time_left_(%d)_eta(%b{})", function(_depth, brace)
             return formatEtaEpoch(os.time() + 30 * 60, brace:sub(2, -2))
         end)
+        -- Bare (no brace): same placeholder as the bare flat token.
+        r = r:gsub("%%chap_time_left_(%d)_eta%f[^%w_]", function(_depth)
+            return preview.chap_time_left_eta
+        end)
         for _, base in ipairs({
             "chap_pages_left", "chap_pct_left", "chap_pages", "chap_pct",
-            "chap_read", "chap_time_left",
+            "chap_read", "chap_time_left", "chap_num", "chap_count",
         }) do
             local label = preview[base]
             r = r:gsub("%%" .. base .. "_(%d)(%b{})", function(_depth, brace)
@@ -2540,6 +2665,8 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
     local chapter_title_num = ""   -- leading number parsed from title when strip-safe
     local chapter_title_name = ""  -- title with leading number removed when strip-safe; raw title otherwise
     local chapter_titles_by_depth = {}  -- { [1] = "Part II", [2] = "Chapter 1", ... }
+    local chapter_nums_by_depth = {}
+    local chapter_counts_by_depth = {}
     -- Depth-variant chapter tokens (%chap_read_1, %chap_pct_2, …; issue #85).
     -- Detected here so the flat block below still runs — the depth tokens fall
     -- back to the flat values when no TOC range is available (chapterless book).
@@ -2548,10 +2675,18 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
         or format_str:find("%%chap_pages_left_%d")
         or format_str:find("%%chap_pct_%d")
         or format_str:find("%%chap_pct_left_%d")
+        or format_str:find("%%chap_num_%d")
+        or format_str:find("%%chap_count_%d")
+    -- %chap_title_1 to %chap_title_9. Matched by digit, like the replacement
+    -- pass further down, so the gate cannot name fewer depths than that pass
+    -- expands (it used to list 1 to 3 only, leaving 4 to 9 empty unless
+    -- another chapter token on the line opened the gate).
+    local has_depth_title = format_str:find("%%chap_title_%d")
     if (needs("chap_pct", "chap_pct_left", "chap_read", "chap_pages", "chap_pages_left",
              "chap_read_lastdigit", "chap_pages_lastdigit", "chap_pages_left_lastdigit",
-             "chap_title", "chap_title_1", "chap_title_2", "chap_title_3", "chap_num", "chap_count",
-             "chap_title_num", "chap_title_name") or has_depth_chap) and pageno and ui.toc then
+             "chap_title", "chap_num", "chap_count",
+             "chap_title_num", "chap_title_name") or has_depth_chap or has_depth_title)
+            and pageno and ui.toc then
         -- Raw page calculation for %P (percentage)
         local chapter_start = ui.toc:getPreviousChapter(pageno)
         if ui.toc:isChapterStart(pageno) then
@@ -2593,6 +2728,14 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
             chapter_pages_left = math.max(0, left + pages_left_offset)
         elseif pages_left_book ~= "" then
             chapter_pages_left = pages_left_book
+        elseif page_idx == nil then
+            -- pages_left_book is only computed when a book-page token is in
+            -- the line, so on its own %chap_pages_left was blank in a book's
+            -- last chapter. Stock's footer falls back to getTotalPagesLeft.
+            local doc_left = doc.getTotalPagesLeft and doc:getTotalPagesLeft(pageno)
+            if doc_left then
+                chapter_pages_left = math.max(0, doc_left + pages_left_offset)
+            end
         end
         -- chap_pct fallback: when the chapter API didn't yield a value,
         -- use book percent (matches stock's getChapterProgress get_percentage path).
@@ -2603,6 +2746,8 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
         local titles = Tokens.getChapterTitlesByDepth(ui, pageno)
         if titles.chapter_title ~= "" then chapter_title = titles.chapter_title end
         chapter_titles_by_depth = titles.chapter_titles_by_depth
+        chapter_nums_by_depth   = titles.chapter_nums_by_depth
+        chapter_counts_by_depth = titles.chapter_counts_by_depth
         if titles.chapter_num > 0  then chapter_num   = titles.chapter_num   end
         if titles.chapter_count > 0 then chapter_count = titles.chapter_count end
         chapter_title_num  = titles.chapter_title_num or ""
@@ -3363,6 +3508,13 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
         description_str = description_str:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
     end
 
+    -- %published: the publication year (bookends_published). Gated: the
+    -- first lookup for a book may read its file.
+    local published_str = ""
+    if needs("published") then
+        published_str = Published.forDocument(doc)
+    end
+
     local size_str, added_str, opened_str = "", "", ""
     if needs("size", "added") then
         local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
@@ -3561,6 +3713,7 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
         size          = size_str,
         added         = added_str,
         opened        = opened_str,
+        published     = published_str,
         favourite     = favourite_str,
         favorite      = favourite_str,   -- US spelling alias, as in bookshelf
         quote         = quote_str,
@@ -3680,7 +3833,7 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
         end
         return val
     end)
-    -- Depth-specific chapter tokens (%chap_title_1..3). Legacy %C1/%C2/%C3
+    -- Depth-specific chapter tokens (%chap_title_1..9). Legacy %C1/%C2/%C3
     -- are rewritten to %chap_title_1/2/3 by the alias pass at the top of
     -- expand().
     result = result:gsub("%%chap_title_(%d)", function(depth_str)
@@ -3703,8 +3856,9 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
     -- Values come from the plugin's own TOC walk (getChapterProgressByDepth) so
     -- they can be scoped to any TOC depth, unlike the flat tokens which only see
     -- the deepest chapter. Falls back to the flat values when no depth range is
-    -- available (chapterless book / page before the first entry), so
-    -- %chap_read_<maxdepth> tracks %chap_read.
+    -- available (chapterless book / page before the first entry). Page
+    -- counts follow stable page numbers like the flat tokens, so
+    -- %chap_read_<maxdepth> tracks %chap_read with or without them.
     local depth_chap_cache = {}
     local function depthChap(depth_str)
         local d = tonumber(depth_str)
@@ -3727,6 +3881,18 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
         end
         return val
     end
+    -- Position and total at one TOC depth. No fallback to the flat values: those
+    -- count every heading of every level, so they would be a different number.
+    -- Blank when the level isn't open (or the book doesn't have it), like
+    -- %chap_title_N.
+    result = result:gsub("%%chap_num_(%d)", function(depth_str)
+        return emitDepth("chap_num", depth_str,
+            tostring(chapter_nums_by_depth[tonumber(depth_str)] or ""))
+    end)
+    result = result:gsub("%%chap_count_(%d)", function(depth_str)
+        return emitDepth("chap_count", depth_str,
+            tostring(chapter_counts_by_depth[tonumber(depth_str)] or ""))
+    end)
     -- "_left" variants run first so their trailing digit isn't misparsed
     -- (the digit anchor already prevents cross-matching, but keep it explicit).
     result = result:gsub("%%chap_pages_left_(%d)", function(depth_str)
@@ -3755,27 +3921,35 @@ function Tokens.expand(format_str, ui, session_elapsed, session_pages_read, prev
             p and tostring(p.read) or tostring(chapter_pages_done))
     end)
     -- Depth-variant chapter time-left. Minutes via the statistics plugin;
-    -- eta = now + pages_left_N × avg_time. The eta pass runs first so the plain
+    -- eta = now + screen pages left x avg_time (screen, not stable, pages:
+    -- avg_time is per screen page, see #134). The eta pass runs first so the plain
     -- pass doesn't consume "%chap_time_left_1" out of "%chap_time_left_1_eta{…}".
     -- Both render empty (auto-hide) when statistics are unavailable or no depth
     -- range applies — depth time is inherently a with-TOC feature.
-    result = result:gsub("%%chap_time_left_(%d)_eta(%b{})", function(depth_str, brace)
+    -- The {strftime} brace is optional: bare, it uses KOReader's clock format
+    -- like the bare %chap_time_left_eta. The braced pass runs first; the bare
+    -- one stops at a word boundary so it cannot take a longer name's prefix.
+    local function depthEta(depth_str, brace)
         has_token = true
         local p = depthChap(depth_str)
         local avg = ui.statistics and ui.statistics.avg_time
         if p and avg and avg > 0 then
-            local epoch = os.time() + math.floor(p.pages_left * avg + 0.5)
-            local val = formatEtaEpoch(epoch, brace:sub(2, -2))
+            local epoch = os.time() + math.floor(p.screen_pages_left * avg + 0.5)
+            local val = formatEtaEpoch(epoch, brace and brace:sub(2, -2) or nil)
             if val ~= "" then all_empty = false end
             return val
         end
         return ""
+    end
+    result = result:gsub("%%chap_time_left_(%d)_eta(%b{})", depthEta)
+    result = result:gsub("%%chap_time_left_(%d)_eta%f[^%w_]", function(depth_str)
+        return depthEta(depth_str, nil)
     end)
     result = result:gsub("%%chap_time_left_(%d)", function(depth_str)
         local p = depthChap(depth_str)
         local val = ""
         if p and ui.statistics and ui.statistics.getTimeForPages then
-            local r = ui.statistics:getTimeForPages(math.max(0, p.pages_left))
+            local r = ui.statistics:getTimeForPages(math.max(0, p.screen_pages_left))
             if r and r ~= "N/A" then val = r end
         end
         return emitDepth("chap_time_left", depth_str, val)
