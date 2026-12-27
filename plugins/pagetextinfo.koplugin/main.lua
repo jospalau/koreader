@@ -4334,8 +4334,7 @@ end
 function PageTextInfo:onDoubleTap(_, ges)
     if not self.initialized then return end
     if util.getFileNameSuffix(self.ui.document.file) ~= "epub"  then return end
-    local res = self.ui.document._document:getTextFromPositions(ges.pos.x, ges.pos.y,
-                ges.pos.x, ges.pos.y, false, false)
+    local res = self.ui.document:getTextFromPositions(ges.pos, ges.pos, true)
     if ges.pos.x < Screen:scaleBySize(40) and not G_reader_settings:isTrue("ignore_hold_corners") then
         self.ui.rolling:onGotoViewRel(-10)
     elseif ges.pos.x > Screen:getWidth() - Screen:scaleBySize(40) and not G_reader_settings:isTrue("ignore_hold_corners") then
@@ -4387,8 +4386,7 @@ end
 function PageTextInfo:onTap(_, ges)
     if not self.initialized then return end
     if util.getFileNameSuffix(self.ui.document.file) ~= "epub"  then return false end
-    local res = self.ui.document._document:getTextFromPositions(ges.pos.x, ges.pos.y,
-                ges.pos.x, ges.pos.y, false, false)
+    local res = self.ui.document:getTextFromPositions(ges.pos, ges.pos, true)
     if self.settings:isTrue("highlight_all_notes_and_allow_to_edit_them_on_tap") then
         if ges and ges.pos then
             local pos = self.view:screenToPageTransform(ges.pos)
