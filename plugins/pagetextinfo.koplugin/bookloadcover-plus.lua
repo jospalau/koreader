@@ -1906,6 +1906,7 @@ local function patchReaderInit()
 	ReaderUI.init = function(self, ...)
 		-- If the reader crashes while opening (e.g. an error reading the book settings), the
 		-- opening cover must still be removed: otherwise it stays on screen for good.
+		if State.cover_widget then State.cover_widget.dithered = nil end
 		local ok, ret = xpcall(ReaderUI._original_init_bookloadcover, debug.traceback, self, ...)
 		State.switching_book = false
 		scheduleCloseCover(getOpenCloseDelay())
