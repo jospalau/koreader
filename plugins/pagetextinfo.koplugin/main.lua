@@ -1892,6 +1892,7 @@ PageTextInfo.pixel_font = {
     ["+"] = { ".....", "..#..", "..#..", "#####", "..#..", "..#..", "....." },
     ["-"] = { ".....", ".....", ".....", "#####", ".....", ".....", "....." },
     [":"] = { ".....", "..#..", "..#..", ".....", "..#..", "..#..", "....." },
+    K = { "#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#" },
     P = { "####.", "#...#", "#...#", "####.", "#....", "#....", "#...." },
     U = { "#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###." },
     W = { "#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#" },
@@ -1943,7 +1944,7 @@ function PageTextInfo:getPixelTextWidth(text, px)
     return math.max(0, #text * 6 - 1) * px
 end
 
-function PageTextInfo:paintPixelText(bb, x, y, text, px)
+function PageTextInfo:paintPixelText(bb, x, y, text, px, color)
     for i = 1, #text do
         local glyph = PageTextInfo.pixel_font[text:sub(i, i)] -- nil for a space
         if glyph then
@@ -1951,7 +1952,7 @@ function PageTextInfo:paintPixelText(bb, x, y, text, px)
                 for col = 1, #bits do
                     if bits:sub(col, col) == "#" then
                         bb:paintRect(x + (i - 1) * 6 * px + (col - 1) * px, y + (row - 1) * px, px, px,
-                            Blitbuffer.COLOR_BLACK)
+                            color or Blitbuffer.COLOR_BLACK)
                     end
                 end
             end
@@ -2465,6 +2466,217 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
     return true
 end
 
+-- Calendar version of the days panel: the last 4 weeks (Monday to Sunday) with the same boxes as the days panel, and
+-- under them the graph of the year. Tap on the calendar: graph on / off. On the graph: tap = year before, swipe
+-- right / left = year before / after, swipe up = weeks / hours. A tap or swipe anywhere else closes it
+function PageTextInfo:showReadingCalendarPanel()
+    local topbar = self.view and self.view.topbar
+    local goal = topbar and tonumber(topbar.daily_time_goal)
+    if not goal then return false end
+
+    local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
+    local s = math.min(screen_w / 1072, screen_h / 1448) -- designed on a 1072 x 1448 screen
+    local function S(v) return math.floor(v * s + 0.5) end
+    local function P(n) return math.max(1, math.floor(n * s + 0.5)) end -- side of one dot of a letter
+
+    local offset = (os.date("*t").wday + 5) % 7 -- Monday = 0
+    local count = 21 + offset + 1
+    local last = self:getLastDaysMinutes(count) -- today first
+    local days, total, met = {}, 0, 0
+    local t = os.date("*t")
+    for i = 1, count do
+        local minutes = last[count - i + 1] or 0
+        local day = os.date("*t", os.time{ year = t.year, month = t.month, day = t.day - (count - i), hour = 12 }).day
+        days[i] = { minutes = minutes, day = day }
+        total = total + minutes
+        if minutes >= goal then met = met + 1 end
+    end
+
+    local cal_h, graph_h = S(514), S(494)
+    local full = Geom:new{ x = 0, y = screen_h - cal_h - graph_h, w = screen_w, h = cal_h + graph_h }
+    local everywhere = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
+    local GestureRange = require("ui/gesturerange")
+    local years, year_data
+    local year_index, cache = 1, {}
+    local plugin = self
+    local function loadYear()
+        local year = years[year_index]
+        cache[year] = cache[year] or plugin:getYearReading(goal, year)
+        year_data = cache[year]
+        year_data.hours = year_data.hours or plugin:getYearHours(year).hours
+    end
+
+    local panel = InputContainer:new{
+        dimen = everywhere,
+        ges_events = {
+            TapClose = { GestureRange:new{ ges = "tap", range = everywhere } },
+            SwipeClose = { GestureRange:new{ ges = "swipe", range = everywhere } },
+        },
+        disable_double_tap = self:isDoubleTapDisabled(),
+    }
+    local function top()
+        return panel.show_graph and full.y or screen_h - cal_h
+    end
+
+    function panel:paintTo(screen_bb)
+        local bb = plugin:pixelCanvas(screen_bb)
+        local black, white = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
+        local y_top = top()
+        local function write(x, y, text, px, color)
+            plugin:paintPixelText(bb, x, y, text, px, color)
+        end
+        local function width(text, px) return plugin:getPixelTextWidth(text, px) end
+        local function box(x, y, w, h, b)
+            bb:paintRect(x, y, w, b, black)
+            bb:paintRect(x, y + h - b, w, b, black)
+            bb:paintRect(x, y, b, h, black)
+            bb:paintRect(x + w - b, y, b, h, black)
+        end
+        local function amount(minutes)
+            return string.format("%dH%02d", math.floor(minutes / 60), minutes % 60)
+        end
+
+        bb:paintRect(0, y_top, screen_w, cal_h, white)
+        bb:paintRect(0, y_top, screen_w, P(4), black)
+
+        local margin = S(22)
+        write(margin, y_top + S(24), "LAST 4 WEEKS", P(6))
+        local balance = total - goal * count
+        local text = (balance >= 0 and "+" or "-") .. amount(math.abs(balance))
+        write(screen_w - margin - width(text, P(6)), y_top + S(24), text, P(6))
+        write(margin, y_top + S(80), "GOAL " .. goal .. "M", P(3))
+        text = string.format("%d/%d DAYS DONE", met, count)
+        write(screen_w - margin - width(text, P(3)), y_top + S(80), text, P(3))
+
+        local col_w, row_h = math.floor((screen_w - 2 * S(24)) / 8), S(86)
+        local left = math.floor((screen_w - 8 * col_w) / 2)
+        local y0 = y_top + S(116)
+        for c = 1, 7 do
+            local name = ("MTWTFSS"):sub(c, c)
+            write(left + (c - 1) * col_w + math.floor((col_w - width(name, P(4))) / 2), y0, name, P(4))
+        end
+        write(left + 7 * col_w + math.floor((col_w - width("WEEK", P(3))) / 2), y0 + S(4), "WEEK", P(3))
+        y0 = y0 + S(40)
+
+        local robot = {
+            ".....#.....", ".....#.....", ".#########.", "##.......##", "##.#...#.##", "##..#.#..##",
+            "##.##.##.##", "##.......##", ".#..###..#.", ".#.#...#.#.", ".#########.",
+        }
+        local week_total = { 0, 0, 0, 0 }
+        for i = 1, 28 do
+            local week = math.floor((i - 1) / 7) + 1
+            local x = left + ((i - 1) % 7) * col_w + S(5)
+            local y = y0 + (week - 1) * row_h + S(5)
+            local w, h = col_w - S(10), row_h - S(10)
+            local day = days[i]
+            if not day then
+                -- still to come in this week: dotted box
+                for dx = 0, w - P(3), P(3) * 3 do
+                    bb:paintRect(x + dx, y, P(3), P(2), black)
+                    bb:paintRect(x + dx, y + h - P(2), P(3), P(2), black)
+                end
+                for dy = 0, h - P(3), P(3) * 3 do
+                    bb:paintRect(x, y + dy, P(2), P(3), black)
+                    bb:paintRect(x + w - P(2), y + dy, P(2), P(3), black)
+                end
+            else
+                week_total[week] = week_total[week] + day.minutes
+                local reached = day.minutes >= goal
+                local ink = reached and white or black
+                if reached then bb:paintRect(x, y, w, h, black) else box(x, y, w, h, P(3)) end
+                write(x + S(8), y + S(8), tostring(day.day), P(2), ink)
+                if day.minutes == 0 then
+                    local size = S(55)
+                    local x0 = x + math.floor((w - size) / 2) + S(8)
+                    local ry = y + math.floor((h - size) / 2) + S(4)
+                    local function edge(n) return math.floor(n * size / 11 + 0.5) end
+                    for row, bits in ipairs(robot) do
+                        for col = 1, #bits do
+                            if bits:sub(col, col) == "#" then
+                                bb:paintRect(x0 + edge(col - 1), ry + edge(row - 1), edge(col) - edge(col - 1),
+                                    edge(row) - edge(row - 1), black)
+                            end
+                        end
+                    end
+                else
+                    local value = reached and ("+" .. (day.minutes - goal)) or tostring(goal - day.minutes)
+                    local px = P(5)
+                    while px > 1 and width(value, px) > w - S(6) do px = px - 1 end
+                    write(x + math.floor((w - width(value, px)) / 2), y + S(31), value, px, ink)
+                end
+                if i == count then box(x - S(5), y - S(5), w + S(10), h + S(10), P(4)) end
+            end
+        end
+        for week = 1, 4 do
+            local text = amount(week_total[week])
+            write(left + 7 * col_w + math.floor((col_w - width(text, P(3))) / 2), y0 + (week - 1) * row_h + S(32),
+                text, P(3))
+        end
+
+        if self.show_graph then
+            local area = Geom:new{ x = 0, y = y_top + cal_h, w = screen_w, h = graph_h }
+            local line = P(3)
+            if self.by_hour then
+                plugin:paintYearHours(screen_bb, area, year_data, line)
+            else
+                plugin:paintYearGraph(screen_bb, area, year_data, goal, line)
+            end
+        end
+    end
+
+    local function onGraph(pos)
+        return panel.show_graph and pos and pos.y >= full.y + cal_h
+    end
+    function panel:onTapClose(_arg, ges)
+        local pos = ges and ges.pos
+        if onGraph(pos) then
+            if #years > 1 then
+                year_index = year_index % #years + 1
+                loadYear()
+                UIManager:setDirty(self, "ui", full)
+            end
+            return true
+        end
+        if pos and pos.y >= top() then
+            if not self.show_graph then
+                years = years or plugin:getReadingYears()
+                loadYear()
+            end
+            self.show_graph = not self.show_graph
+            UIManager:setDirty("all", "ui", full) -- the page under it is painted again
+            return true
+        end
+        UIManager:close(self)
+        return true
+    end
+    function panel:onSwipeClose(_arg, ges)
+        local pos, dir = ges and ges.pos, ges and ges.direction
+        if onGraph(pos) and (dir == "east" or dir == "west" or dir == "north") then
+            if dir == "north" then
+                self.by_hour = not self.by_hour
+            elseif #years > 1 then
+                year_index = (year_index - 1 + (dir == "east" and 1 or -1)) % #years + 1
+                loadYear()
+            end
+            UIManager:setDirty(self, "ui", full)
+            return true
+        end
+        UIManager:close(self)
+        return true
+    end
+    function panel:onCloseWidget()
+        UIManager:setDirty(nil, "ui", full)
+    end
+
+    if self.settings:nilOrTrue("year_graph_always") then
+        years = self:getReadingYears()
+        loadYear()
+        panel.show_graph = true
+    end
+    UIManager:show(panel, "ui", full)
+    return true
+end
+
 -- Taps in the bottom corners. Left: session map (session_book_map.lua), first view: Reading History Popup Table Plus.
 -- Right: split in two like the left one: right half (next to the corner) opens the top reading sessions, left half
 -- turns the vertical justification on / off (toggleVerticalJustify).
@@ -2473,7 +2685,7 @@ function PageTextInfo:onBottomTap(side, ges)
     if side == "left" then
         -- the corner is split in two: left half the session map, right half the reading of the last days
         local half = Screen:getWidth() * PageTextInfo.bottom_tap_zone.ratio_w / 2
-        if ges and ges.pos and ges.pos.x >= half and self:showReadingDaysPanel() then return true end
+        if ges and ges.pos and ges.pos.x >= half and self:showReadingCalendarPanel() then return true end
         self:onShowSessionBookMap(nil, true)
         return true
     end
