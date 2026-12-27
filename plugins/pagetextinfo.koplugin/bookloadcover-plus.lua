@@ -69,6 +69,7 @@ local Settings = {
 	status_label_close = "bookloadcover_status_label_close",
 	status_icon = "bookloadcover_status_icon",
 	refresh_mode = "bookloadcover_refresh_mode",
+	dithering = "bookloadcover_dithering",
 	suppress_closing_notice = "bookloadcover_suppress_closing_notice",
 	open_close_delay = "bookloadcover_close_delay",
 	after_close_delay = "bookloadcover_after_close_delay",
@@ -425,6 +426,21 @@ local function coverIsCovered()
 	return false
 end
 
+-- Dithering is a menu option, off by default:
+--  "hardware": the panel dithers the refresh
+--  "hardware_refresh": same, plus a "ui" refresh when the cover is closed
+--  "software": the cover pixels are dithered here and the refresh is a normal one (grayscale screens only)
+local function getDitherMode()
+	local mode = G_reader_settings:readSetting(Settings.dithering)
+	if mode == true then
+		return "hardware"
+	end
+	if mode == "hardware" or mode == "hardware_refresh" or mode == "software" then
+		return mode
+	end
+	return "off"
+end
+
 local function closeCover()
 	if State.notice_widget then
 		pcall(function()
@@ -440,6 +456,10 @@ local function closeCover()
 		local refresh = not coverIsCovered() and "ui" or nil
 		if refresh then
 			info("cover not covered by anything: closing it with a ui refresh")
+		end
+		-- cleans what the dithered cover leaves behind (otherwise the dogear blinks on the first repaint)
+		if getDitherMode() == "hardware_refresh" then
+			refresh = "ui"
 		end
 		local ok, err = pcall(function()
 			UIManager:close(State.cover_widget, refresh)
@@ -840,7 +860,21 @@ local function getCoverSize(cover_bb)
 end
 
 local function getDitheredOption()
-	return Screen.hw_dithering or nil
+	local mode = getDitherMode()
+	return (mode == "hardware" or mode == "hardware_refresh") and Screen.hw_dithering or nil
+end
+
+local function softDither(image)
+	if getDitherMode() ~= "software" or Screen:isColorEnabled() then
+		return image
+	end
+	local paint = image.paintTo
+	image.paintTo = function(self, bb, x, y)
+		paint(self, bb, x, y)
+		local size = self:getSize()
+		bb:ditherblitFrom(bb, x, y, x, y, size.w, size.h)
+	end
+	return image
 end
 
 -- Full-screen opaque frame, so nothing underneath can ever show through.
@@ -881,7 +915,7 @@ local function makeStretchCoverWidget(cover_bb, screen_w, screen_h)
 	end
 
 	return wrapFullScreen(
-		ImageWidget:new({
+		softDither(ImageWidget:new({
 			image = image,
 			width = screen_w,
 			height = screen_h,
@@ -889,7 +923,7 @@ local function makeStretchCoverWidget(cover_bb, screen_w, screen_h)
 			alpha = true,
 			dithered = getDitheredOption(),
 			image_disposable = false,
-		}),
+		})),
 		screen_w,
 		screen_h
 	)
@@ -917,7 +951,7 @@ local function makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w,
 				warn("failed to pre-scale card cover, using ImageWidget scaling", scaled)
 			end
 		end
-		image = ImageWidget:new({
+		image = softDither(ImageWidget:new({
 			image = image_bb,
 			width = inner_w,
 			height = inner_h,
@@ -925,15 +959,15 @@ local function makeCenteredCardCoverWidget(cover_bb, cover_w, cover_h, screen_w,
 			alpha = true,
 			dithered = getDitheredOption(),
 			image_disposable = false,
-		})
+		}))
 	else
 		local scale_factor = math.min(inner_w / cover_w, inner_h / cover_h)
-		image = ImageWidget:new({
+		image = softDither(ImageWidget:new({
 			image = cover_bb,
 			scale_factor = scale_factor,
 			alpha = true,
 			image_disposable = false,
-		})
+		}))
 	end
 
 	local card = FrameContainer:new({
@@ -1054,7 +1088,7 @@ local function makeCoverImageWidget(cover_bb)
 	if layout_mode == LayoutMode.fill_zoom then
 		scale_factor = math.max(screen_w / cover_w, screen_h / cover_h)
 		return wrapFullScreen(
-			ImageWidget:new({
+			softDither(ImageWidget:new({
 				image = cover_bb,
 				width = screen_w,
 				height = screen_h,
@@ -1062,19 +1096,19 @@ local function makeCoverImageWidget(cover_bb)
 				alpha = true,
 				dithered = getDitheredOption(),
 				image_disposable = false,
-			}),
+			})),
 			screen_w,
 			screen_h
 		)
 	end
 
 	scale_factor = math.min(screen_w / cover_w, screen_h / cover_h)
-	local image = ImageWidget:new({
+	local image = softDither(ImageWidget:new({
 		image = cover_bb,
 		scale_factor = scale_factor,
 		alpha = true,
 		image_disposable = false,
-	})
+	}))
 
 	local background = layout_mode == LayoutMode.fit_white and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
 
@@ -1511,6 +1545,36 @@ local function makeRefreshModeMenu()
 	return items
 end
 
+local function makeDitherModeMenu()
+	local items = {}
+	local modes = {
+		{ id = "off", label = _("Off") },
+		{ id = "hardware", label = _("Panel (hardware)") },
+		{ id = "hardware_refresh", label = _("Panel (hardware) + refresh") },
+		{ id = "software", label = _("Image (software, grayscale only)") },
+	}
+
+	for _i, entry in ipairs(modes) do
+		table.insert(items, {
+			text = entry.label,
+			enabled_func = function() return entry.id ~= "software" or not Screen:isColorEnabled() end,
+			radio = true,
+			keep_menu_open = true,
+			checked_func = function()
+				return getDitherMode() == entry.id
+			end,
+			callback = function(touchmenu_instance)
+				saveSetting(Settings.dithering, entry.id)
+				if touchmenu_instance then
+					touchmenu_instance:updateItems()
+				end
+			end,
+		})
+	end
+
+	return items
+end
+
 local function showVersionInfo()
 	UIManager:show(InfoMessage:new({
 		text = pluginName() .. "\n" .. _("Version") .. ": " .. PATCH_VERSION,
@@ -1577,6 +1641,11 @@ function BookLoadCoverMenu:addToMainMenu(menu_items)
 							}))
 						end,
 						sub_item_table = makeRefreshModeMenu(),
+					},
+					{
+						text_func = function() return _("Dithering") .. ": " .. ({ off = _("Off"), hardware = _("Panel (hardware)"), hardware_refresh = _("Panel (hardware) + refresh"), software = _("Image (software, grayscale only)") })[getDitherMode()] end,
+						keep_menu_open = true,
+						sub_item_table = makeDitherModeMenu(),
 					},
 					{
 						text = _("Show label on cover"),
