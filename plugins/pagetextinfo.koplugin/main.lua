@@ -2467,7 +2467,7 @@ end
 
 -- Taps in the bottom corners. Left: session map (session_book_map.lua), first view: Reading History Popup Table Plus.
 -- Right: split in two like the left one: right half (next to the corner) opens the top reading sessions, left half
--- turns the lights on / off (toggleFrontlight).
+-- turns the vertical justification on / off (toggleVerticalJustify).
 function PageTextInfo:onBottomTap(side, ges)
     if not self.initialized then return false end
     if side == "left" then
@@ -2478,12 +2478,24 @@ function PageTextInfo:onBottomTap(side, ges)
         return true
     end
     -- side == "right": the corner is split in two: right half (next to the corner) the top reading sessions, left half
-    -- the lights on / off
+    -- the vertical justification on / off
     local half_x = Screen:getWidth() * (1 - PageTextInfo.bottom_tap_zone.ratio_w / 2)
     if ges and ges.pos and ges.pos.x < half_x then
-        return self:toggleFrontlight()
+        -- return self:toggleFrontlight()
+        return self:toggleVerticalJustify()
     end
     UIManager:broadcastEvent(Event:new("ShowLongestSessions"))
+    return true
+end
+
+-- Vertical justification (vertical-justify.lua) on / off: left half of the bottom right corner (see onBottomTap)
+function PageTextInfo:toggleVerticalJustify()
+    if not self.ui.rolling then return true end
+    G_reader_settings:flipNilOrFalse("vertical_justify")
+    local doc = self.ui.document
+    if doc.buffer then doc.buffer:free() doc.buffer = nil end
+    UIManager:setDirty(self.view.dialog, "ui")
+    self:showSessionOverlay({ G_reader_settings:isTrue("vertical_justify") and _("Justify on") or _("Justify off") })
     return true
 end
 
@@ -9993,6 +10005,7 @@ for _, name in ipairs({
     "genre-cover-sleepscreen",
     "touchmenu-icon-warmup",
     "bookloadcover-plus",
+    "vertical-justify",
     "bookshelf-overlay",
     "bookshelf-bar-styles",
     "bookshelf-start-menu-to-sessions",
