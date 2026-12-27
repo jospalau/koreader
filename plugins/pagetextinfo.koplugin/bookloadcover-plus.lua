@@ -428,14 +428,13 @@ end
 
 -- Dithering is a menu option, off by default:
 --  "hardware": the panel dithers the refresh
---  "hardware_refresh": same, plus a "ui" refresh when the cover is closed
 --  "software": the cover pixels are dithered here and the refresh is a normal one (grayscale screens only)
 local function getDitherMode()
 	local mode = G_reader_settings:readSetting(Settings.dithering)
-	if mode == true then
+	if mode == true or mode == "hardware_refresh" then
 		return "hardware"
 	end
-	if mode == "hardware" or mode == "hardware_refresh" or mode == "software" then
+	if mode == "hardware" or mode == "software" then
 		return mode
 	end
 	return "off"
@@ -456,10 +455,6 @@ local function closeCover()
 		local refresh = not coverIsCovered() and "ui" or nil
 		if refresh then
 			info("cover not covered by anything: closing it with a ui refresh")
-		end
-		-- cleans what the dithered cover leaves behind (otherwise the dogear blinks on the first repaint)
-		if getDitherMode() == "hardware_refresh" then
-			refresh = "ui"
 		end
 		local ok, err = pcall(function()
 			UIManager:close(State.cover_widget, refresh)
@@ -861,7 +856,7 @@ end
 
 local function getDitheredOption()
 	local mode = getDitherMode()
-	return (mode == "hardware" or mode == "hardware_refresh") and Screen.hw_dithering or nil
+	return (mode == "hardware") and Screen.hw_dithering or nil
 end
 
 local function softDither(image)
@@ -1550,7 +1545,6 @@ local function makeDitherModeMenu()
 	local modes = {
 		{ id = "off", label = _("Off") },
 		{ id = "hardware", label = _("Panel (hardware)") },
-		{ id = "hardware_refresh", label = _("Panel (hardware) + refresh") },
 		{ id = "software", label = _("Image (software, grayscale only)") },
 	}
 
@@ -1643,7 +1637,7 @@ function BookLoadCoverMenu:addToMainMenu(menu_items)
 						sub_item_table = makeRefreshModeMenu(),
 					},
 					{
-						text_func = function() return _("Dithering") .. ": " .. ({ off = _("Off"), hardware = _("Panel (hardware)"), hardware_refresh = _("Panel (hardware) + refresh"), software = _("Image (software, grayscale only)") })[getDitherMode()] end,
+						text_func = function() return _("Dithering") .. ": " .. ({ off = _("Off"), hardware = _("Panel (hardware)"), software = _("Image (software, grayscale only)") })[getDitherMode()] end,
 						keep_menu_open = true,
 						sub_item_table = makeDitherModeMenu(),
 					},
