@@ -2468,7 +2468,8 @@ end
 
 -- Calendar version of the days panel: the last 4 weeks (Monday to Sunday) with the same boxes as the days panel, and
 -- under them the graph of the year. Tap on the calendar: graph on / off. On the graph: tap = year before, swipe
--- right / left = year before / after, swipe up = weeks / hours. A tap or swipe anywhere else closes it
+-- right / left = year before / after, swipe up = weeks / hours. Swipe right / left on the calendar = 4 weeks
+-- before / after. A tap or any other swipe closes it
 function PageTextInfo:showReadingCalendarPanel()
     local topbar = self.view and self.view.topbar
     local goal = topbar and tonumber(topbar.daily_time_goal)
@@ -2480,17 +2481,33 @@ function PageTextInfo:showReadingCalendarPanel()
     local function P(n) return math.max(1, math.floor(n * s + 0.5)) end -- side of one dot of a letter
 
     local offset = (os.date("*t").wday + 5) % 7 -- Monday = 0
-    local count = 21 + offset + 1
-    local last = self:getLastDaysMinutes(count) -- today first
-    local days, total, met = {}, 0, 0
-    local t = os.date("*t")
-    for i = 1, count do
-        local minutes = last[count - i + 1] or 0
-        local day = os.date("*t", os.time{ year = t.year, month = t.month, day = t.day - (count - i), hour = 12 }).day
-        days[i] = { minutes = minutes, day = day }
-        total = total + minutes
-        if minutes >= goal then met = met + 1 end
+    local plugin = self
+    -- page 0 = the 4 weeks ending with this one, 1 = the 4 weeks before them, and so on
+    local page, days, total, met, count, title = 0
+    local function loadDays()
+        count = page == 0 and 22 + offset or 28
+        local back = 21 + offset + 28 * page -- days from the first box to today
+        local last = plugin:getLastDaysMinutes(back + 1) -- today first
+        local t = os.date("*t")
+        local function date(i)
+            return os.date("*t", os.time{ year = t.year, month = t.month, day = t.day - back + i - 1, hour = 12 })
+        end
+        days, total, met = {}, 0, 0
+        for i = 1, count do
+            local minutes = last[back - i + 2] or 0
+            days[i] = { minutes = minutes, day = date(i).day }
+            total = total + minutes
+            if minutes >= goal then met = met + 1 end
+        end
+        if page == 0 then
+            title = "LAST 4 WEEKS"
+        else
+            local from, to = date(1), date(28)
+            title = string.format("%d/%d - %d/%d", from.day, from.month, to.day, to.month)
+            if to.year ~= t.year then title = title .. "/" .. to.year % 100 end
+        end
     end
+    loadDays()
 
     local cal_h, graph_h = S(514), S(494)
     local full = Geom:new{ x = 0, y = screen_h - cal_h - graph_h, w = screen_w, h = cal_h + graph_h }
@@ -2498,7 +2515,6 @@ function PageTextInfo:showReadingCalendarPanel()
     local GestureRange = require("ui/gesturerange")
     local years, year_data
     local year_index, cache = 1, {}
-    local plugin = self
     local function loadYear()
         local year = years[year_index]
         cache[year] = cache[year] or plugin:getYearReading(goal, year)
@@ -2540,7 +2556,7 @@ function PageTextInfo:showReadingCalendarPanel()
         bb:paintRect(0, y_top, screen_w, P(4), black)
 
         local margin = S(22)
-        write(margin, y_top + S(24), "LAST 4 WEEKS", P(6))
+        write(margin, y_top + S(24), title, P(6))
         local balance = total - goal * count
         local text = (balance >= 0 and "+" or "-") .. amount(math.abs(balance))
         write(screen_w - margin - width(text, P(6)), y_top + S(24), text, P(6))
@@ -2604,7 +2620,7 @@ function PageTextInfo:showReadingCalendarPanel()
                     while px > 1 and width(value, px) > w - S(6) do px = px - 1 end
                     write(x + math.floor((w - width(value, px)) / 2), y + S(31), value, px, ink)
                 end
-                if i == count then box(x - S(5), y - S(5), w + S(10), h + S(10), P(4)) end
+                if page == 0 and i == count then box(x - S(5), y - S(5), w + S(10), h + S(10), P(4)) end
             end
         end
         for week = 1, 4 do
@@ -2659,6 +2675,21 @@ function PageTextInfo:showReadingCalendarPanel()
                 loadYear()
             end
             UIManager:setDirty(self, "ui", full)
+            return true
+        end
+        if pos and pos.y >= top() and pos.y < full.y + cal_h and (dir == "east" or dir == "west") then
+            -- not further back than the oldest year with reading
+            years = years or plugin:getReadingYears()
+            local now = os.date("*t")
+            local oldest = math.min(now.year, years[#years] or now.year)
+            local new_page = math.max(0, page + (dir == "east" and 1 or -1))
+            local newest = os.date("*t", os.time{ year = now.year, month = now.month,
+                day = now.day - offset - 28 * new_page + 6, hour = 12 })
+            if new_page ~= page and newest.year >= oldest then
+                page = new_page
+                loadDays()
+                UIManager:setDirty(self, "ui", full)
+            end
             return true
         end
         UIManager:close(self)
