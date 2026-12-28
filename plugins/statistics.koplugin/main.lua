@@ -1619,7 +1619,7 @@ function ReaderStatistics:onToggleStatistics(arg)
             self.curr_page = self.ui:getCurrentPage()
             self:resetVolatileStats(self.start_current_period)
         end
-        self.view.footer:maybeUpdateFooter()
+        self.view.footer:maybeUpdateFooter({ "book_time_to_read", "chapter_time_to_read" })
     end
     if not no_notification then
         local Notification = require("ui/widget/notification")
@@ -3846,7 +3846,7 @@ function ReaderStatistics:onReaderReady(config)
             -- we have correct page count now, do the actual initialization work
             self:initData()
         end
-        self.view.footer:maybeUpdateFooter()
+        self.view.footer:maybeUpdateFooter() -- all, initial update
     end
     local nbwords = select(2, self.ui.view:getCurrentPageLineWordCounts())
     self._last_nbwords = nbwords
