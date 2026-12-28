@@ -823,6 +823,18 @@ function ReaderUI:extendProvider(file, provider, is_provider_forced)
     return provider
 end
 
+-- After a failed open, go back to Bookshelf if it is the start screen
+function ReaderUI:returnAfterFailedOpen(file)
+    self:showFileManager(file)
+    if G_reader_settings:readSetting("start_with") == "bookshelf" then
+        local FileManager = require("apps/filemanager/filemanager")
+        local bookshelf = FileManager.instance and FileManager.instance.bookshelf
+        if bookshelf and bookshelf._safeShow then
+            bookshelf:_safeShow()
+        end
+    end
+end
+
 function ReaderUI:showReaderCoroutine(file, provider, seamless)
     UIManager:show(InfoMessage:new{
         text = T(_("Opening file '%1'."), BD.filepath(filemanagerutil.abbreviate(file))),
@@ -843,10 +855,10 @@ function ReaderUI:showReaderCoroutine(file, provider, seamless)
             -- Restore input if we crashed before ReaderUI has restored it
             Device:setIgnoreInput(false)
             Input:inhibitInputUntil(0.2)
+            self:returnAfterFailedOpen(file)
             UIManager:show(InfoMessage:new{
-                text = _(debug.traceback(co, err, 1))
+                text = debug.traceback(co, err, 1)
             })
-            self:showFileManager(file)
         end
     end)
 end
@@ -863,10 +875,10 @@ function ReaderUI:doShowReader(file, provider, seamless)
     end
     local document = DocumentRegistry:openDocument(file, provider)
     if not document then
+        self:returnAfterFailedOpen(file)
         UIManager:show(InfoMessage:new{
             text = _("No reader engine for this file or invalid file.")
         })
-        self:showFileManager(file)
         return
     end
     if document.is_locked then
@@ -876,7 +888,7 @@ function ReaderUI:doShowReader(file, provider, seamless)
         if coroutine.running() then
             local unlock_success = coroutine.yield()
             if not unlock_success then
-                self:showFileManager(file)
+                self:returnAfterFailedOpen(file)
                 return
             end
         end
@@ -1044,10 +1056,15 @@ function ReaderUI:dealWithLoadDocumentFailure()
     local _coroutine = coroutine.running()
     if coroutine then
         logger.warn("crengine failed recognizing or parsing this file: unsupported or invalid document")
+        local file = self.document.file
         UIManager:show(InfoMessage:new{
-            text = _("Failed recognizing or parsing this file: unsupported or invalid document.\nKOReader will exit now."),
+            text = _("Failed recognizing or parsing this file: unsupported or invalid document."),
             dismiss_callback = function()
-                coroutine.resume(_coroutine, false)
+                -- resume() returns the error() below instead of raising it here
+                local ok, err = coroutine.resume(_coroutine, false)
+                if not ok then logger.warn(err) end
+                PluginLoader:finalize()
+                self:returnAfterFailedOpen(file)
             end,
         })
         -- Restore input, so can catch the InfoMessage dismiss and exit
