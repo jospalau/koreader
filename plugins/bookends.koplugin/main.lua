@@ -1097,6 +1097,12 @@ function Bookends:buildPreset()
 end
 
 function Bookends:loadPreset(preset)
+    do -- PRESETKILL
+        local r = self.ui.rolling
+        if r and r._stepRerenderingAutomation and r.rendering_state and r.rendering_state <= 3 then
+            r._stepRerenderingAutomation(r.RENDERING_STATE.PARTIALLY_RERENDERED)
+        end
+    end
     -- Made on a screen of another size: lay its pixel values out at this one's
     -- scale. Returns a copy when it rescales, so the caller's table is untouched.
     self._px_layout = PresetScale.layoutOf(Device.screen)
