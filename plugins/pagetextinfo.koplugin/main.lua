@@ -660,6 +660,41 @@ function PageTextInfo:onToggleMemoryReadout()
     return true
 end
 
+function PageTextInfo:getMemoryZoneAction()
+    return self.settings:readSetting("memory_zone_action") or "review"
+end
+
+function PageTextInfo:onMemoryZoneTap()
+    if not self.initialized then return false end
+    if self:getMemoryZoneAction() == "memory" then
+        return self:onToggleMemoryReadout()
+    end
+    return require("reading_review").show(self)
+end
+
+function PageTextInfo:getMemoryZoneMenuItem()
+    local function choice(text, value)
+        return {
+            text = text,
+            radio = true,
+            checked_func = function() return self:getMemoryZoneAction() == value end,
+            callback = function()
+                -- the monitor can't be turned off with a tap once the zone opens the review
+                if value == "review" and PageTextInfo.show_memory then self:onToggleMemoryReadout() end
+                self.settings:saveSetting("memory_zone_action", value)
+                self.settings:flush()
+            end,
+        }
+    end
+    return {
+        text = _("Tap above the double tap zone"),
+        sub_item_table = {
+            choice(_("Review words and quotes"), "review"),
+            choice(_("Memory monitor on / off"), "memory"),
+        },
+    }
+end
+
 function PageTextInfo:initGesListener()
     if not Device:isTouchDevice() then return end
     self.ui:registerTouchZones({
@@ -792,7 +827,8 @@ function PageTextInfo:initGesListener()
             handler = function() return self:onAboveBottomRightTap() end,
         },
         {
-            -- Tap above the double tap on / off zone, same size: memory readout on / off
+            -- Tap above the double tap on / off zone, same size: review panel (reading_review.lua) or memory readout,
+            -- chosen in the menu (Page text info > Tap above the double tap zone)
             id = "pagetextinfo_tap_memory",
             ges = "tap",
             screen_zone = {
@@ -806,7 +842,7 @@ function PageTextInfo:initGesListener()
                 "readerfooter_tap",
                 "readerconfigmenu_tap",
             },
-            handler = function() return self:onToggleMemoryReadout() end,
+            handler = function() return self:onMemoryZoneTap() end,
         },
         {
             -- Tap just above the bottom left corner, same size (mirror of the one on the right): double tap detection
@@ -1980,6 +2016,9 @@ end
 -- 5 x 7 pixel letters of the year graph (only the ones it writes). A field of the plugin, not a local: this file is
 -- close to the limit of locals of Lua
 PageTextInfo.pixel_font = {
+    C = { ".###.", "#...#", "#....", "#....", "#....", "#...#", ".###." },
+    Q = { ".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#" },
+    V = { "#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.." },
     ["0"] = { ".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###." },
     ["1"] = { "..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###." },
     ["2"] = { ".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####" },
@@ -6361,6 +6400,7 @@ This is to be active only if the option flash buttons and menu items or the opti
     end
     if menu_items.pagetextinfo and menu_items.pagetextinfo.sub_item_table then
         table.insert(menu_items.pagetextinfo.sub_item_table, self:getCenterTapMenuItem())
+        table.insert(menu_items.pagetextinfo.sub_item_table, self:getMemoryZoneMenuItem())
     end
     if menu_items.pagetextinfo and menu_items.pagetextinfo.sub_item_table and self.getLineReaderMenuItem then
         table.insert(menu_items.pagetextinfo.sub_item_table, self:getLineReaderMenuItem())
