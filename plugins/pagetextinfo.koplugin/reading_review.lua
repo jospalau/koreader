@@ -223,7 +223,7 @@ end
 
 -- "On this day": what was read and highlighted on today's date in past years. With a tap on it: a week, a month and
 -- a year ago, and this year against the previous one.
-local highlights_cache -- going through every sidecar takes a moment, once a day is enough
+local highlights_cache -- the list of this session, rebuilt when the day or the book changes
 
 local DATE_SQL = "strftime('%Y-%m-%d', p.start_time, 'unixepoch', 'localtime')"
 
@@ -238,13 +238,25 @@ local function withStats(fn)
     conn:close()
 end
 
--- Books read at least a minute on the dates matching where: { [date] = { {title, minutes}, ... } }
-local function getBooksRead(where, ...)
+-- Start and end of a day, to search by start_time: it is indexed, computing the date of every row is very slow
+local function dayRange(year, month, day)
+    return os.time{ year = year, month = month, day = day, hour = 0 },
+        os.time{ year = year, month = month, day = day + 1, hour = 0 }
+end
+
+-- Books read at least a minute on the days of ranges (list of {from, to}): { [date] = { {title, minutes}, ... } }
+local function getBooksRead(ranges)
     local dates = {}
-    local args = { ... }
+    if #ranges == 0 then return dates end
+    local where, args = {}, {}
+    for _, range in ipairs(ranges) do
+        table.insert(where, "(p.start_time >= ? AND p.start_time < ?)")
+        table.insert(args, range[1])
+        table.insert(args, range[2])
+    end
     withStats(function(conn)
         local stmt = conn:prepare("SELECT " .. DATE_SQL .. ", b.title, sum(p.duration) "
-            .. "FROM page_stat_data p JOIN book b ON b.id = p.id_book WHERE " .. where
+            .. "FROM page_stat_data p JOIN book b ON b.id = p.id_book WHERE " .. table.concat(where, " OR ")
             .. " GROUP BY 1, b.id HAVING sum(p.duration) >= 60 ORDER BY 1 DESC, 3 DESC;")
         stmt:bind(unpack(args))
         local row = stmt:step()
@@ -259,6 +271,50 @@ local function getBooksRead(where, ...)
     return dates
 end
 
+-- First year with statistics
+local function firstYear()
+    local year
+    withStats(function(conn)
+        local first = tonumber(conn:rowexec("SELECT min(start_time) FROM page_stat_data;"))
+        if first then year = tonumber(os.date("%Y", first)) end
+    end)
+    return year
+end
+
+-- Highlights of each book of the history, kept on disk: a sidecar is only read again when it has changed
+local function getSavedHighlights(current)
+    local cache = require("luasettings"):open(DataStorage:getSettingsDir() .. "/review_highlights.lua")
+    local saved = cache:readSetting("files") or {}
+    local files, changed = {}, false
+    for _, item in ipairs(require("readhistory").hist) do
+        local sidecar = item.file ~= current and DocSettings:findSidecarFile(item.file)
+        if sidecar then
+            local mtime = lfs.attributes(sidecar, "modification")
+            local entry = saved[item.file]
+            if not entry or entry.mtime ~= mtime then
+                local ok, data = pcall(dofile, sidecar)
+                data = ok and type(data) == "table" and data or {}
+                entry = { mtime = mtime, items = {},
+                    title = data.doc_props and data.doc_props.title or item.file:match("([^/]+)%.%w+$") }
+                for _, a in ipairs(highlights(data.annotations)) do
+                    if a.datetime then
+                        table.insert(entry.items, { date = a.datetime:sub(1, 10), text = a.text })
+                    end
+                end
+                changed = true
+            end
+            files[item.file] = entry
+        end
+    end
+    if changed then
+        -- the open book is not looked at, keep what was known of it
+        files[current or ""] = files[current or ""] or saved[current or ""]
+        cache:saveSetting("files", files)
+        cache:flush()
+    end
+    return files
+end
+
 -- Every highlight of the open book and of the history, with its date
 local function getAllHighlights(ui)
     local today = os.date("%Y-%m-%d")
@@ -267,20 +323,18 @@ local function getAllHighlights(ui)
         return highlights_cache.list
     end
     local list = {}
-    local function add(annotations, title)
-        for _, a in ipairs(highlights(annotations)) do
-            if a.datetime then
-                table.insert(list, { date = a.datetime:sub(1, 10), text = a.text, title = title })
-            end
+    -- the open book: its highlights in memory are newer than its sidecar
+    for _, a in ipairs(highlights(ui.annotation and ui.annotation.annotations)) do
+        if a.datetime then
+            table.insert(list, { date = a.datetime:sub(1, 10), text = a.text,
+                title = ui.doc_props and ui.doc_props.display_title })
         end
     end
-    -- the open book: its highlights in memory are newer than its sidecar
-    add(ui.annotation and ui.annotation.annotations, ui.doc_props and ui.doc_props.display_title)
-    for _, item in ipairs(require("readhistory").hist) do
-        if item.file ~= current and DocSettings:hasSidecarFile(item.file) then
-            local settings = DocSettings:open(item.file)
-            local props = settings:readSetting("doc_props") or {}
-            add(settings:readSetting("annotations"), props.title or item.file:match("([^/]+)%.%w+$"))
+    for file, entry in pairs(getSavedHighlights(current)) do
+        if file ~= current then
+            for _, h in ipairs(entry.items) do
+                table.insert(list, { date = h.date, text = h.text, title = entry.title })
+            end
         end
     end
     highlights_cache = { today = today, file = current, list = list }
@@ -324,11 +378,12 @@ end
 local function yearItem(width)
     local year = tonumber(os.date("%Y"))
     local seconds = {}
+    local now_t = os.date("*t")
     withStats(function(conn)
-        local stmt = conn:prepare("SELECT sum(p.duration) FROM page_stat_data p WHERE "
-            .. DATE_SQL .. " BETWEEN ? AND ?;")
+        local stmt = conn:prepare("SELECT sum(duration) FROM page_stat_data WHERE start_time >= ? AND start_time < ?;")
         for _, y in ipairs{ year, year - 1 } do
-            stmt:reset():bind(y .. "-01-01", y .. os.date("-%m-%d"))
+            local _, to = dayRange(y, now_t.month, now_t.day)
+            stmt:reset():bind(os.time{ year = y, month = 1, day = 1, hour = 0 }, to)
             local row = stmt:step()
             seconds[y] = row and tonumber(row[1]) or 0
         end
@@ -353,7 +408,12 @@ function Review.showLookingBack(plugin)
         { "A month ago", dateBack(1, 0) },
         { "A year ago", dateBack(12, 0) },
     }
-    local books = getBooksRead(DATE_SQL .. " IN (?, ?, ?)", periods[1][2], periods[2][2], periods[3][2])
+    local ranges = {}
+    for _, period in ipairs(periods) do
+        local y, m, d = period[2]:match("(%d+)-(%d+)-(%d+)")
+        table.insert(ranges, { dayRange(tonumber(y), tonumber(m), tonumber(d)) })
+    end
+    local books = getBooksRead(ranges)
     local all = getAllHighlights(plugin.ui)
     local width = textWidth()
     local items = {}
@@ -377,9 +437,14 @@ function Review.showOnThisDay(plugin)
         years[year] = years[year] or { books = {}, highlights = {} }
         return years[year]
     end
-    local read = getBooksRead("strftime('%m-%d', p.start_time, 'unixepoch', 'localtime') = ? AND "
-        .. DATE_SQL .. " < ?", day, this_year)
-    for date, books in pairs(read) do yearData(date:sub(1, 4)).books = books end
+    local ranges = {}
+    local month, mday = tonumber(day:sub(1, 2)), tonumber(day:sub(4, 5))
+    for year = firstYear() or tonumber(this_year), tonumber(this_year) - 1 do
+        -- 29 February only exists in leap years
+        local from, to = dayRange(year, month, mday)
+        if os.date("%m-%d", from) == day then table.insert(ranges, { from, to }) end
+    end
+    for date, books in pairs(getBooksRead(ranges)) do yearData(date:sub(1, 4)).books = books end
     for _, h in ipairs(getAllHighlights(plugin.ui)) do
         if h.date:sub(6) == day and h.date:sub(1, 4) < this_year then
             table.insert(yearData(h.date:sub(1, 4)).highlights, h)
