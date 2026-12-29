@@ -2850,7 +2850,7 @@ end
 
 -- Taps in the bottom corners. Left: session map (session_book_map.lua), first view: Reading History Popup Table Plus.
 -- Right: split in two like the left one: right half (next to the corner) opens the top reading sessions, left half
--- turns the vertical justification on / off (toggleVerticalJustify).
+-- turns the lights on / off (toggleFrontlight).
 function PageTextInfo:onBottomTap(side, ges)
     if not self.initialized then return false end
     if side == "left" then
@@ -2861,30 +2861,15 @@ function PageTextInfo:onBottomTap(side, ges)
         return true
     end
     -- side == "right": the corner is split in two: right half (next to the corner) the top reading sessions, left half
-    -- the vertical justification on / off
+    -- the lights on / off
     local half_x = Screen:getWidth() * (1 - PageTextInfo.bottom_tap_zone.ratio_w / 2)
     if ges and ges.pos and ges.pos.x < half_x then
-        -- return self:toggleFrontlight()
-        return self:toggleVerticalJustify()
+        return self:toggleFrontlight()
     end
     UIManager:broadcastEvent(Event:new("ShowLongestSessions"))
     return true
 end
 
--- Vertical justification (vertical-justify.lua) on / off: left half of the bottom right corner (see onBottomTap)
-function PageTextInfo:toggleVerticalJustify()
-    if not self.ui.rolling then return true end
-    G_reader_settings:flipNilOrFalse("vertical_justify")
-    local doc = self.ui.document
-    if doc.buffer then doc.buffer:free() doc.buffer = nil end
-    doc:resetCallCache()
-    self.view:resetHighlightBoxesCache()
-    local page_bg = self.ui.bookends and self.ui.bookends.page_background
-    if page_bg then page_bg:dropComposed() end
-    UIManager:setDirty(self.view.dialog, "ui")
-    self:showSessionOverlay({ G_reader_settings:isTrue("vertical_justify") and _("Justify on") or _("Justify off") })
-    return true
-end
 
 -- Toggles the double tap detection (from vocabulary mode: double tap ON, vocabulary off). Tap above the bottom right or left corner.
 function PageTextInfo:toggleDoubleTapDetection()
@@ -4509,7 +4494,8 @@ end
 function PageTextInfo:onDoubleTap(_, ges)
     if not self.initialized then return end
     if util.getFileNameSuffix(self.ui.document.file) ~= "epub"  then return end
-    local res = self.ui.document:getTextFromPositions(ges.pos, ges.pos, true)
+    local res = self.ui.document._document:getTextFromPositions(ges.pos.x, ges.pos.y,
+                ges.pos.x, ges.pos.y, false, false)
     if ges.pos.x < Screen:scaleBySize(40) and not G_reader_settings:isTrue("ignore_hold_corners") then
         self.ui.rolling:onGotoViewRel(-10)
     elseif ges.pos.x > Screen:getWidth() - Screen:scaleBySize(40) and not G_reader_settings:isTrue("ignore_hold_corners") then
@@ -4561,7 +4547,8 @@ end
 function PageTextInfo:onTap(_, ges)
     if not self.initialized then return end
     if util.getFileNameSuffix(self.ui.document.file) ~= "epub"  then return false end
-    local res = self.ui.document:getTextFromPositions(ges.pos, ges.pos, true)
+    local res = self.ui.document._document:getTextFromPositions(ges.pos.x, ges.pos.y,
+                ges.pos.x, ges.pos.y, false, false)
     if self.settings:isTrue("highlight_all_notes_and_allow_to_edit_them_on_tap") then
         if ges and ges.pos then
             local pos = self.view:screenToPageTransform(ges.pos)
@@ -10413,7 +10400,6 @@ for _, name in ipairs({
     "genre-cover-sleepscreen",
     "touchmenu-icon-warmup",
     "bookloadcover-plus",
-    "vertical-justify",
     "bookshelf-overlay",
     "bookshelf-bar-styles",
     "bookshelf-start-menu-to-sessions",
