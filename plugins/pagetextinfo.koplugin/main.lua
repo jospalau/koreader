@@ -2450,6 +2450,96 @@ function PageTextInfo:paintYearHours(bb, area, data, line)
     end
 end
 
+-- Cards shown with the banner, filling the space between it and the days panel: page, pages left in the chapter,
+-- and time left of the book and of the chapter. u = side of one dot of the small letters
+function PageTextInfo:getReadingCardsUnit()
+    return math.max(2, math.floor(Screen:scaleBySize(3) / 2 + 0.5))
+end
+
+-- Height they need: two rows of cards and the margins
+function PageTextInfo:getReadingCardsMinHeight()
+    return 80 * self:getReadingCardsUnit()
+end
+
+function PageTextInfo:getReadingCardsInfo()
+    local doc, toc = self.ui.document, self.ui.toc
+    local page = self.view.state.page
+    if not (page and doc and toc) then return end
+    local total = doc:getPageCount()
+    local chapter_left = toc:getChapterPagesLeft(page) or doc:getTotalPagesLeft(page)
+    local book_left = doc:getTotalPagesLeft(page)
+    if self.settings.pages_left_includes_current_page then
+        chapter_left, book_left = chapter_left + 1, book_left + 1
+    end
+    local stats = self.ui.statistics
+    local avg = stats and stats.settings.is_enabled and stats.avg_time
+    if avg and avg ~= avg then avg = nil end -- nan
+    -- "12M" or "5:20", and what the figure is
+    local function timeLeft(pages)
+        if not avg then return "-", "TIME LEFT" end
+        local minutes = math.floor(pages * avg / 60 + 0.5)
+        if minutes < 60 then return minutes .. "M", "TIME LEFT" end
+        return string.format("%d:%02d", math.floor(minutes / 60), minutes % 60), "HOURS LEFT"
+    end
+    -- The time is worked out with the screen pages (the average is per screen page); what is shown as pages are the
+    -- stable ones, when the book has them and they are in use
+    local book_time, book_unit = timeLeft(book_left)
+    local chapter_time, chapter_unit = timeLeft(chapter_left)
+    local shown_page, shown_total, shown_left = page, total, chapter_left
+    local pagemap = self.ui.pagemap
+    if pagemap and pagemap:wantsPageLabels() then
+        local label = pagemap:getCurrentPageLabel(true)
+        local last = pagemap:getLastPageLabel(true)
+        if tonumber(label) and tonumber(last) then -- the pixel letters can't write roman numbers
+            shown_page, shown_total = label, last
+            local index = pagemap:getPageLabelProps(label)
+            local next_index, starts_new_page = toc:getNextChapterPagemapIndex(page)
+            if index and next_index then
+                -- in the last chapter next_index is the last label itself
+                shown_left = math.max(0, next_index - index - (starts_new_page and 1 or 0))
+                if self.settings.pages_left_includes_current_page then
+                    shown_left = shown_left + 1
+                end
+            end
+        end
+    end
+    return {
+        { "PAGE", "OF " .. shown_total, tostring(shown_page) },
+        { "CHAPTER", "PAGES LEFT", tostring(shown_left) },
+        { "BOOK", book_unit, book_time },
+        { "CHAPTER", chapter_unit, chapter_time },
+    }
+end
+
+function PageTextInfo:paintReadingCards(bb, area, cards)
+    local black = Blitbuffer.COLOR_BLACK
+    bb:paintRect(area.x, area.y, area.w, area.h, Blitbuffer.COLOR_WHITE)
+    bb = self:pixelCanvas(bb)
+    local u = self:getReadingCardsUnit()
+    local function frame(x, y, w, h, b)
+        bb:paintRect(x, y, w, b, black)
+        bb:paintRect(x, y + h - b, w, b, black)
+        bb:paintRect(x, y, b, h, black)
+        bb:paintRect(x + w - b, y, b, h, black)
+    end
+    local margin = 4 * u -- the same around the four cards and between them
+    local card_w = math.floor((area.w - 3 * margin) / 2)
+    local card_h = math.floor((area.h - 3 * margin) / 2)
+    for i, card in ipairs(cards) do
+        local x = area.x + margin + ((i - 1) % 2) * (card_w + margin)
+        local y = area.y + margin + math.floor((i - 1) / 2) * (card_h + margin)
+        frame(x, y, card_w, card_h, u)
+        local label_y = y + math.floor((card_h - 18 * u) / 2) -- two lines of 7 dots and 4 between them
+        self:paintPixelText(bb, x + 5 * u, label_y, card[1], u)
+        self:paintPixelText(bb, x + 5 * u, label_y + 11 * u, card[2], u)
+        local label_w = math.max(self:getPixelTextWidth(card[1], u), self:getPixelTextWidth(card[2], u))
+        local big = math.max(1, math.min(3 * u, math.floor((card_h - 8 * u) / 7)))
+        while big > 1 and self:getPixelTextWidth(card[3], big) > card_w - label_w - 15 * u do big = big - 1 end
+        self:paintPixelText(bb, x + card_w - 5 * u - self:getPixelTextWidth(card[3], big),
+            y + math.floor((card_h - 7 * big) / 2), card[3], big)
+    end
+end
+
 -- Thin panel stuck to the left side, above the bottom corner: one box per day, newest on top, as the daily goal box of
 -- the top bar (outline: minutes left to the goal; solid "+N": goal reached, N minutes over; angry pixel robot: nothing
 -- read that day). A tap on the panel shows / hides the graph of the year on its right (see paintYearGraph); a tap
@@ -2464,7 +2554,10 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
     local pad = Screen:scaleBySize(3)
     local step = m.side + m.gap
     local bottom = Screen:getHeight() - Screen:scaleBySize((topbar.BOTTOM_LINE_UP or 6) + 4) - m.side
-    local count = math.min(15, math.floor((bottom - (top_limit or 0) - 2 * pad + m.gap) / step))
+    -- with the banner, room is left under it for the cards
+    local cards = temporary and self:getReadingCardsInfo()
+    local room = bottom - (top_limit or 0) - (cards and self:getReadingCardsMinHeight() or 0)
+    local count = math.min(15, math.floor((room - 2 * pad + m.gap) / step))
     if count < 1 then return false end
 
     local days, width = {}, m.side
@@ -2503,8 +2596,11 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
         -- UIManager:show() would switch the double tap off (see showSessionOverlay)
         disable_double_tap = self:isDoubleTapDisabled(),
     }
+    local cards_area = cards and Geom:new{ x = 0, y = top_limit or 0, w = Screen:getWidth(),
+        h = area.y - (top_limit or 0) }
     function panel:paintTo(bb)
         local line = math.max(1, m.t)
+        if cards_area then plugin:paintReadingCards(bb, cards_area, cards) end
         if self.show_graph then
             if self.by_hour then
                 plugin:paintYearHours(bb, graph_area, year_data, line)
@@ -2537,7 +2633,7 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
                 }
                 -- as tall and wide as the box (the edges of the cells are rounded, so it fills it at any screen size)
                 local size = m.side
-                local x0 = area.x + math.floor((area.w - size) / 2)
+                local x0 = area.x + pad + math.floor((width - size) / 2)
                 local y0 = center_y - math.floor(size / 2)
                 local function edge(i) return math.floor(i * size / 11 + 0.5) end
                 for row, bits in ipairs(robot) do
@@ -2549,7 +2645,12 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
                     end
                 end
             else
-                topbar:paintNumberBadge(screen_bb, area.x + pad, center_y, m, topbar:getBadgeText(m, day.text), day.solid, false)
+                -- all the boxes as wide as the widest, so that two and three figures line up
+                local ink = topbar:getBadgeText(m, day.text)
+                local _w, h = topbar:getNumberBadgeSize(m, ink)
+                topbar:paintBadgeShape(screen_bb, area.x + pad, center_y - math.floor(h / 2), width, h, 0, m.t, nil,
+                    ink, day.solid)
+                ink.buf:free()
             end
         end
     end
@@ -2604,6 +2705,9 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
         if self.show_graph then
             closed = Geom:new{ x = 0, y = area.y, w = Screen:getWidth(), h = area.h }
         end
+        if cards_area then
+            closed = Geom:new{ x = 0, y = cards_area.y, w = Screen:getWidth(), h = bottom - cards_area.y }
+        end
         UIManager:setDirty(nil, "ui", closed)
     end
     local shown = area
@@ -2620,6 +2724,9 @@ function PageTextInfo:showReadingDaysPanel(temporary, top_limit)
         function panel:onTapClose() return false end
         function panel:onSwipeClose() return false end
         self.session_banner_days_panel = panel
+        if cards_area then
+            shown = Geom:new{ x = 0, y = cards_area.y, w = Screen:getWidth(), h = bottom - cards_area.y }
+        end
     end
     UIManager:show(panel, "ui", shown)
     return true
