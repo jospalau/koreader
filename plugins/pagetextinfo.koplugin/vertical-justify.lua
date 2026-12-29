@@ -297,41 +297,14 @@ local function moveRowsOnImagePaper(
     end
 end
 
-local function justify(doc, page_buffer, screen_x, screen_y)
-    if not G_reader_settings:isTrue("vertical_justify") then return end
-    if doc._view_mode ~= doc.PAGE_VIEW_MODE
-        or doc:getVisiblePageCount() > 1 then
-        return
-    end
-
-    local w, h = page_buffer:getWidth(), page_buffer:getHeight()
-    if w <= 0 or h <= 0 then return end
-
+-- Where to cut the page and how much to move each block (nil: leave the page as it is).
+local function findSegments(doc, data, stride, row_len, w, h, bpp, bg, screen_x, screen_y)
     local lines = getLines(doc, w, h)
     if not lines or #lines < 2 then return end
 
     local margins = doc._document:getPageMargins()
     local bottom_margin = margins and tonumber(margins.bottom) or 0
     local target = math.max(0, math.min(h, h - bottom_margin))
-
-    local bpp = math.floor(page_buffer:getBpp() / 8)
-    if bpp ~= 1 and bpp ~= 4 then return end
-
-    local stride = tonumber(page_buffer.stride)
-    local row_len = w * bpp
-    if not stride or stride < row_len then return end
-
-    local data = ffi.cast("uint8_t*", page_buffer.data)
-    local bg = getBackground(doc, page_buffer, bpp)
-    if bg == false then return end
-
-    screen_x = math.floor(tonumber(screen_x) or 0)
-    screen_y = math.floor(tonumber(screen_y) or 0)
-
-    if bg and (screen_x < 0 or screen_y < 0
-        or screen_x + w > bg.width or screen_y + h > bg.height) then
-        return
-    end
 
     local function isBlank(y)
         local row = data + y * stride
@@ -443,6 +416,52 @@ local function justify(doc, page_buffer, screen_x, screen_y)
         }
     end
 
+    return segments
+end
+
+local function justify(doc, page_buffer, screen_x, screen_y)
+    if not G_reader_settings:isTrue("vertical_justify") then return end
+    if doc._view_mode ~= doc.PAGE_VIEW_MODE
+        or doc:getVisiblePageCount() > 1 then
+        return
+    end
+
+    local w, h = page_buffer:getWidth(), page_buffer:getHeight()
+    if w <= 0 or h <= 0 then return end
+
+    local bpp = math.floor(page_buffer:getBpp() / 8)
+    if bpp ~= 1 and bpp ~= 4 then return end
+
+    local stride = tonumber(page_buffer.stride)
+    local row_len = w * bpp
+    if not stride or stride < row_len then return end
+
+    local data = ffi.cast("uint8_t*", page_buffer.data)
+    local bg = getBackground(doc, page_buffer, bpp)
+    if bg == false then return end
+
+    screen_x = math.floor(tonumber(screen_x) or 0)
+    screen_y = math.floor(tonumber(screen_y) or 0)
+
+    if bg and (screen_x < 0 or screen_y < 0
+        or screen_x + w > bg.width or screen_y + h > bg.height) then
+        return
+    end
+
+    -- While text is being selected, crengine paints it into the page and fills gaps between
+    -- lines: the cuts must be the ones of the clean page or the text moves under the finger.
+    local key = table.concat({
+        tostring(doc:getCurrentPage()), tostring(doc:getCurrentPos()), tostring(doc:getDocumentRenderingHash()),
+        w, h, tostring(doc._paperbg_bg_path),
+    }, "|")
+    doc._vj_cache = doc._vj_cache or {}
+    local segments = doc._vj_cache[key]
+    if segments == nil then
+        segments = findSegments(doc, data, stride, row_len, w, h, bpp, bg, screen_x, screen_y) or false
+        doc._vj_cache[key] = segments
+    end
+    if not segments then return end
+
     if bg then
         moveRowsOnImagePaper(
             data,
@@ -551,6 +570,11 @@ if not CreDocument._vertical_justify_hooked then
 
                     if ok then
                         self._vj_segments = segments
+                        for k in pairs(self._tag_call_cache or {}) do
+                            if k:find("^getScreen") or k:find("^getPageLinks") then
+                                self._tag_call_cache[k] = nil
+                            end
+                        end
                     elseif not warned then
                         warned = true
                         logger.warn("vertical-justify:", segments)
