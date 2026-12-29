@@ -452,9 +452,13 @@ local function justify(doc, page_buffer, screen_x, screen_y)
     -- lines: the cuts must be the ones of the clean page or the text moves under the finger.
     local key = table.concat({
         tostring(doc:getCurrentPage()), tostring(doc:getCurrentPos()), tostring(doc:getDocumentRenderingHash()),
+        tostring(doc.getPartialRerenderingsCount and doc:getPartialRerenderingsCount()),
         w, h, tostring(doc._paperbg_bg_path),
     }, "|")
-    doc._vj_cache = doc._vj_cache or {}
+    -- KOReader empties its cre cache on anything that changes the layout (font size, margins...)
+    if not doc._vj_cache or doc._vj_cache_owner ~= doc._global_call_cache then
+        doc._vj_cache, doc._vj_cache_owner = {}, doc._global_call_cache
+    end
     local segments = doc._vj_cache[key]
     if segments == nil then
         segments = findSegments(doc, data, stride, row_len, w, h, bpp, bg, screen_x, screen_y) or false

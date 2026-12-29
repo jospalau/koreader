@@ -2877,6 +2877,8 @@ function PageTextInfo:toggleVerticalJustify()
     G_reader_settings:flipNilOrFalse("vertical_justify")
     local doc = self.ui.document
     if doc.buffer then doc.buffer:free() doc.buffer = nil end
+    doc:resetCallCache()
+    self.view:resetHighlightBoxesCache()
     local page_bg = self.ui.bookends and self.ui.bookends.page_background
     if page_bg then page_bg:dropComposed() end
     UIManager:setDirty(self.view.dialog, "ui")
