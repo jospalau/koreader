@@ -687,7 +687,7 @@ function PageTextInfo:getMemoryZoneMenuItem()
         }
     end
     return {
-        text = _("Tap above the double tap zone"),
+        text = _("Tap above the bottom right corner"),
         sub_item_table = {
             choice(_("Review words and quotes"), "review"),
             choice(_("Memory monitor on / off"), "memory"),
@@ -809,11 +809,11 @@ function PageTextInfo:initGesListener()
             handler = function(ges) return self:onBottomTap("right", ges) end,
         },
         {
-            -- Tap just above the bottom right corner, same size: double tap detection on / off (see onAboveBottomRightTap)
+            -- Tap above the review panel zone, same size: double tap detection on / off (see onAboveBottomRightTap)
             id = "pagetextinfo_tap_above_bottom_right",
             ges = "tap",
             screen_zone = {
-                ratio_x = 1 - PageTextInfo.bottom_tap_zone.ratio_w, ratio_y = 1 - 2 * PageTextInfo.bottom_tap_zone.ratio_h,
+                ratio_x = 1 - PageTextInfo.bottom_tap_zone.ratio_w, ratio_y = 1 - 3 * PageTextInfo.bottom_tap_zone.ratio_h,
                 ratio_w = PageTextInfo.bottom_tap_zone.ratio_w, ratio_h = PageTextInfo.bottom_tap_zone.ratio_h,
             },
             overrides = {
@@ -827,30 +827,49 @@ function PageTextInfo:initGesListener()
             handler = function() return self:onAboveBottomRightTap() end,
         },
         {
-            -- Tap above the double tap on / off zone, same size: review panel (reading_review.lua) or memory readout,
+            -- Tap just above the bottom right corner, same size: review panel (reading_review.lua) or memory readout,
             -- chosen in the menu (Page text info > Tap above the double tap zone)
             id = "pagetextinfo_tap_memory",
             ges = "tap",
             screen_zone = {
-                ratio_x = 1 - PageTextInfo.bottom_tap_zone.ratio_w, ratio_y = 1 - 3 * PageTextInfo.bottom_tap_zone.ratio_h,
+                ratio_x = 1 - PageTextInfo.bottom_tap_zone.ratio_w, ratio_y = 1 - 2 * PageTextInfo.bottom_tap_zone.ratio_h,
                 ratio_w = PageTextInfo.bottom_tap_zone.ratio_w, ratio_h = PageTextInfo.bottom_tap_zone.ratio_h,
             },
             overrides = {
                 "pagetextinfo_tap",
                 "tap_backward",
                 "tap_forward",
+                "tap_right_bottom_corner",
                 "readerfooter_tap",
                 "readerconfigmenu_tap",
             },
             handler = function() return self:onMemoryZoneTap() end,
         },
         {
-            -- Tap just above the bottom left corner, same size (mirror of the one on the right): double tap detection
-            -- on / off (see onAboveBottomLeftTap)
-            id = "pagetextinfo_tap_above_bottom_left",
+            -- Tap just above the bottom left corner, same size: what was read and highlighted on this day in past
+            -- years (reading_review.lua)
+            id = "pagetextinfo_tap_on_this_day",
             ges = "tap",
             screen_zone = {
                 ratio_x = 0, ratio_y = 1 - 2 * PageTextInfo.bottom_tap_zone.ratio_h,
+                ratio_w = PageTextInfo.bottom_tap_zone.ratio_w, ratio_h = PageTextInfo.bottom_tap_zone.ratio_h,
+            },
+            overrides = {
+                "pagetextinfo_tap",
+                "tap_backward",
+                "tap_forward",
+                "tap_left_bottom_corner",
+                "readerfooter_tap",
+                "readerconfigmenu_tap",
+            },
+            handler = function() return self:onOnThisDayTap() end,
+        },
+        {
+            -- Tap above the "on this day" zone, same size: next page, inverted page turn (see onAboveBottomLeftTap)
+            id = "pagetextinfo_tap_above_bottom_left",
+            ges = "tap",
+            screen_zone = {
+                ratio_x = 0, ratio_y = 1 - 3 * PageTextInfo.bottom_tap_zone.ratio_h,
                 ratio_w = PageTextInfo.bottom_tap_zone.ratio_w, ratio_h = PageTextInfo.bottom_tap_zone.ratio_h,
             },
             overrides = {
@@ -2915,14 +2934,19 @@ function PageTextInfo:toggleDoubleTapDetection()
     return true
 end
 
--- Tap just above the bottom right corner: double tap detection on / off (what two fingers down used to do; two fingers
+-- Tap two zones above the bottom right corner: double tap detection on / off (what two fingers down used to do; two fingers
 -- down now goes through to the gesture of KOReader, see onTwoFingerSwipe)
 function PageTextInfo:onAboveBottomRightTap()
     if not self.initialized then return false end
     return self:toggleDoubleTapDetection()
 end
 
--- Tap just above the bottom left corner: next page (inverted page turn)
+function PageTextInfo:onOnThisDayTap()
+    if not self.initialized then return false end
+    return require("reading_review").showOnThisDay(self)
+end
+
+-- Tap two zones above the bottom left corner: next page (inverted page turn)
 function PageTextInfo:onAboveBottomLeftTap()
     if not self.initialized then return false end
     self.ui:handleEvent(Event:new("GotoViewRel", 1))
