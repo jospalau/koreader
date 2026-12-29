@@ -246,12 +246,18 @@ end
 
 function ReaderView:paintTo(bb, x, y)
     local start = time.now()
-    local prep = self._turn_start and time.to_ms(time.since(self._turn_start)) or 0
+    local function ms_since(t0) return string.format("%.1f", time.to_us(time.since(t0)) / 1000) end
+    -- prep, split: what ReaderView:onPageUpdate() does, and the rest until the painting starts
+    local view_ms, wait_ms
+    if self._turn_start and self._pos_done then
+        view_ms = string.format("%.1f", time.to_us(self._pos_done - self._turn_start) / 1000)
+        wait_ms = ms_since(self._pos_done)
+    end
     local marks = {}
     local t = time.now()
     local profiling = G_reader_settings:isTrue("show_page_turn_time")
     local function mark(name)
-        marks[#marks + 1] = name .. "=" .. time.to_ms(time.since(t))
+        marks[#marks + 1] = name .. "=" .. ms_since(t)
         t = time.now()
     end
     -- local start = os.clock()
@@ -325,13 +331,9 @@ function ReaderView:paintTo(bb, x, y)
     for name, m in pairs(self.view_modules) do
         local tm = time.now()
         m:paintTo(bb, x, y)
-        local mod_ms = time.to_ms(time.since(tm))
-        if name == "bookends" then
-            marks[#marks + 1] = "bookends=" .. mod_ms
-        end
-         -- print("view_module", name, mod_ms, "ms")
+        marks[#marks + 1] = name .. "*=" .. ms_since(tm) -- "*": a view module
     end
-    mark("modules")
+    t = time.now() -- the modules are already listed one by one
     if util.getFileNameSuffix(self.document.file) == "epub" then
         if self.topbar.settings:isTrue("show_top_bar") and not (self.ui.bookends and self.ui.bookends.enabled) then
             self.topbar:paintTo(bb, x, y)
@@ -344,6 +346,7 @@ function ReaderView:paintTo(bb, x, y)
     -- paint dogear
     if self.dogear_visible then
         self.dogear:paintTo(bb, x, y)
+        mark("dogear")
     end
 
     -- We paint this plugin (registered as module in its onReaderReady() event handler) the last to be on top of everything
@@ -421,10 +424,12 @@ function ReaderView:paintTo(bb, x, y)
 
     -- paint top left corner indicator
     self.flipping:paintTo(bb, x, y)
+    mark("flipping")
     -- paint view modules
 
     -- stop activity indicator
     self.ui:handleEvent(Event:new("StopActivityIndicator"))
+    mark("indicator")
 
     -- Most pages should not require dithering, but the dithering flag is also used to engage Kaleido waveform modes,
     -- so we'll set the flag to true if any of our drawn highlights were in color.
@@ -464,7 +469,10 @@ function ReaderView:paintTo(bb, x, y)
     -- print("Paso: ", elapsed, "segundos")
     self.state.drawn = true
     if self._turn_start then
-        table.insert(marks, 1, "prep=" .. prep)
+        if view_ms then
+            table.insert(marks, 1, "view=" .. view_ms)
+            table.insert(marks, 2, "wait=" .. wait_ms)
+        end
         local ms = time.to_ms(time.since(self._turn_start))
         --print("page update -> painted ms:", ms, "| paintTo:", time.to_ms(time.since(start)), "|", table.concat(marks, " "))
         self._turn_start = nil
@@ -590,8 +598,30 @@ function ReaderView:collectGarbageNow()
     end
 end
 
+-- What the figures of the page turn box mean (tap on the box)
+local TIMING_HELP = [[
+Page turn: from ReaderView getting the page change until it has finished painting.
+paintTo: painting only, in memory. The e-ink screen refresh is not included.
+
+view: ReaderView's onPageUpdate(). It runs first, as ReaderView is the first module ReaderUI registers.
+wait: from there until painting starts. It is not idle: the other modules (bookmarks, table of contents, footer, statistics, plugins...) run their onPageUpdate() one by one, and only then UIManager paints, once.
+
+content: the page, drawn by CRE.
+highlights: saved highlights.
+footer: the status bar.
+name*: a view module (a plugin painting on the page). pagetextinfo shows twice: as a module and by its direct call.
+topbar: the top bar.
+dogear: the folded corner.
+flipping: the top corner indicator.
+indicator: the event that stops the activity indicator.
+dither: deciding whether the refresh is dithered (images or color).
+
+Lua: Lua memory. RSS: memory of the whole KOReader. free: free memory. In brackets, the change since the previous page.
+
+GC: frees memory. ×: closes the box.]]
+
 -- Tap on the "×" closes the page turn time box, tap on "GC" collects garbage. A tap anywhere else in the
--- box is swallowed (it does not turn the page). Anything outside the box goes on as usual.
+-- box shows what the figures mean (it does not turn the page). Anything outside the box goes on as usual.
 function ReaderView:onGesture(ges)
     if not self._timing_box or not ges or ges.ges ~= "tap" then return false end
     local pos = ges.pos
@@ -600,6 +630,12 @@ function ReaderView:onGesture(ges)
         self:closeTimingBox()
     elseif posInRect(pos, self._timing_gc) then
         self:collectGarbageNow()
+    else
+        UIManager:show(InfoMessage:new{
+            text = TIMING_HELP,
+            face = Font:getFace("infofont", 14),
+            show_icon = false,
+        })
     end
     return true
 end
