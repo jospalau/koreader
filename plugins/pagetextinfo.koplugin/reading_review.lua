@@ -221,48 +221,60 @@ function Review.show(plugin)
     return true
 end
 
--- "On this day": what was read and highlighted on today's date in past years
-local on_this_day_cache -- going through every sidecar takes a moment, once a day is enough
+-- "On this day": what was read and highlighted on today's date in past years. With a tap on it: a week, a month and
+-- a year ago, and this year against the previous one.
+local highlights_cache -- going through every sidecar takes a moment, once a day is enough
 
-local function getReadOnThisDay(day, this_year, years)
+local DATE_SQL = "strftime('%Y-%m-%d', p.start_time, 'unixepoch', 'localtime')"
+
+-- Calls fn(conn) on the statistics database
+local function withStats(fn)
     local path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
     if lfs.attributes(path, "mode") ~= "file" then return end
     local ok, conn = pcall(SQ3.open, path, "ro")
     if not ok or not conn then return end
-    local done, err = pcall(function()
-        local stmt = conn:prepare([[
-            SELECT strftime('%Y', p.start_time, 'unixepoch', 'localtime'), b.title, sum(p.duration)
-            FROM page_stat_data p JOIN book b ON b.id = p.id_book
-            WHERE strftime('%m-%d', p.start_time, 'unixepoch', 'localtime') = ?
-                AND strftime('%Y', p.start_time, 'unixepoch', 'localtime') < ?
-            GROUP BY 1, b.id HAVING sum(p.duration) >= 60 ORDER BY 1 DESC, 3 DESC;]])
-        stmt:bind(day, this_year)
-        local row = stmt:step()
-        while row do
-            local year = row[1]
-            years[year] = years[year] or { books = {}, highlights = {} }
-            table.insert(years[year].books, { title = row[2], minutes = math.floor(tonumber(row[3]) / 60) })
-            row = stmt:step()
-        end
-        stmt:close()
-    end)
+    local done, err = pcall(fn, conn)
     if not done then logger.warn("Review: statistics:", err) end
     conn:close()
 end
 
-local function getHighlightsOnThisDay(ui, day, this_year, years)
+-- Books read at least a minute on the dates matching where: { [date] = { {title, minutes}, ... } }
+local function getBooksRead(where, ...)
+    local dates = {}
+    local args = { ... }
+    withStats(function(conn)
+        local stmt = conn:prepare("SELECT " .. DATE_SQL .. ", b.title, sum(p.duration) "
+            .. "FROM page_stat_data p JOIN book b ON b.id = p.id_book WHERE " .. where
+            .. " GROUP BY 1, b.id HAVING sum(p.duration) >= 60 ORDER BY 1 DESC, 3 DESC;")
+        stmt:bind(unpack(args))
+        local row = stmt:step()
+        while row do
+            local date = row[1]
+            dates[date] = dates[date] or {}
+            table.insert(dates[date], { title = row[2], minutes = math.floor(tonumber(row[3]) / 60) })
+            row = stmt:step()
+        end
+        stmt:close()
+    end)
+    return dates
+end
+
+-- Every highlight of the open book and of the history, with its date
+local function getAllHighlights(ui)
+    local today = os.date("%Y-%m-%d")
+    local current = ui.document and ui.document.file
+    if highlights_cache and highlights_cache.today == today and highlights_cache.file == current then
+        return highlights_cache.list
+    end
+    local list = {}
     local function add(annotations, title)
         for _, a in ipairs(highlights(annotations)) do
-            local date = a.datetime
-            if date and date:sub(6, 10) == day and date:sub(1, 4) < this_year then
-                local year = date:sub(1, 4)
-                years[year] = years[year] or { books = {}, highlights = {} }
-                table.insert(years[year].highlights, { text = a.text, title = title })
+            if a.datetime then
+                table.insert(list, { date = a.datetime:sub(1, 10), text = a.text, title = title })
             end
         end
     end
     -- the open book: its highlights in memory are newer than its sidecar
-    local current = ui.document and ui.document.file
     add(ui.annotation and ui.annotation.annotations, ui.doc_props and ui.doc_props.display_title)
     for _, item in ipairs(require("readhistory").hist) do
         if item.file ~= current and DocSettings:hasSidecarFile(item.file) then
@@ -271,24 +283,108 @@ local function getHighlightsOnThisDay(ui, day, this_year, years)
             add(settings:readSetting("annotations"), props.title or item.file:match("([^/]+)%.%w+$"))
         end
     end
+    highlights_cache = { today = today, file = current, list = list }
+    return list
 end
 
-local function getOnThisDay(ui)
-    local today = os.date("%Y-%m-%d")
-    local file = ui.document and ui.document.file
-    if on_this_day_cache and on_this_day_cache.today == today and on_this_day_cache.file == file then
-        return on_this_day_cache.years
+-- One box of the panels: a header, up to two books with their minutes and one of the highlights
+local function dayItem(header, books, found, width, max_chars)
+    local widgets = { textBox(header, "cfont", 20, width, true) }
+    for j = 1, math.min(2, #books) do
+        table.insert(widgets, textBox(books[j].title .. "  ·  " .. books[j].minutes .. " min", "cfont", 17, width))
     end
-    local this_year, day = today:sub(1, 4), today:sub(6)
-    local years = {}
-    getReadOnThisDay(day, this_year, years)
-    getHighlightsOnThisDay(ui, day, this_year, years)
-    on_this_day_cache = { today = today, file = file, years = years }
-    return years
+    if #found > 0 then
+        local h = found[math.random(#found)]
+        local text = h.text:gsub("%s+", " ")
+        local chars = require("util").splitToChars(text)
+        if #chars > max_chars then text = table.concat(chars, "", 1, max_chars) .. "…" end
+        -- the book is only named if it is not already above
+        local listed = false
+        for j = 1, math.min(2, #books) do
+            if books[j].title == h.title then listed = true end
+        end
+        table.insert(widgets, textBox("«" .. text .. "»" .. ((not listed and h.title) and ("  — " .. h.title) or ""),
+            "noto/NotoSerif-Italic.ttf", 17, width))
+    end
+    if #widgets == 1 then
+        table.insert(widgets, textBox("Nothing that day.", "cfont", 17, width))
+    end
+    return { widgets = widgets, box = true }
+end
+
+-- Today's date some months or days back; 31 March a month back is the last day of February
+local function dateBack(months, days)
+    local now = os.date("*t")
+    local last = os.date("*t", os.time{ year = now.year, month = now.month - months + 1, day = 0, hour = 12 }).day
+    return os.date("%Y-%m-%d", os.time{ year = now.year, month = now.month - months,
+        day = math.min(now.day, last) - days, hour = 12 })
+end
+
+-- Time read from 1 January up to today's date, this year and the previous one
+local function yearItem(width)
+    local year = tonumber(os.date("%Y"))
+    local seconds = {}
+    withStats(function(conn)
+        local stmt = conn:prepare("SELECT sum(p.duration) FROM page_stat_data p WHERE "
+            .. DATE_SQL .. " BETWEEN ? AND ?;")
+        for _, y in ipairs{ year, year - 1 } do
+            stmt:reset():bind(y .. "-01-01", y .. os.date("-%m-%d"))
+            local row = stmt:step()
+            seconds[y] = row and tonumber(row[1]) or 0
+        end
+        stmt:close()
+    end)
+    local function hm(s) return string.format("%d h %02d min", math.floor(s / 3600), math.floor(s % 3600 / 60)) end
+    local now, before = seconds[year] or 0, seconds[year - 1] or 0
+    local balance = "No data for " .. (year - 1) .. " up to this date."
+    if before > 0 then
+        balance = hm(math.abs(now - before)) .. (now >= before and " ahead" or " behind")
+    end
+    return { box = true, widgets = {
+        textBox("Your year up to today", "cfont", 20, width, true),
+        textBox(year .. ": " .. hm(now) .. "    " .. (year - 1) .. ": " .. hm(before), "cfont", 17, width),
+        textBox(balance, "cfont", 17, width, true),
+    } }
+end
+
+function Review.showLookingBack(plugin)
+    local periods = {
+        { "A week ago", dateBack(0, 7) },
+        { "A month ago", dateBack(1, 0) },
+        { "A year ago", dateBack(12, 0) },
+    }
+    local books = getBooksRead(DATE_SQL .. " IN (?, ?, ?)", periods[1][2], periods[2][2], periods[3][2])
+    local all = getAllHighlights(plugin.ui)
+    local width = textWidth()
+    local items = {}
+    for _, period in ipairs(periods) do
+        local label, date = period[1], period[2]
+        local found = {}
+        for _, h in ipairs(all) do
+            if h.date == date then table.insert(found, h) end
+        end
+        table.insert(items, dayItem(label .. "  ·  " .. date, books[date] or {}, found, width, 100))
+    end
+    table.insert(items, yearItem(width))
+    showPanel(plugin, "LOOKING BACK", items)
 end
 
 function Review.showOnThisDay(plugin)
-    local years = getOnThisDay(plugin.ui)
+    local today = os.date("%Y-%m-%d")
+    local this_year, day = today:sub(1, 4), today:sub(6)
+    local years = {}
+    local function yearData(year)
+        years[year] = years[year] or { books = {}, highlights = {} }
+        return years[year]
+    end
+    local read = getBooksRead("strftime('%m-%d', p.start_time, 'unixepoch', 'localtime') = ? AND "
+        .. DATE_SQL .. " < ?", day, this_year)
+    for date, books in pairs(read) do yearData(date:sub(1, 4)).books = books end
+    for _, h in ipairs(getAllHighlights(plugin.ui)) do
+        if h.date:sub(6) == day and h.date:sub(1, 4) < this_year then
+            table.insert(yearData(h.date:sub(1, 4)).highlights, h)
+        end
+    end
     local sorted = {}
     for year in pairs(years) do table.insert(sorted, year) end
     table.sort(sorted, function(a, b) return a > b end)
@@ -296,32 +392,16 @@ function Review.showOnThisDay(plugin)
     local items = {}
     for i = 1, math.min(3, #sorted) do
         local year = sorted[i]
-        local data = years[year]
-        local ago = tonumber(os.date("%Y")) - tonumber(year)
-        local widgets = { textBox(year .. "  ·  " .. ago .. (ago == 1 and " year ago" or " years ago"), "cfont", 20, width, true) }
-        for j = 1, math.min(2, #data.books) do
-            local book = data.books[j]
-            table.insert(widgets, textBox(book.title .. "  ·  " .. book.minutes .. " min", "cfont", 17, width))
-        end
-        if #data.highlights > 0 then
-            local h = data.highlights[math.random(#data.highlights)]
-            local text = h.text:gsub("%s+", " ")
-            local chars = require("util").splitToChars(text)
-            if #chars > 160 then text = table.concat(chars, "", 1, 160) .. "…" end
-            -- the book is only named if it is not already above
-            local listed = false
-            for j = 1, math.min(2, #data.books) do
-                if data.books[j].title == h.title then listed = true end
-            end
-            table.insert(widgets, textBox("«" .. text .. "»" .. ((not listed and h.title) and ("  — " .. h.title) or ""),
-                "noto/NotoSerif-Italic.ttf", 17, width))
-        end
-        table.insert(items, { widgets = widgets, box = true })
+        local ago = tonumber(this_year) - tonumber(year)
+        table.insert(items, dayItem(year .. "  ·  " .. ago .. (ago == 1 and " year ago" or " years ago"),
+            years[year].books, years[year].highlights, width, 160))
     end
     if #items == 0 then
-        items[1] = { widgets = { textBox("Nothing on this day in past years.", "cfont", 18, width, false, true) } }
+        items[1] = { widgets = { textBox("Nothing on this day in past years. Tap to look back.", "cfont", 18, width, false, true) } }
     end
-    showPanel(plugin, "ON THIS DAY", items)
+    showPanel(plugin, "ON THIS DAY", items, function()
+        Review.showLookingBack(plugin)
+    end)
     return true
 end
 
