@@ -576,6 +576,90 @@ end
 -- Size of the bottom left / bottom right tap zones (ratio of the screen width / height)
 PageTextInfo.bottom_tap_zone = { ratio_w = 0.2, ratio_h = 0.08 }
 
+-- Memory monitor on / off: a shell loop that writes KOReader and free memory on top of the screen with fbink.
+-- Its pid is kept in a file, so it is found again after a document reload. It ends by itself if KOReader exits.
+local MEMORY_PID_FILE = "/tmp/koreader_memory_monitor.pid"
+
+-- Without fbink KOReader paints the message itself (only over the reader)
+PageTextInfo.show_memory = false
+
+function PageTextInfo:paintMemory(bb)
+    local function readMB(path, key)
+        local f = io.open(path, "r")
+        if not f then return "?" end
+        local kb = f:read("*a"):match(key .. ":%s*(%d+)")
+        f:close()
+        return kb and math.floor(tonumber(kb) / 1024) or "?"
+    end
+    local box = require("ui/widget/container/framecontainer"):new{
+        background = require("ffi/blitbuffer").COLOR_WHITE,
+        bordersize = Screen:scaleBySize(1),
+        padding = Screen:scaleBySize(4),
+        require("ui/widget/textwidget"):new{
+            text = string.format("KOReader %s MB | libre %s MB",
+                readMB("/proc/self/status", "VmRSS"), readMB("/proc/meminfo", "MemAvailable")),
+            face = require("ui/font"):getFace("cfont", 16),
+        },
+    }
+    local size = box:getSize()
+    local x, y = math.floor((Screen:getWidth() - size.w) / 2), 0
+    box:paintTo(bb, x, y)
+    box:free()
+    return x, y, size.w, size.h
+end
+
+-- Painted straight on the screen every 3 s: the page is not drawn again and no widget is added
+function PageTextInfo:startMemoryTick()
+    if self._memory_tick then UIManager:unschedule(self._memory_tick) end
+    self._memory_tick = function()
+        if not (PageTextInfo.show_memory and self.ui.document) then return end
+        local top = UIManager:getTopmostVisibleWidget()
+        if top and top.name == "ReaderUI" then
+            Screen:refreshUI(self:paintMemory(Screen.bb))
+        end
+        UIManager:scheduleIn(3, self._memory_tick)
+    end
+    self._memory_tick()
+end
+
+-- Same big fading text as "Double tap on / off"
+local function notifyMonitor(plugin, on)
+    plugin:showSessionOverlay({ on and "Monitoring on" or "Monitoring off" })
+end
+
+function PageTextInfo:onToggleMemoryReadout()
+    local fbink = io.open("./fbink", "r")
+    if fbink then
+        fbink:close()
+    else
+        PageTextInfo.show_memory = not PageTextInfo.show_memory
+        if PageTextInfo.show_memory then
+            self:startMemoryTick()
+        else
+            if self._memory_tick then UIManager:unschedule(self._memory_tick) end
+            UIManager:setDirty(self.view.dialog, "ui")
+        end
+        notifyMonitor(self, PageTextInfo.show_memory)
+        return true
+    end
+    local f = io.open(MEMORY_PID_FILE, "r")
+    local pid = f and tonumber(f:read("*l"))
+    if f then f:close() end
+    if pid and os.execute("kill " .. pid .. " 2>/dev/null") == 0 then
+        os.remove(MEMORY_PID_FILE)
+        UIManager:setDirty(self.view.dialog, "full")
+        notifyMonitor(self, false)
+        return true
+    end
+    require("ffi/posix_h")
+    local koreader_pid = tonumber(require("ffi").C.getpid())
+    local loop = [[(while kill -0 KOPID 2>/dev/null; do ./fbink -q -y 1 " KOReader $(awk '/VmRSS/{print int($2/1024)}' /proc/KOPID/status) MB | libre $(awk '/MemAvail/{print int($2/1024)}' /proc/meminfo) MB "; sleep 3; done) >/dev/null 2>&1 & echo $! > PIDFILE]]
+    loop = loop:gsub("KOPID", tostring(koreader_pid)):gsub("PIDFILE", MEMORY_PID_FILE)
+    os.execute(loop)
+    notifyMonitor(self, true)
+    return true
+end
+
 function PageTextInfo:initGesListener()
     if not Device:isTouchDevice() then return end
     self.ui:registerTouchZones({
@@ -706,6 +790,23 @@ function PageTextInfo:initGesListener()
                 "readerconfigmenu_tap",
             },
             handler = function() return self:onAboveBottomRightTap() end,
+        },
+        {
+            -- Tap above the double tap on / off zone, same size: memory readout on / off
+            id = "pagetextinfo_tap_memory",
+            ges = "tap",
+            screen_zone = {
+                ratio_x = 1 - PageTextInfo.bottom_tap_zone.ratio_w, ratio_y = 1 - 3 * PageTextInfo.bottom_tap_zone.ratio_h,
+                ratio_w = PageTextInfo.bottom_tap_zone.ratio_w, ratio_h = PageTextInfo.bottom_tap_zone.ratio_h,
+            },
+            overrides = {
+                "pagetextinfo_tap",
+                "tap_backward",
+                "tap_forward",
+                "readerfooter_tap",
+                "readerconfigmenu_tap",
+            },
+            handler = function() return self:onToggleMemoryReadout() end,
         },
         {
             -- Tap just above the bottom left corner, same size (mirror of the one on the right): double tap detection
@@ -4620,6 +4721,10 @@ function PageTextInfo:onReaderReady()
     end
     -- The bottom center tap is ours, also when bookends' own zone would be reached first
     self:takeOverBookendsFooterTap()
+    self.ui.view:registerViewModule("memory_readout", { paintTo = function(_, bb)
+        if PageTextInfo.show_memory then self:paintMemory(bb) end
+    end })
+    if PageTextInfo.show_memory then self:startMemoryTick() end
     local rolling = self.ui.rolling
     if rolling then
         local orig = rolling.onUpdatePos
