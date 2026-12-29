@@ -2850,7 +2850,7 @@ end
 
 -- Taps in the bottom corners. Left: session map (session_book_map.lua), first view: Reading History Popup Table Plus.
 -- Right: split in two like the left one: right half (next to the corner) opens the top reading sessions, left half
--- turns the lights on / off (toggleFrontlight).
+-- turns the vertical justification on / off (toggleVerticalJustify).
 function PageTextInfo:onBottomTap(side, ges)
     if not self.initialized then return false end
     if side == "left" then
@@ -2861,15 +2861,35 @@ function PageTextInfo:onBottomTap(side, ges)
         return true
     end
     -- side == "right": the corner is split in two: right half (next to the corner) the top reading sessions, left half
-    -- the lights on / off
+    -- the vertical justification on / off
     local half_x = Screen:getWidth() * (1 - PageTextInfo.bottom_tap_zone.ratio_w / 2)
     if ges and ges.pos and ges.pos.x < half_x then
-        return self:toggleFrontlight()
+        -- return self:toggleFrontlight()
+        return self:toggleVerticalJustify()
     end
     UIManager:broadcastEvent(Event:new("ShowLongestSessions"))
     return true
 end
 
+
+-- Vertical justification, done by crengine itself (it needs the patched libkoreader-cre)
+function PageTextInfo:applyVerticalJustify()
+    local doc = self.ui.document
+    if not (self.ui.rolling and doc) then return end
+    doc._document:setIntProperty("crengine.page.vertical.justify", G_reader_settings:isTrue("vertical_justify") and 1 or 0)
+    if doc.buffer then doc.buffer:free() doc.buffer = nil end
+    doc:resetCallCache()
+    self.view:resetHighlightBoxesCache()
+    UIManager:setDirty(self.view.dialog, "ui")
+end
+
+function PageTextInfo:toggleVerticalJustify()
+    if not self.ui.rolling then return true end
+    G_reader_settings:flipNilOrFalse("vertical_justify")
+    self:applyVerticalJustify()
+    self:showSessionOverlay({ G_reader_settings:isTrue("vertical_justify") and _("Justify on") or _("Justify off") })
+    return true
+end
 
 -- Toggles the double tap detection (from vocabulary mode: double tap ON, vocabulary off). Tap above the bottom right or left corner.
 function PageTextInfo:toggleDoubleTapDetection()
@@ -4704,6 +4724,7 @@ function PageTextInfo:readSettingsFile()
 end
 
 function PageTextInfo:onReaderReady()
+    if G_reader_settings:isTrue("vertical_justify") then self:applyVerticalJustify() end
     -- frame of the genre cover card (east swipe, sleep screen) ready now, while the book opens: from the cache in the
     -- data dir (a few ms) or, the very first time of this picture and screen size, prepared here and saved
     pcall(self.getGenreFrameWidget, self, Screen:getWidth(), Screen:getHeight(), true)

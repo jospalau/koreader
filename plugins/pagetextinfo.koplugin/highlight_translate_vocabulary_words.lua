@@ -1026,6 +1026,7 @@ function PageTextInfo:getNotesCache()
         self.document:getPageCount(),
         Screen:getWidth(), Screen:getHeight(),
         tostring(self.ui.document.configurable.line_spacing),
+        tostring(self.document._global_call_cache),
     }, ":")
 
     -- (not the same cache as the vocabulary: that one is self._draw_cache)
@@ -3822,6 +3823,7 @@ function PageTextInfo:drawXPointerVocabulary(bb, x, y)
         self.document:getPageCount(),
         Screen:getWidth(), Screen:getHeight(),
         tostring(self.ui.document.configurable.line_spacing),
+        tostring(self.document._global_call_cache),
     }, ":")
     if not self._draw_cache
         or self._draw_cache.key ~= key
