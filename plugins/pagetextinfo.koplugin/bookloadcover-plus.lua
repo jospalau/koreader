@@ -2009,3 +2009,12 @@ UIManager:nextTick(function()
 end)
 
 info("initialized successfully")
+
+ReaderUI.showBookLoadCover = function(ui)
+    if not (shouldShowOpeningCover() and shouldShowOnTeardown()) then return false end
+    local shown = showCover(ui.document.file, { reason = "open", reload = true,
+        open_document = ui.document, ui = ui, allow_direct_extract = false })
+    if shown then UIManager:forceRePaint() end
+    return shown
+end
+ReaderUI.closeBookLoadCover = closeCover

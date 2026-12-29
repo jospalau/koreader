@@ -4620,6 +4620,24 @@ function PageTextInfo:onReaderReady()
     end
     -- The bottom center tap is ours, also when bookends' own zone would be reached first
     self:takeOverBookendsFooterTap()
+    local rolling = self.ui.rolling
+    if rolling then
+        local orig = rolling.onUpdatePos
+        rolling.onUpdatePos = function(r, force)
+            local show = r.batched_update_count == 0 and not self.ui.postReaderReadyCallback
+                and self.ui.document and not self.ui.document:isPartialRerenderingEnabled()
+            local cover = false
+            if show then
+                local ok, res = pcall(function() return self.ui.showBookLoadCover and self.ui:showBookLoadCover() end)
+                cover = ok and res
+                if not ok then require("logger").warn("COVER error", res) end
+                if not cover then self:onShowReadingMotive(true) end
+            end
+            local ret = orig(r, force)
+            if cover then self.ui.closeBookLoadCover() elseif show then PageTextInfo.closeReadingMotive() end
+            return ret
+        end
+    end
     -- Lets the top bar be fully hidden (third mode of cycleTopBarMode)
     pcall(self.installTopBarHiddenPaint, self)
     -- Top bar indicators computed again every time custombg repaints (picture changed with the tap, etc.)
@@ -8765,11 +8783,11 @@ function PageTextInfo:showCoverCardPopup()
 end
 
 -- ===== Función principal =====
-function PageTextInfo:onShowReadingMotive()
+function PageTextInfo:onShowReadingMotive(force)
     -- BookLoadCover Plus (patches/2-bookloadcover.lua) already shows its own cover on internal
     -- reloads when "Show cover on internal reload/document switch" is on and the opening mode
     -- shows a cover: in that case this popup is not shown.
-    if G_reader_settings:isTrue("bookloadcover_close_on_teardown") then
+    if not force and G_reader_settings:isTrue("bookloadcover_close_on_teardown") then
         local open_mode = G_reader_settings:readSetting("bookloadcover_open_mode", "cover_only")
         if open_mode == "cover_only" or open_mode == "cover_with_widgets" then
             return
