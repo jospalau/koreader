@@ -156,162 +156,199 @@ function filemanagerutil.saveSummary(doc_settings_or_file, summary)
     return doc_settings_or_file
 end
 
--- Generate all book status file dialog buttons in a row
-function filemanagerutil.genStatusButtonsRow(doc_settings_or_file, caller_callback)
+local function getStatusAction(doc_settings_or_file, caller_callback)
     local file, summary, status
     if type(doc_settings_or_file) == "table" then
         file = doc_settings_or_file:readSetting("doc_path")
         summary = doc_settings_or_file:readSetting("summary") or {}
-        status = summary.status
+        status = BookList.normalizeReadingStatus(summary.status)
     else
         file = doc_settings_or_file
         summary = {}
         status = BookList.getBookStatus(file)
     end
-    local function genStatusButton(to_status)
-
-        local enabled = false
-
-        local ui = require("apps/reader/readerui").instance
-        -- If we are not in the File Manager (we are in an opened book)
-        -- don't allow to change the current reading book to the tbr
-        -- because opened tbr books status is moved to reading when opening them (readerui.lua)
-        -- don´t allow to change to any status
-        if ui and ui.document and ui.document.file and file == ui.document.file then
-            enabled = false
-        else
-            enabled = status ~= to_status
+    local function setStatus(to_status)
+        if to_status == "complete" then
+            require("readhistory"):removeItemByPath(file)
         end
-        return {
-            text = BookList.getBookStatusString(to_status, false, true) .. (status == to_status and "  ✓" or ""),
-            enabled = enabled,
-            callback = function()
-                if to_status == "complete" then
-                    require("readhistory"):removeItemByPath(file)
+
+        -- This is just for tbr, for abandoned (paused books) we don't want to remove the book settings
+        local has_sidecar_file = DocSettings:hasSidecarFile(file)
+        if to_status == "tbr" then
+            if has_sidecar_file then
+                -- If we put a book to the tbr, we want to remove all the info in the sidecar but the summary with the status
+                -- This is just in case it was in the TBR and previously opened
+                -- We also want to readd it to the history so that way we can reorder easily the tbr list if we want putting them on hold and back to tbr
+
+                -- A table will be coming from the fm and history and a file will be coming from the search list
+                if (type(doc_settings_or_file) == "table") then
+                    doc_settings_or_file.data = {}
+                    doc_settings_or_file:flush()
+                else
+                    local doc_settings = DocSettings:open(file)
+                    doc_settings.data.stats = {}
+                    -- When coming from the search list because we set a book to be in tbr from there
+                    -- The event DocSettingsItemsChanged won't change the cover cache because there are no covers in that view
+                    -- Since we have to remove some stuff from here, we set percent_finished = nil and flush it the sidecar
+                    -- Then when we go back to the FM view, we will have the cover without percentage if it was with percentage
+                    doc_settings.data.percent_finished = nil
+                    doc_settings:flush()
                 end
+            end
+            local first_element_history
+            if require("readhistory").hist and require("readhistory").hist[1] and require("readhistory").hist[1].file then
+                first_element_history = require("readhistory").hist[1].file
+            end
+            require("readhistory"):removeItemByPath(file)
+            require("readhistory"):addItem(file, os.time())
 
-                -- This is just for tbr, for abandoned (paused books) we don't want to remove the book settings
-                local has_sidecar_file = DocSettings:hasSidecarFile(file)
-                if to_status == "tbr" then
-                    if has_sidecar_file then
-                        -- If we put a book to the tbr, we want to remove all the info in the sidecar but the summary with the status
-                        -- This is just in case it was in the TBR and previously opened
-                        -- We also want to readd it to the history so that way we can reorder easily the tbr list if we want putting them on hold and back to tbr
-
-                        -- A table will be coming from the fm and history and a file will be coming from the search list
-                        if (type(doc_settings_or_file) == "table") then
-                            doc_settings_or_file.data = {}
-                            doc_settings_or_file:flush()
-                        else
-                            local doc_settings = DocSettings:open(file)
-                            doc_settings.data.stats = {}
-                            -- When coming from the search list because we set a book to be in tbr from there
-                            -- The event DocSettingsItemsChanged won't change the cover cache because there are no covers in that view
-                            -- Since we have to remove some stuff from here, we set percent_finished = nil and flush it the sidecar
-                            -- Then when we go back to the FM view, we will have the cover without percentage if it was with percentage
-                            doc_settings.data.percent_finished = nil
-                            doc_settings:flush()
-                        end
-                    end
-                    local first_element_history
-                    if require("readhistory").hist and require("readhistory").hist[1] and require("readhistory").hist[1].file then
-                        first_element_history = require("readhistory").hist[1].file
-                    end
-                    require("readhistory"):removeItemByPath(file)
-                    require("readhistory"):addItem(file, os.time())
-
-                    if first_element_history then
-                        local DocSettings = require("docsettings")
-                        local doc_settings = DocSettings:open(first_element_history)
-                        local summary = doc_settings:readSetting("summary", {})
-                        if summary.status == "reading" or (require("apps/reader/readerui").instance and require("apps/reader/readerui").instance.document and require("apps/reader/readerui").instance.document.file == first_element_history) then
-                            require("readhistory"):removeItemByPath(first_element_history)
-                            require("readhistory"):addItem(first_element_history, os.time() + 1)
-                        end
-                    end
+            if first_element_history then
+                local DocSettings = require("docsettings")
+                local doc_settings = DocSettings:open(first_element_history)
+                local summary = doc_settings:readSetting("summary", {})
+                if summary.status == "reading" or (require("apps/reader/readerui").instance and require("apps/reader/readerui").instance.document and require("apps/reader/readerui").instance.document.file == first_element_history) then
+                    require("readhistory"):removeItemByPath(first_element_history)
+                    require("readhistory"):addItem(first_element_history, os.time() + 1)
                 end
+            end
+        end
 
-                summary.status = to_status
-                filemanagerutil.saveSummary(doc_settings_or_file, summary)
+        summary.status = to_status
+        filemanagerutil.saveSummary(doc_settings_or_file, summary)
 
-                -- This is not necessary since there is a better way to refresh both history and fm:
-                -- require("ui/widget/booklist").resetBookInfoCache(file)
-                -- local ui = require("apps/filemanager/filemanager").instance
-                -- if ui.history.hist_menu then
-                --     ui.history:updateItemTable()
-                -- end
-                -- if ui.instance then
-                --     ui.instance:onRefresh()
-                -- end
+        -- This is not necessary since there is a better way to refresh both history and fm:
+        -- require("ui/widget/booklist").resetBookInfoCache(file)
+        -- local ui = require("apps/filemanager/filemanager").instance
+        -- if ui.history.hist_menu then
+        --     ui.history:updateItemTable()
+        -- end
+        -- if ui.instance then
+        --     ui.instance:onRefresh()
+        -- end
 
-                -- We just have to reset the cache:
-                require("ui/widget/booklist").resetBookInfoCache(file)
-                -- It is enough with this. When we reset the cache, this happens: BookList.book_info_cache[file] = nil
-                -- So when BookList.getBookInfo() is invoked, the cached book information won't be found and it will be retrieved
-                -- Empty if not sidecar: BookList.book_info_cache[file] = { been_opened = false }
-                -- Or with the sidecar information if sidecar: BookList.setBookInfoCache(file, DocSettings:open(file))
-                -- BookList.getBookInfo() is invoked in many places to retrieve the proper updated information
-                -- require("bookinfomanager"):deleteBookInfo(file)
+        -- We just have to reset the cache:
+        require("ui/widget/booklist").resetBookInfoCache(file)
+        -- It is enough with this. When we reset the cache, this happens: BookList.book_info_cache[file] = nil
+        -- So when BookList.getBookInfo() is invoked, the cached book information won't be found and it will be retrieved
+        -- Empty if not sidecar: BookList.book_info_cache[file] = { been_opened = false }
+        -- Or with the sidecar information if sidecar: BookList.setBookInfoCache(file, DocSettings:open(file))
+        -- BookList.getBookInfo() is invoked in many places to retrieve the proper updated information
+        -- require("bookinfomanager"):deleteBookInfo(file)
 
-                pcall(function()
-                    if G_reader_settings:isTrue("top_manager_infmandhistory")
-                        and util.getFileNameSuffix(file) == "epub"
-                        and _G.all_files
-                        and _G.all_files[file] then
-                            _G.all_files[file].status = to_status
-                            local pattern = "(%d+)-(%d+)-(%d+)"
-                            local last_modified_date = filemanagerutil.getLastModified(file) or os.date("%Y-%m-%d")
-                            local ryear, rmonth, rday = last_modified_date:match(pattern)
-                            _G.all_files[file].last_modified_year = ryear
-                            _G.all_files[file].last_modified_month = rmonth
-                            _G.all_files[file].last_modified_day = rday
+        pcall(function()
+            if G_reader_settings:isTrue("top_manager_infmandhistory")
+                and util.getFileNameSuffix(file) == "epub"
+                and _G.all_files
+                and _G.all_files[file] then
+                    _G.all_files[file].status = to_status
+                    local pattern = "(%d+)-(%d+)-(%d+)"
+                    local last_modified_date = filemanagerutil.getLastModified(file) or os.date("%Y-%m-%d")
+                    local ryear, rmonth, rday = last_modified_date:match(pattern)
+                    _G.all_files[file].last_modified_year = ryear
+                    _G.all_files[file].last_modified_month = rmonth
+                    _G.all_files[file].last_modified_day = rday
 
-                            local util = require("util")
-                            util.generateStats()
-                            UIManager:broadcastEvent(Event:new("FooterStatsRefresh"))
-                    end
-                end)
-                -- Bookshelf keeps its own caches that only its live widget refreshes, so call its own
-                -- method (it works with Bookshelf closed).
+                    local util = require("util")
+                    util.generateStats()
+                    UIManager:broadcastEvent(Event:new("FooterStatsRefresh"))
+            end
+        end)
+        -- Bookshelf keeps its own caches that only its live widget refreshes, so call its own
+        -- method (it works with Bookshelf closed).
+        pcall(function()
+            local fm = require("apps/filemanager/filemanager").instance
+            local bookshelf = fm and fm.bookshelf
+            if bookshelf then bookshelf:markMetadataDirty(file) end
+        end)
+        -- Bookshelf listens to BookMetadataChanged (drops its caches and rebuilds the shelf)
+        pcall(function()
+            UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
+        end)
+        -- The history order must be up to date before the list is redrawn
+        local ui = require("apps/filemanager/filemanager").instance or require("apps/reader/readerui").instance
+        pcall(function()
+            ui.history:sortHistoryByStatus()
+        end)
+        _G.history_status_changed = true
+        -- Refresh on the next tick, once cache, history order and flags are settled.
+        -- The extra updateItems is needed so the rows are redrawn after a display mode switch.
+        UIManager:nextTick(function()
+            pcall(caller_callback, file, to_status)
+            UIManager:nextTick(function()
                 pcall(function()
                     local fm = require("apps/filemanager/filemanager").instance
-                    local bookshelf = fm and fm.bookshelf
-                    if bookshelf then bookshelf:markMetadataDirty(file) end
+                    local fc = fm and fm.file_chooser
+                    if fc then fc:updateItems(1, true) end
                 end)
-                -- Bookshelf listens to BookMetadataChanged (drops its caches and rebuilds the shelf)
-                pcall(function()
-                    UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
-                end)
-                -- The history order must be up to date before the list is redrawn
-                local ui = require("apps/filemanager/filemanager").instance or require("apps/reader/readerui").instance
-                pcall(function()
-                    ui.history:sortHistoryByStatus()
-                end)
-                _G.history_status_changed = true
-                -- Refresh on the next tick, once cache, history order and flags are settled.
-                -- The extra updateItems is needed so the rows are redrawn after a display mode switch.
-                UIManager:nextTick(function()
-                    pcall(caller_callback, file, to_status)
-                    UIManager:nextTick(function()
-                        pcall(function()
-                            local fm = require("apps/filemanager/filemanager").instance
-                            local fc = fm and fm.file_chooser
-                            if fc then fc:updateItems(1, true) end
-                        end)
-                    end)
-                end)
-                if ui and ui.history and ui.history.booklist_menu then
-                    ui.history:fetchStatuses(false)
-                    ui.history:updateItemTable()
-                end
-            end,
-        }
+            end)
+        end)
+        if ui and ui.history and ui.history.booklist_menu then
+            ui.history:fetchStatuses(false)
+            ui.history:updateItemTable()
+        end
     end
+    return status, setStatus, file
+end
+
+-- Whether a status button can be tapped (to_status is nil for the "Book status" selector button)
+local function isStatusEnabled(file, status, to_status)
+    local enabled = false
+
+    local ui = require("apps/reader/readerui").instance
+    -- If we are not in the File Manager (we are in an opened book)
+    -- don't allow to change the current reading book to the tbr
+    -- because opened tbr books status is moved to reading when opening them (readerui.lua)
+    -- don´t allow to change to any status
+    if ui and ui.document and ui.document.file and file == ui.document.file then
+        enabled = false
+    else
+        enabled = status ~= to_status
+    end
+    return enabled
+end
+
+local function genStatusButtonsRow(genButton)
+    local buttons = {}
+    for i, status in ipairs(BookList.getBookStatuses()) do
+        buttons[i] = genButton(status)
+    end
+    return buttons
+end
+
+-- Keep the flat row API for user patches and plugins that build their own dialogs.
+function filemanagerutil.genStatusButtonsRow(doc_settings_or_file, caller_callback)
+    local status, setStatus, file = getStatusAction(doc_settings_or_file, caller_callback)
+    return genStatusButtonsRow(function(to_status)
+        return {
+            text = BookList.getBookStatusString(to_status, false, true) .. (status == to_status and "  ✓" or ""),
+            enabled = isStatusEnabled(file, status, to_status),
+            callback = function() setStatus(to_status) end,
+        }
+    end)
+end
+
+function filemanagerutil.genStatusButton(doc_settings_or_file, caller, caller_callback)
+    local status, setStatus, file = getStatusAction(doc_settings_or_file, caller_callback)
+    -- "new" and "mbr" have no singular string
+    local label = BookList.getBookStatusString(status, false, true) or BookList.getBookStatusString(status)
     return {
-        genStatusButton("reading"),
-        genStatusButton("abandoned"),
-        genStatusButton("tbr"),
-        genStatusButton("complete"),
+        id = "book_status",
+        text = T(_("Book status: %1"), label) .. " ▾",
+        enabled = isStatusEnabled(file, status),
+        callback = function()
+            local ButtonSelector = require("ui/widget/buttonselector")
+            local dimen = caller.file_dialog:getButtonById("book_status").dimen
+            local width = math.floor(dimen.w * 0.6)
+            UIManager:show(ButtonSelector:new{
+                values = BookList.getStatusSelectorValues(),
+                current_value = status,
+                width = width,
+                anchor = function()
+                    return { y = dimen.y, w = width, h = dimen.h }, true
+                end,
+                callback = setStatus,
+            })
+        end,
     }
 end
 
@@ -367,12 +404,7 @@ function filemanagerutil.genMultipleStatusButtonsRow(files, caller_callback, but
             end,
         }
     end
-    return {
-        genStatusButton("reading"),
-        genStatusButton("tbr"),
-        genStatusButton("abandoned"),
-        genStatusButton("complete"),
-    }
+    return genStatusButtonsRow(genStatusButton)
 end
 
 -- Generate "Reset" file dialog button

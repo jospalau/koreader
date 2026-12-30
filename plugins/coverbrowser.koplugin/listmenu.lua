@@ -1,5 +1,6 @@
 local BD = require("ui/bidi")
 local Blitbuffer = require("ffi/blitbuffer")
+local BookList = require("ui/widget/booklist")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
 local Font = require("ui/font")
@@ -498,7 +499,7 @@ function ListMenuItem:update()
             end
             -- right widget, second line
             local pages_str = ""
-            if status == "complete" or status == "abandoned" or status == "tbr" then
+            if status == "complete" or status == "abandoned" or status == "tbr" or status == "dnf" then
                 -- Display these instead of the read %
                 if pages then
                     if status == "complete" then
@@ -513,6 +514,8 @@ function ListMenuItem:update()
 
                     elseif status == "abandoned" then
                         pages_str = T(N_("On hold – 1 page", "On hold – %1 pages", pages), pages)
+                    elseif status == "dnf" then
+                        pages_str = T(N_("Abandoned – 1 page", "Abandoned – %1 pages", pages), pages)
                     else
                         pages_str = T(N_("TBR – 1 page", "TBR – %1 pages", pages), pages)
                     end
@@ -527,6 +530,8 @@ function ListMenuItem:update()
                         end
                     elseif status == "abandoned" then
                         pages_str =  _("On hold")
+                    elseif status == "dnf" then
+                        pages_str = _("Abandoned")
                     else
                         if G_reader_settings:isTrue("top_manager_infmandhistory")
                         and _G.all_files

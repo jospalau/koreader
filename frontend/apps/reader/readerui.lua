@@ -521,12 +521,13 @@ function ReaderUI:init()
     local original_status = summary.status
     -- if Repo.invalidateProgressCache then Repo.invalidateProgressCache() end
 
-    if BookList.getBookStatusString(summary.status) == nil then
-        summary.status = "reading"
+    local status = BookList.normalizeReadingStatus(summary.status)
+    if summary.status ~= status then
+        summary.status = status
         summary.modified = os.date("%Y-%m-%d", os.time())
     end
 
-    if summary.status ~= "complete" or not G_reader_settings:isTrue("history_freeze_finished_books") then
+    if not G_reader_settings:isTrue("history_freeze_finished_books") or not BookList.isFinishedOrAbandoned(status) then
         require("readhistory"):addItem(file) -- (will update "lastfile")
     end
 

@@ -1,5 +1,6 @@
 local BD = require("ui/bidi")
 local Blitbuffer = require("ffi/blitbuffer")
+local BookList = require("ui/widget/booklist")
 local BottomContainer = require("ui/widget/container/bottomcontainer")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
@@ -36,12 +37,7 @@ local BookInfoManager = require("bookinfomanager")
 -- The ImageWidget will be created when we know the available height (and
 -- recreated if height changes)
 local corner_mark_size
-local corner_mark
-local reading_mark
-local abandoned_mark
-local complete_mark
-local mbr_mark
-local tbr_mark
+local status_marks = {}
 local collection_mark
 local target_mark
 local progress_widget
@@ -788,7 +784,7 @@ function MosaicMenuItem:update()
         if bookinfo then -- This book is known
             self.percent_finished = book_info.percent_finished
             self.status = book_info.status
-            self.show_progress_bar = self.status ~= "complete"
+            self.show_progress_bar = not BookList.isFinishedOrAbandoned(self.status)
                 and BookInfoManager:getSetting("show_progress_in_mosaic") and self.percent_finished
 
             local cover_bb_used = false
@@ -1173,18 +1169,21 @@ function MosaicMenuItem:paintTo(bb, x, y)
         end
         local iy = self.height - math.ceil((self.height - target.dimen.h)/2) - corner_mark_size
         -- math.ceil() makes it looks better than math.floor()
+        local corner_mark
         if self.status == "abandoned" then
-            corner_mark = abandoned_mark
+            corner_mark = status_marks.abandoned
         elseif self.status == "tbr" then
-            corner_mark = tbr_mark
+            corner_mark = status_marks.tbr
         elseif self.status == "complete" then
-            corner_mark = complete_mark
+            corner_mark = status_marks.complete
+        elseif self.status == "dnf" then
+            corner_mark = status_marks.dnf
         else
-            corner_mark = reading_mark
+            corner_mark = status_marks.reading
         end
 
         if in_history and not has_sidecar_file then
-            corner_mark = mbr_mark
+            corner_mark = status_marks.mbr
         end
 
         local ui = require("apps/reader/readerui").instance
@@ -1361,46 +1360,36 @@ function MosaicMenu:_recalculateDimen()
         h = self.item_height
     }
 
-    -- Create or replace corner_mark if needed
+    -- Create or replace the status marks if needed
     -- 1/12 (larger) or 1/16 (smaller) of cover looks alright
     local mark_size = math.floor(math.min(self.item_width, self.item_height) / 8)
     if mark_size ~= corner_mark_size then
         corner_mark_size = mark_size
-        if corner_mark then
-            reading_mark:free()
-            abandoned_mark:free()
-            complete_mark:free()
-            mbr_mark:free()
-            tbr_mark:free()
+        -- "mbr" has its own mark; "new" has none
+        for _, status in ipairs(BookList.getBookStatuses(true)) do
+            if status ~= "new" then
+                if status_marks[status] then
+                    status_marks[status]:free()
+                end
+                local icon = "dogear." .. status
+                local rotation = 0
+                if BD.mirroredUILayout() then
+                    -- "reading" and "dnf" have no .rtl icon, so they are rotated
+                    if status == "reading" or status == "dnf" then
+                        rotation = 270
+                    else
+                        icon = icon .. ".rtl"
+                    end
+                end
+                status_marks[status] = IconWidget:new{
+                    icon = icon,
+                    rotation_angle = rotation,
+                    alpha = BookList.isFinishedOrAbandoned(status),
+                    width = corner_mark_size,
+                    height = corner_mark_size,
+                }
+            end
         end
-        reading_mark = IconWidget:new{
-            icon = "dogear.reading",
-            rotation_angle = BD.mirroredUILayout() and 270 or 0,
-            width = corner_mark_size,
-            height = corner_mark_size,
-        }
-        abandoned_mark = IconWidget:new{
-            icon = BD.mirroredUILayout() and "dogear.abandoned.rtl" or "dogear.abandoned",
-            width = corner_mark_size,
-            height = corner_mark_size,
-        }
-        complete_mark = IconWidget:new{
-            icon = BD.mirroredUILayout() and "dogear.complete.rtl" or "dogear.complete",
-            alpha = true,
-            width = corner_mark_size,
-            height = corner_mark_size,
-        }
-        mbr_mark = IconWidget:new{
-            icon = BD.mirroredUILayout() and "dogear.mbr.rtl" or "dogear.mbr",
-            width = corner_mark_size,
-            height = corner_mark_size,
-        }
-        tbr_mark = IconWidget:new{
-            icon = BD.mirroredUILayout() and "dogear.tbr.rtl" or "dogear.tbr",
-            width = corner_mark_size,
-            height = corner_mark_size,
-        }
-        corner_mark = reading_mark
         if collection_mark then
             collection_mark:free()
         end
