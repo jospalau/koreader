@@ -2339,6 +2339,25 @@ function TopBar:paintLightAndMarginIndicator(bb, x, y)
     else
         center_y = y + Screen:scaleBySize(TopBar.INDICATOR_TOP) + math.floor((dot.bottom - dot.top) / 2 + 0.5)
     end
+    -- Vertical justification on: a small mark after the indicator, whatever its style
+    if self:isVerticalJustifyOn() then
+        local left = text_x + self:getBaseIndicatorWidth() + Screen:scaleBySize(TopBar.JUSTIFY_MARK_GAP)
+        -- classic style: the text after the ● is moved by the preset gap (see below), the mark goes with it
+        if self:getIndicatorStyle() == "classic" and self.light_rest_text.text:match("^%d") then
+            left = left + self:getPresetGap() + Screen:scaleBySize(TopBar.PRESET_GAP)
+        end
+        local size = dot.bottom - dot.top + 1
+        local mark_y = center_y
+        -- hanging style with the bar disabled: the strips hang from the top edge, so does the mark
+        if self:getIndicatorStyle() == "hanging" and not TopBar.is_enabled then
+            mark_y = y + math.floor(size / 2)
+        end
+        if self:getIndicatorStyle() == "badges" then
+            self:paintJustifyBadge(bb, text_x + self:getBaseIndicatorWidth() + self:getBadgeMetrics().gap, center_y)
+        else
+            self:paintJustifyMark(bb, left, mark_y, size)
+        end
+    end
     -- Compact style: a small drawing instead of the text (see paintCompactIndicator)
     if self:getIndicatorStyle() == "compact" then
         self:paintCompactIndicator(bb, text_x, center_y)
@@ -2384,8 +2403,49 @@ function TopBar:getIndicatorStyle()
     return self.settings and self.settings:readSetting("indicator_style") or "classic"
 end
 
+-- Vertical justification mark: three lines of the same length, as high as the ●
+TopBar.JUSTIFY_MARK_GAP = 5 -- dp between the indicator and the mark
+
+function TopBar:isVerticalJustifyOn()
+    return self.ui and self.ui.rolling and G_reader_settings:isTrue("vertical_justify") or false
+end
+
+function TopBar:paintJustifyMark(bb, left, center_y, size)
+    bb = self:toneCanvas(bb)
+    local t = math.max(1, math.floor(size / 7 + 0.5)) -- thickness of each line
+    local top = center_y - math.floor(size / 2)
+    for i = 0, 2 do
+        bb:paintRect(left, top + math.floor(i * (size - t) / 2 + 0.5), size, t, Blitbuffer.COLOR_BLACK)
+    end
+end
+
+-- Badges style: one more badge, a solid square with the three lines in white
+function TopBar:paintJustifyBadge(bb, left, center_y)
+    bb = self:toneCanvas(bb)
+    local m = self:getBadgeMetrics()
+    local top = center_y - math.floor(m.side / 2)
+    bb:paintRect(left, top, m.side, m.side, Blitbuffer.COLOR_BLACK)
+    local w, t = 5 * m.cell, m.cell -- same pixel size and height as the digits
+    local x = left + math.floor((m.side - w) / 2)
+    local y = top + math.floor((m.side - 5 * t) / 2)
+    for i = 0, 2 do
+        bb:paintRect(x, y + 2 * i * t, w, t, Blitbuffer.COLOR_WHITE)
+    end
+end
+
 -- Width the indicator takes top left, used to keep the centered title away from it
 function TopBar:getIndicatorWidth()
+    local width = self:getBaseIndicatorWidth()
+    if self:isVerticalJustifyOn() and self:getIndicatorStyle() == "badges" then
+        local m = self:getBadgeMetrics()
+        width = width + m.gap + m.side
+    elseif self:isVerticalJustifyOn() then
+        width = width + Screen:scaleBySize(TopBar.JUSTIFY_MARK_GAP) + self:getDotInk().bottom - self:getDotInk().top + 1
+    end
+    return width
+end
+
+function TopBar:getBaseIndicatorWidth()
     if self:getIndicatorStyle() == "compact" then
         return self:getCompactIndicatorWidth()
     end
